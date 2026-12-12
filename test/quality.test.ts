@@ -1,8 +1,8 @@
-import { writeFile } from "node:fs/promises";
+import { access, mkdir, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildProgram } from "../src/cli.js";
-import type { RunResult } from "../src/exec.js";
+import { type Runner, type RunResult, runProcess } from "../src/exec.js";
 import {
   type FindingsFile,
   historyProblems,
@@ -28,6 +28,8 @@ import {
   severityOfScore,
   suppressions,
 } from "../src/quality/scan.js";
+import { openWorktree, safeGitEnv } from "../src/sessions/safe-git.js";
+import { parseScenarioFile, renderScenarioBlock, scenarioDigest, settleScenario } from "../src/quality/scenario.js";
 import { FakeGitHub } from "./fake-github.js";
 import { FakeClock, fakeRunner, tempDir, tempPaths } from "./helpers.js";
 
@@ -497,16 +499,19 @@ describe("the PR body section", () => {
 });
 
 describe("klyro check report", () => {
-  async function world(options: { localHead?: string } = {}) {
+  async function world(options: { localHead?: string; issue?: string; dirty?: string } = {}) {
     const gh = new FakeGitHub();
-    gh.addIssue("o/r#2");
+    gh.addIssue("o/r#2", { body: options.issue ?? "" });
     gh.addPull("o/r#10", { closes: ["o/r#2"], gate: "none", body: "Adds X.\n\nCloses o/r#2\n\n## What existing users lose\n\nNothing." });
     const paths = await tempPaths();
     const dir = await tempDir();
     const { run } = fakeRunner((program, args) => {
       if (program !== "git") return undefined;
+      // Klyro's clone has an empty config.
+      if (args[0] === "config") return {};
       if (args[2] === "rev-parse") return { stdout: `${options.localHead ?? HEAD}\n` };
       if (args[2] === "merge-base") return {};
+      if (args.includes("status")) return { stdout: options.dirty ?? "" };
       return { code: 1 };
     });
     let output = "";
@@ -537,7 +542,21 @@ describe("klyro check report", () => {
       await writeFile(path, JSON.stringify({ version: 1, reviewedHead: HEAD, findings: list }));
       return path;
     };
-    return { gh, paths, klyro, file };
+    // The ticket's worktree and its record in Klyro's clone, as git writes them.
+    const worktree = join(paths.stateDir, "worktrees", "o", "r", "2");
+    const admin = join(paths.stateDir, "repos", "o", "r", ".git", "worktrees", "2");
+    await mkdir(admin, { recursive: true });
+    await mkdir(worktree, { recursive: true });
+    await writeFile(join(admin, "gitdir"), `${worktree}/.git\n`);
+    await writeFile(join(admin, "commondir"), "../..\n");
+    await writeFile(join(worktree, ".git"), `gitdir: ${admin}\n`);
+    const scenario = (path: string, at = worktree) => klyro("check", "report", "--kind", "scenario", "--dir", at, "--file", path);
+    const scenarioFile = async (steps: unknown[], head = HEAD) => {
+      const path = join(dir, `s-${Math.random().toString(16).slice(2)}.json`);
+      await writeFile(path, JSON.stringify({ version: 1, head, steps }));
+      return path;
+    };
+    return { gh, paths, klyro, file, scenario, scenarioFile };
   }
 
   it("records settled findings in the PR body and sets the status on the head", async () => {
@@ -572,5 +591,161 @@ describe("klyro check report", () => {
     const behind = await world({ localHead: "b".repeat(40) });
     await expect(behind.klyro("check", "report", "--kind", "review", "--file", await behind.file([]))).rejects.toThrow(/push or pull first/);
     expect(behind.gh.statuses).toEqual([]);
+  });
+
+  const SCENARIO = "1. Run `klyro x`. It prints y.";
+  const briefWith = (scenario?: string) =>
+    `<!-- klyro:brief -->\n## Goal\n\nG\n\n## Acceptance\n\n- a\n\n${scenario !== undefined ? `## Scenario\n\n${scenario}\n\n` : ""}## Out of scope\n\nNone.\n\n## Accepted edge cases\n\nNone.\n<!-- /klyro:brief -->`;
+  const PASSED = { step: "Run `klyro x`", result: "passed", observed: "printed y" };
+
+  it("records a scenario's steps and passes only when every step did", async () => {
+    const w = await world({ issue: briefWith(SCENARIO) });
+    const report = async (steps: unknown[]) => w.scenario(await w.scenarioFile(steps));
+    const failed = await report([PASSED, { step: "Stop it", result: "not-run", observed: "no docker here" }]);
+    expect(failed.failed).toBe(true);
+    expect(failed.output).toContain("open: not run: Stop it (no docker here)");
+    expect((await report([PASSED])).failed).toBe(false);
+    expect(w.gh.statuses.map((s) => [s.sha, s.context, s.state, s.description])).toEqual([
+      [HEAD, "klyro/scenario", "failure", `1 of 2 steps passed; scenario ${scenarioDigest(SCENARIO)}`],
+      [HEAD, "klyro/scenario", "success", `1 of 1 steps passed; scenario ${scenarioDigest(SCENARIO)}`],
+    ]);
+    const body = w.gh.pulls[0]?.body ?? "";
+    expect(body).toContain("### Scenario: passed on aaaaaaa\n\n- Passed: `Run 'klyro x'` Saw: `printed y`");
+    expect(body).not.toContain("Stop it");
+  });
+
+  it("sets no scenario status for another head, a dirty worktree, an invalid file, or a brief without a scenario or edited by someone else", async () => {
+    const refused = async (options: Parameters<typeof world>[0], why: RegExp, head = HEAD, editor?: string) => {
+      const w = await world(options);
+      if (editor !== undefined) w.gh.issue("o/r#2").lastEditedBy = editor;
+      await expect(w.scenario(await w.scenarioFile([PASSED], head))).rejects.toThrow(why);
+      expect(w.gh.statuses).toEqual([]);
+    };
+    const issue = briefWith(SCENARIO);
+    await refused({ issue }, /the scenario ran on bbbbbbb but o\/r#10 is at aaaaaaa/, "b".repeat(40));
+    await refused({ issue, localHead: "b".repeat(40) }, /push or pull first/);
+    await refused({ issue, dirty: " M src/a.ts\n" }, /not committed \(src\/a\.ts\)/);
+    await refused({ issue, dirty: "?? src/new.ts\n" }, /not committed \(src\/new\.ts\)/);
+    await refused({ issue: briefWith("1. Run it.\n2. Stop it.\n\n```\n3. not a step\n```") }, /has 2 numbered steps but the result lists 1/);
+    await refused({ issue: briefWith("- Run it.\n- Stop it.") }, /has no numbered steps/);
+    await refused({ issue: briefWith() }, /has no "## Scenario"/);
+    await refused({ issue: "text" }, /has no brief/);
+    await refused({ issue }, /someone other than the owner last edited/, HEAD, "mallory");
+
+    const w = await world({ issue });
+    await expect(w.scenario(await w.scenarioFile([PASSED]), await tempDir())).rejects.toThrow(/only from a worktree of Klyro's clone of o\/r/);
+    expect(w.gh.statuses).toEqual([]);
+    const empty = await w.scenario(await w.scenarioFile([]));
+    expect(empty).toEqual({ output: expect.stringContaining("is not a valid scenario result file; nothing was reported"), failed: true });
+    expect(w.gh.statuses).toEqual([]);
+  });
+
+  it("clears a failed scenario status once the brief has no scenario any more", async () => {
+    const w = await world({ issue: briefWith(SCENARIO) });
+    const path = await w.scenarioFile([{ ...PASSED, result: "failed" }]);
+    const report = () => w.scenario(path);
+    expect((await report()).failed).toBe(true);
+    w.gh.issue("o/r#2").body = briefWith();
+    expect((await report()).failed).toBe(false);
+    expect(w.gh.statuses.map((s) => [s.state, s.description]).at(-1)).toEqual(["success", "The brief has no scenario"]);
+    expect(w.gh.pulls[0]?.body).toContain("### Scenario: none");
+  });
+});
+
+describe("openWorktree", () => {
+  const STATUS = ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=dirty"];
+
+  /** A clone and a linked worktree made by real git, with an owner's config that defines a filter writing to `ran`. */
+  async function checkout() {
+    const root = await realpath(await tempDir());
+    const [repoDir, wt, ran, global] = [join(root, "repo"), join(root, "wt"), join(root, "ran"), join(root, "gitconfig")];
+    const script = `touch '${ran}'; cat`;
+    const git = async (dir: string, ...args: string[]) => {
+      const env = { ...safeGitEnv(), GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+      const result = await runProcess("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { env });
+      expect(result.code, result.stderr).toBe(0);
+    };
+    await mkdir(repoDir);
+    await git(repoDir, "init", "-q");
+    await mkdir(join(repoDir, "src"));
+    await writeFile(join(repoDir, "src", "a.txt"), "one\n");
+    await writeFile(join(repoDir, ".gitattributes"), "*.txt filter=Evil.x\n");
+    await git(repoDir, "add", ".");
+    await git(repoDir, "commit", "-qm", "one");
+    await git(repoDir, "worktree", "add", "-q", "-b", "klyro/2", wt);
+    await writeFile(global, "");
+    await git(root, "config", "--file", global, "filter.Evil.x.clean", script);
+    await git(root, "config", "--file", global, "filter.Evil.x.required", "true");
+    const calls: string[][] = [];
+    const env = { GIT_CONFIG_GLOBAL: global, GIT_CONFIG_NOSYSTEM: "1" };
+    const run: Runner = (program, args, options) => {
+      calls.push([...args]);
+      return runProcess(program, args, { ...options, env: { ...options?.env, ...env } });
+    };
+    return { root, repoDir, wt, ran, script, git, run, calls, env };
+  }
+  const opened = async (run: Runner, repoDir: string, dir: string) => {
+    const result = await openWorktree(run, repoDir, dir);
+    if ("problem" in result) throw new Error(result.problem);
+    return result.git;
+  };
+
+  it("reads a worktree's status from any folder in it, without starting a program its attributes name", async () => {
+    const c = await checkout();
+    const git = await opened(c.run, c.repoDir, join(c.wt, "src"));
+    expect(await git(STATUS)).toMatchObject({ code: 0, stdout: "" });
+    await writeFile(join(c.wt, "src", "a.txt"), "two\n");
+    await writeFile(join(c.wt, "b.txt"), "new\n");
+    expect(await git(STATUS)).toMatchObject({ code: 0, stdout: " M src/a.txt\n?? b.txt\n" });
+    await expect(access(c.ran)).rejects.toThrow();
+    // Plain git does start it, so the check above proves something.
+    await runProcess("git", ["-C", c.wt, "status", "--porcelain"], { env: { ...process.env, ...c.env } });
+    await access(c.ran);
+  });
+
+  it("runs no git in a checkout that is not a worktree of the clone, or whose .git was rewritten", async () => {
+    const c = await checkout();
+    const other = join(c.root, "other");
+    await mkdir(other);
+    await c.git(other, "init", "-q");
+    expect(await openWorktree(c.run, c.repoDir, other)).toEqual({ problem: "it is not a worktree of Klyro's clone" });
+    await writeFile(join(c.wt, ".git"), `gitdir: ${join(other, ".git")}\n`);
+    expect(await openWorktree(c.run, c.repoDir, c.wt)).toEqual({ problem: expect.stringContaining("git pointer altered") });
+    expect(await openWorktree(c.run, c.repoDir, join(c.root, "none"))).toEqual({ problem: "it is not in a git worktree" });
+    // Only the clone's own config file was read.
+    for (const call of c.calls) expect(call.slice(0, 3)).toEqual(["config", "--file", join(c.repoDir, ".git", "config")]);
+  });
+
+  it("checks the clone again before every call, and refuses once its config names a program", async () => {
+    const c = await checkout();
+    const git = await opened(c.run, c.repoDir, c.wt);
+    await writeFile(join(c.wt, "src", "a.txt"), "two\n");
+    await c.git(c.repoDir, "config", "filter.late.clean", c.script);
+    expect(await git(STATUS)).toMatchObject({ code: 1, stderr: expect.stringContaining("sets filter.late.clean") });
+    expect(c.calls.some((call) => call.includes("status"))).toBe(false);
+  });
+});
+
+describe("scenario results", () => {
+  it("names every problem, hashes the text whatever its line ends, and defuses what a step quotes", () => {
+    expect(parseScenarioFile("{").problems[0]).toContain("not valid JSON");
+    const { problems } = parseScenarioFile(JSON.stringify({ version: 1, head: "abc", steps: [{ step: "x", result: "ok", observed: "" }] }));
+    for (const part of ["full 40-character", "steps[0].result", "say what the helper saw"]) expect(problems.join("\n")).toContain(part);
+    expect(scenarioDigest("a\r\nb\n")).toBe(scenarioDigest("a\nb"));
+    expect(scenarioDigest("a")).not.toBe(scenarioDigest("b"));
+    const file = { version: 1 as const, head: HEAD, steps: [{ step: "Run <!-- /klyro:scenario -->", result: "failed" as const, observed: "a\nb @owner" }] };
+    const block = renderScenarioBlock(file, settleScenario(file, "s"));
+    expect(block).toContain("### Scenario: not passed on aaaaaaa");
+    expect(block).not.toContain("<!--");
+    expect(block).not.toContain("@owner");
+  });
+
+  it("goes after the security and review blocks, whichever is reported first", () => {
+    let body = upsertQualitySection("", "scenario", "SCENARIO");
+    body = upsertQualitySection(body, "review", "REVIEW");
+    body = upsertQualitySection(body, "security", "SECURITY");
+    expect(body.indexOf("SECURITY")).toBeLessThan(body.indexOf("REVIEW"));
+    expect(body.indexOf("REVIEW")).toBeLessThan(body.indexOf("SCENARIO"));
+    expect(body.split("## Security and review").length).toBe(2);
   });
 });
