@@ -37,6 +37,8 @@ export interface Peek {
 export interface Candidate {
   readonly track: IssueRef;
   readonly ticket: Ticket;
+  /** From a `size: small` brief the owner last edited at scan time; `claim` reads the brief again before it starts the worker small. */
+  readonly size?: "small";
 }
 
 /** A ready ticket skipped because its brief is not reviewed as it stands; its manager hears once per brief text. */
@@ -75,6 +77,25 @@ function readyFiles(ref: IssueRef, read: BriefRead, notes: string[]): string[] {
     return [];
   }
   return briefFiles(read.brief);
+}
+
+/** The reviews under which the owner was the last to edit the issue, so its `size:` line counts. */
+const OWNER_EDITED: ReadonlyArray<BriefRead["review"]> = ["current", "missing", "stale"];
+
+/**
+ * `"small"` when the brief says `size: small` and the owner last edited the
+ * issue; a `size: small` someone else left is dropped, with a note.
+ */
+function briefSize(ref: IssueRef, read: BriefRead, notes: string[]): "small" | undefined {
+  if (read.brief?.size !== "small") return undefined;
+  if (OWNER_EDITED.includes(read.review)) return "small";
+  notes.push(`${formatIssueRef(ref)}: size: small ignored: someone other than the owner last edited the issue`);
+  return undefined;
+}
+
+/** The note on a `size: small` dropped because the claim-time read of the brief failed. */
+function sizeUnread(ref: IssueRef): string {
+  return `${formatIssueRef(ref)}: size: small ignored: the brief could not be read again at claim time`;
 }
 
 function clause(h: Pick<Held, "otherLabel" | "files" | "other">): string {
@@ -153,6 +174,7 @@ export class PipelineRunner {
         continue;
       }
       let ticket: Candidate["ticket"] | undefined;
+      let size: Candidate["size"];
       for (const t of view.track.tickets) {
         if (!isStartable(t) || busy.some((b) => sameIssue(b, t.ref))) continue;
         // A ready label set by hand skips `klyro brief write`; a worker cannot deliver without a brief.
@@ -179,10 +201,11 @@ export class PipelineRunner {
           picked.push({ ticket: t, track: entry.ref, files: new Set(files) });
         }
         ticket = t;
+        size = briefSize(t.ref, checked.read, notes);
         break;
       }
       if (ticket === undefined) notes.push(`${name}: nothing startable`);
-      else candidates.push({ track: entry.ref, ticket });
+      else candidates.push({ track: entry.ref, ticket, ...(size !== undefined ? { size } : {}) });
     }
     return { candidates, notes, working: live.length, unreviewed, held };
   }
@@ -258,7 +281,8 @@ export class PipelineRunner {
           }
         }
       }
-      const result = await this.claim({ track: entry.ref, ticket });
+      const size = briefSize(ticket.ref, checked.read, notes);
+      const result = await this.claim({ track: entry.ref, ticket, ...(size !== undefined ? { size } : {}) }, notes);
       if ("failed" in result) throw new Refusal(`${name}: ${result.failed}`);
       return { track: entry.ref, ticket: ticket.ref, session: result.session, notes };
     }
@@ -293,7 +317,7 @@ export class PipelineRunner {
     const claimed: IssueRef[] = [];
     const failed: string[] = [];
     for (const candidate of candidates.slice(0, limit - working)) {
-      const result = await this.claim(candidate);
+      const result = await this.claim(candidate, notes);
       if ("session" in result) claimed.push(candidate.ticket.ref);
       else failed.push(`${formatIssueRef(candidate.ticket.ref)}: ${result.failed}`);
     }
@@ -395,8 +419,13 @@ export class PipelineRunner {
     }
   }
 
-  /** Claims one ticket and starts its worker: the session's name, or why it failed. */
-  private async claim({ track, ticket }: Candidate): Promise<{ session: string } | { failed: string }> {
+  /**
+   * Claims one ticket and starts its worker: the session's name, or why it
+   * failed. A `size: small` from the scan counts only if a read of the brief
+   * just before the start still says so with the owner as its last editor;
+   * otherwise the worker starts on the worker's settings, with a note.
+   */
+  private async claim({ track, ticket, size }: Candidate, notes: string[]): Promise<{ session: string } | { failed: string }> {
     const ref = formatIssueRef(ticket.ref);
     try {
       // Re-read just before the write: refused unless it is still ready.
@@ -405,9 +434,10 @@ export class PipelineRunner {
       // Someone else moved it first: nothing to undo and nothing to report.
       return { failed: `not claimed: ${(error as Error).message}` };
     }
+    const startSize = size === undefined ? undefined : await this.sizeAtClaim(ticket.ref, notes);
     let session;
     try {
-      session = await this.deps.sessions.startWorker(ticket.ref, { track });
+      session = await this.deps.sessions.startWorker(ticket.ref, { track, ...(startSize !== undefined ? { size: startSize } : {}) });
     } catch (error) {
       const why = (error as Error).message;
       // Only a worker that did not start gives the ticket back, so the next run can try again.
@@ -420,6 +450,27 @@ export class PipelineRunner {
     }
     await this.tell(track, { type: "claimed", ticket: ref, detail: `worker ${session.record.name} started on ${ref}` });
     return { session: session.record.name };
+  }
+
+  /** The size a claimed ticket starts with, from a fresh read of its brief: someone may have edited the issue since the scan. */
+  private async sizeAtClaim(ref: IssueRef, notes: string[]): Promise<"small" | undefined> {
+    let read: BriefRead;
+    try {
+      read = await this.deps.tracks.readBrief(ref);
+    } catch {
+      notes.push(sizeUnread(ref));
+      return undefined;
+    }
+    if (read.brief === undefined) {
+      const why = read.problem === undefined ? "the issue no longer has a brief" : `the brief no longer parses (${read.problem})`;
+      notes.push(`${formatIssueRef(ref)}: size: small ignored: at claim time ${why}`);
+      return undefined;
+    }
+    if (read.brief.size !== "small") {
+      notes.push(`${formatIssueRef(ref)}: size: small ignored: the brief no longer says size: small at claim time`);
+      return undefined;
+    }
+    return briefSize(ref, read, notes);
   }
 
   /** An event that cannot be written is reported, never allowed to undo a claim. */
