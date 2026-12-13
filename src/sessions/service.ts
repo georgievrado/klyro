@@ -1,18 +1,22 @@
 import { createHash } from "node:crypto";
 import { recordSent } from "../away.js";
-import { realpath, rm } from "node:fs/promises";
+import { realpath, rm, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Clock } from "../clock.js";
 import type { KlyroConfig } from "../config.js";
 import { additionsBlock, buildRolePlugin, checkAdditions, readAdditions, RoleError, sessionParams } from "../roles.js";
 import { ensurePrivateDir, writeFileAtomic } from "../fsutil.js";
-import { withLock } from "../lock.js";
+import { LockTimeoutError, withLock } from "../lock.js";
+import { listTranscripts, projectFolderName } from "../transcripts.js";
+import { MENU_PROMPT, readTrustPrompt, TRUST_OPTION, type TrustProblem } from "./trust-prompt.js";
 import { formatIssueRef, type IssueRef, parseIssueRef, sameIssue } from "../tickets/ref.js";
 import {
   activityFile,
   deriveActivity,
   menuOptions,
   readActivity,
+  SAFE_NAME,
   type SessionActivity,
   screenChangedAt,
   transcriptMtime,
@@ -24,7 +28,7 @@ import { buildBaseSettings, buildSessionSettings, type SandboxSupport, settingsF
 import type { Tmux, TmuxSession } from "./tmux.js";
 
 /** The one triage session's tmux name. */
-import { TRIAGE_SESSION } from "../triage-cost.js";
+import { claudeProjectsDir, TRIAGE_SESSION } from "../triage-cost.js";
 export { TRIAGE_SESSION };
 
 export class SessionError extends Error {
@@ -44,12 +48,15 @@ export type SessionState = "running" | "needs-trust" | "needs-attention" | "exit
  */
 const TRUST_PROMPT = /Yes, I trust this folder|Do you trust the files in this folder/;
 
-/**
- * Any other Claude Code menu waiting for a choice (a tool permission, a
- * confirmation). An Enter from `send` would pick its default, which may
- * approve a tool call nobody read or end the session, so nothing is sent.
- */
-const MENU_PROMPT = /Enter to confirm|Do you want to proceed|❯\s*\d+\.\s/;
+/** Said by every `answerTrust` failure after `Down` was sent. */
+export const CURSOR_MOVED = "the cursor may now be on Yes, I trust this folder; check it before pressing Enter";
+
+/** How long after `Down` `answerTrust` waits for the cursor to reach the trust option, and how often it looks. */
+const TRUST_POLL_MS = 2_000;
+const TRUST_POLL_EVERY_MS = 100;
+
+/** How long `list` and `capture` wait for the registry's lock to record `leftTrustAt`; past it they skip. */
+const LEFT_TRUST_WAIT_MS = 5_000;
 
 /** States in which a worker holds a working slot. */
 const LIVE: ReadonlySet<SessionState> = new Set(["running", "needs-trust", "needs-attention"]);
@@ -71,7 +78,7 @@ export interface SessionView {
 }
 
 /** What the service needs from tmux and git; tests pass fakes. */
-export type TmuxHost = Pick<Tmux, "newSession" | "list" | "send" | "capture" | "kill" | "attachCommand"> & Partial<Pick<Tmux, "sendKey">>;
+export type TmuxHost = Pick<Tmux, "newSession" | "list" | "send" | "capture" | "kill" | "attachCommand"> & Partial<Pick<Tmux, "sendKey" | "sendNamedKey">>;
 export type WorkspaceHost = Pick<Workspaces, "ensureWorktree" | "removeWorktree">;
 
 export interface SessionServiceDeps {
@@ -105,7 +112,20 @@ export interface SessionServiceDeps {
    * owner's (src/roles.ts).
    */
   readonly roles?: RolesHost;
+  /** Claude Code's projects folder (`claudeProjectsDir`); read, never written, to see whether a session had a turn. */
+  readonly claudeProjectsDir?: string;
+  /** The owner's home folder, for a `~/` path on a session's screen. */
+  readonly home?: string;
 }
+
+/** What a trust answer was given for: one session instance and its folder. */
+export interface TrustPromptTarget {
+  readonly folder: string;
+  readonly role: "worker" | "manager";
+  readonly startedAt: string;
+}
+
+export { NO_OPTION, readTrustPrompt, TRUST_FOOTER, TRUST_HEADER, TRUST_OPTION, type TrustProblem } from "./trust-prompt.js";
 
 export interface RolesHost {
   /** Holds `prompts/<role>.md`. */
@@ -231,14 +251,20 @@ export class SessionService {
     const now = this.deps.clock.now();
     let state = v.state;
     let changedAt: number | undefined;
+    let read = false;
     if (v.state === "running") {
       const screen = await this.deps.tmux.capture(v.record.name).catch(() => undefined);
       if (screen !== undefined) {
+        read = true;
         state = screenState(screen);
         changedAt = await screenChangedAt(this.deps.stateDir, v.record.name, screen, now).catch(() => undefined);
       }
     }
     const record = await readActivity(this.deps.stateDir, v.record.name).catch(() => undefined);
+    // Past the trust prompt: a live session not at the prompt that has had a turn. A blank
+    // screen right after launch reads as running before the prompt is drawn, so the screen alone never counts.
+    const seen = ((state === "running" && read) || state === "needs-attention" || state === "exited") && hadTurn(record, v.record.startedAt);
+    const marked = seen ? await this.markLeftTrust(v.record) : v.record;
     const mtime = await transcriptMtime(record?.transcriptPath);
     const activity = deriveActivity({
       tmux: state,
@@ -248,7 +274,24 @@ export class SessionService {
       startedAt: Date.parse(v.record.startedAt),
       now,
     });
-    return { ...v, state, activity };
+    return { ...v, record: marked, state, activity };
+  }
+
+  /**
+   * Records, once, that a session got past the folder-trust prompt. Best-effort:
+   * it never takes the sessions lock (`startWorkerLocked` lists while holding
+   * it), waits at most LEFT_TRUST_WAIT_MS for the registry's own lock, and a
+   * failure leaves the record as it was.
+   */
+  private async markLeftTrust(record: SessionRecord): Promise<SessionRecord> {
+    if (record.leftTrustAt !== undefined) return record;
+    const at = new Date(this.deps.clock.now()).toISOString();
+    try {
+      const set = await this.deps.registry.markLeftTrust(record.name, record.startedAt, at, { waitMs: LEFT_TRUST_WAIT_MS });
+      return set ? { ...record, leftTrustAt: at } : record;
+    } catch {
+      return record;
+    }
   }
 
   /** Finds a session by its name, or by the ticket or track it runs. */
@@ -318,7 +361,112 @@ export class SessionService {
   async capture(nameOrRef: string, lines?: number): Promise<string> {
     const session = await this.find(nameOrRef);
     if (session.state === "gone") throw new SessionError(`${session.record.name} has no tmux session left to read`);
-    return this.deps.tmux.capture(session.record.name, lines);
+    const screen = await this.deps.tmux.capture(session.record.name, lines);
+    // Only a whole screen tells: a few lines from its bottom may miss the prompt.
+    if (lines === undefined && screenState(screen) !== "needs-trust") {
+      const activity = await readActivity(this.deps.stateDir, session.record.name).catch(() => undefined);
+      if (hadTurn(activity, session.record.startedAt)) await this.markLeftTrust(session.record);
+    }
+    return screen;
+  }
+
+  /**
+   * Checks (a) to (g): whether the session `name` shows the real folder-trust
+   * prompt for exactly `expected`, with the cursor on `cursorOn`. The files
+   * are read first and the screen last, once. Returns the failed checks; sends no key.
+   */
+  async trustProblems(name: string, expected: TrustPromptTarget, cursorOn: "no" | "trust" = "no"): Promise<TrustProblem[]> {
+    const problems: TrustProblem[] = [];
+    const add = (check: TrustProblem["check"], text: string) => problems.push({ check, text: `(${check}) ${text}` });
+    const [record, live] = await Promise.all([this.deps.registry.get(name), this.deps.tmux.list()]);
+    // (a) The exact session instance, still running.
+    if (record === undefined || live.find((l) => l.name === name)?.alive !== true) {
+      add("a", `${name} is not a live Klyro session`);
+      return problems;
+    }
+    if (record.startedAt !== expected.startedAt) add("a", `${name} started at ${record.startedAt}, not ${expected.startedAt}: it was restarted`);
+    if (record.role !== expected.role) add("a", `${name} is a ${record.role}, not a ${expected.role}`);
+    // (b) The folder is the session's own.
+    const realCwd = await realpath(record.cwd).catch(() => undefined);
+    if (realCwd === undefined) add("b", `${name}'s folder ${record.cwd} cannot be resolved`);
+    else if (expected.folder !== record.cwd && expected.folder !== realCwd) add("b", `${expected.folder} is not ${name}'s folder`);
+    // (e) The session never got past the prompt: one that had a turn can only show a look-alike.
+    for (const text of await this.pastTrustSigns(record, realCwd)) add("e", text);
+    // The screen last, so nothing is awaited after it.
+    const screen = await this.deps.tmux.capture(name).catch(() => undefined);
+    if (screen === undefined) {
+      add("c", `${name}'s screen cannot be read`);
+      return problems;
+    }
+    if (screenState(screen) !== "needs-trust") add("c", `${name} does not show the folder-trust prompt`);
+    for (const problem of readTrustPrompt(screen, expected.folder, this.deps.home ?? homedir(), cursorOn)) problems.push(problem);
+    return problems;
+  }
+
+  /**
+   * Answers the folder-trust prompt of `name` with "Yes, I trust this folder":
+   * once every check passes with the cursor on `No, exit`, it presses `Down`,
+   * waits until a capture passes every check with the cursor on the trust
+   * option, and presses `Enter` straight after it. The only code that answers
+   * the trust prompt; nothing calls it yet.
+   */
+  async answerTrust(name: string, expected: TrustPromptTarget): Promise<void> {
+    const tmux = this.deps.tmux;
+    if (tmux.sendNamedKey === undefined) throw new SessionError("this tmux host cannot send a named key");
+    const sendNamedKey = tmux.sendNamedKey.bind(tmux);
+    if (!SAFE_NAME.test(name)) throw new SessionError(`"${name}" is not a Klyro session name`);
+    const clock = this.deps.clock;
+    try {
+      await withLock(join(this.deps.stateDir, `trust-${name}.lock`), { clock, waitMs: 0 }, async () => {
+        const before = await this.trustProblems(name, expected, "no");
+        if (before.length > 0) throw new SessionError(`${name}'s folder-trust prompt is not answered: ${before.map((p) => p.text).join("; ")}`);
+        await sendNamedKey(name, "Down");
+        const deadline = clock.now() + TRUST_POLL_MS;
+        let first = true;
+        for (;;) {
+          if (!first) {
+            if (clock.now() + TRUST_POLL_EVERY_MS > deadline) {
+              throw new SessionError(`${name}'s folder-trust prompt is not answered: (g) the cursor did not reach "${TRUST_OPTION}" in time; ${CURSOR_MOVED}`);
+            }
+            await clock.sleep(TRUST_POLL_EVERY_MS);
+          }
+          first = false;
+          const after = await this.trustProblems(name, expected, "trust");
+          if (after.length === 0) {
+            // No await between the passing capture and Enter.
+            await sendNamedKey(name, "Enter");
+            return;
+          }
+          if (after.length === 1 && after[0]?.cursorStillOnNo === true) continue;
+          throw new SessionError(`${name}'s folder-trust prompt is not answered: ${after.map((p) => p.text).join("; ")}; ${CURSOR_MOVED}`);
+        }
+      });
+    } catch (error) {
+      if (error instanceof LockTimeoutError) throw new SessionError(`${name}'s folder-trust prompt is already being answered`);
+      throw error;
+    }
+  }
+
+  /** Check (e): signs that the session got past its trust prompt. */
+  private async pastTrustSigns(record: SessionRecord, realCwd: string | undefined): Promise<string[]> {
+    const found: string[] = [];
+    if (record.leftTrustAt !== undefined) found.push(`Klyro saw ${record.name} past the trust prompt at ${record.leftTrustAt}`);
+    const started = Date.parse(record.startedAt);
+    const projects = this.deps.claudeProjectsDir ?? claudeProjectsDir({}, this.deps.home ?? homedir());
+    const folders = new Set([record.cwd, ...(realCwd !== undefined ? [realCwd] : [])].map((p) => join(projects, projectFolderName(p))));
+    let written = false;
+    for (const dir of folders) {
+      for (const transcript of await listTranscripts(dir)) {
+        const mtime = await stat(transcript.file).then((s) => s.mtimeMs, () => undefined);
+        if (mtime !== undefined && mtime > started) written = true;
+      }
+    }
+    if (written) found.push(`${record.name}'s folder has a transcript written after it started`);
+    // An extra signal only: the session's hooks write it, and /clear or a resume sets it back to start.
+    // A record an earlier run of the same name left (only stop removes it) is not this run's turn.
+    const activity = await readActivity(this.deps.stateDir, record.name).catch(() => undefined);
+    if (activity !== undefined && hadTurn(activity, record.startedAt)) found.push(`${record.name} has had a turn (its last hook event is ${activity.event})`);
+    return found;
   }
 
   /**
@@ -470,6 +618,15 @@ function screenState(screen: string): SessionState {
   if (TRUST_PROMPT.test(bottom)) return "needs-trust";
   if (MENU_PROMPT.test(bottom)) return "needs-attention";
   return "running";
+}
+
+/**
+ * Whether this run of a session had a turn: its hooks recorded an event other
+ * than start, at or after the run began. A record left by an earlier run of the
+ * same name (only `stop` removes it) does not count.
+ */
+function hadTurn(activity: { readonly event: string; readonly at: string } | undefined, startedAt: string): boolean {
+  return activity !== undefined && activity.event !== "start" && Date.parse(activity.at) >= Date.parse(startedAt);
 }
 
 /**
