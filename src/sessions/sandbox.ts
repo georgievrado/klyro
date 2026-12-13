@@ -259,6 +259,8 @@ export const WORKER_DENY: readonly string[] = [
   "Bash(klyro ticket *)",
   "Bash(klyro session *)",
   "Bash(klyro runner*)",
+  // The whole command: options before `accept` would slip past a narrower rule, and a worker needs neither.
+  "Bash(klyro overlaps*)",
   "Bash(klyro clerk*)",
   "Bash(klyro role *)",
   "Bash(klyro janitor*)",
@@ -318,6 +320,8 @@ export function buildSessionSettings(input: SessionSettingsInput): Record<string
     ...klyroSecrets.map((p) => `Read(${p})`),
     ...klyroSecrets.map((p) => `Edit(${p})`),
     ...PROTECTED_WRITES.map((p) => `Edit(${p})`),
+    // Accepted overlaps change only through `klyro overlaps accept`, which a worker may not run.
+    ...states.map((d) => `Edit(//${d}/overlaps.json)`),
     // The generated plugin copies (src/roles.ts) hold the hooks every later session runs.
     `Edit(//${trimSlash(input.stateDir)}/role-plugin/**)`,
     ...(input.role === "worker" ? WORKER_DENY : []),
