@@ -2,6 +2,7 @@ import { createReadStream } from "node:fs";
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { z } from "zod";
 import type { Clock } from "../clock.js";
 import { isNotFound, writeFileAtomic } from "../fsutil.js";
 import { LockTimeoutError } from "../lock.js";
@@ -12,7 +13,7 @@ import { parseTranscriptLine, projectFolderName } from "../transcripts.js";
 import { type ActivityRecord, readActivity } from "./activity.js";
 import { checkLaunchRecord, type LaunchRecord, launchRecordSchema } from "./launch-record.js";
 import type { SessionRecord } from "./registry.js";
-import { exitedFile, launchRecordFile, readExited, type ResumeStart, type SessionService } from "./service.js";
+import { exitedFile, launchRecordFile, readExited, type ResumeStart, type SessionService, type SessionView } from "./service.js";
 
 /**
  * Starts again the managers and workers a reboot or a tmux crash ended:
@@ -33,7 +34,13 @@ export const RESTORE_PROMPT = {
 
 export const LOCK_HELD = "the sessions lock is held; the next run tries again";
 export const NOT_GONE = "it is running again or was stopped";
-const RATE_LIMITED = "GitHub is rate limited; its track was not read fresh";
+/**
+ * Reasons that clear on their own: the manager skill's `worker-gone` row
+ * tells the manager to wait on a line starting with either, so a test pins
+ * both to that text.
+ */
+export const RATE_LIMITED = "GitHub is rate limited; its track was not read fresh";
+export const TRACK_UNREAD = "its track could not be read";
 const NOT_A_CONVERSATION = "its transcript is not a Claude Code conversation";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** Ticket statuses whose worker should still run. */
@@ -84,6 +91,76 @@ export function endedOnPurpose(activity: ActivityRecord | undefined, startedAt: 
   );
 }
 
+const restoreFileSchema = z.object({
+  version: z.literal(1),
+  at: z.string(),
+  restored: z.array(z.object({ session: z.string(), ref: z.string() })),
+  failed: z.array(z.object({ session: z.string().optional(), ref: z.string().optional(), reason: z.string() })),
+});
+
+/** What the last restore run that was not a dry run wrote. */
+export type RestoreFile = z.infer<typeof restoreFileSchema>;
+
+/** `restore.json`, or undefined when no run wrote it yet; throws when it cannot be read or parsed. */
+export async function readRestoreFile(stateDir: string): Promise<RestoreFile | undefined> {
+  let text: string;
+  try {
+    text = await readFile(restoreFile(stateDir), "utf8");
+  } catch (error) {
+    if (isNotFound(error)) return undefined;
+    throw error;
+  }
+  const parsed = restoreFileSchema.safeParse(JSON.parse(text));
+  if (!parsed.success) throw new Error("restore.json does not have the shape a restore run writes");
+  return parsed.data;
+}
+
+/**
+ * Whether a gone worker still waits for the runner to restore it, by the
+ * rules restore itself applies with no GitHub call: its ticket (the clerk's
+ * last read) is open and `working`, `review` or `held`, its track is
+ * registered and not closed (`tracks`: lowercased ref to closed), its
+ * worktree is there, and its run neither exited nor ended on purpose. The
+ * janitor keeps what such a worker needs. Writes nothing and never throws;
+ * an unexpected error counts as waiting, so the janitor keeps.
+ */
+export async function awaitsRestore(
+  stateDir: string,
+  view: SessionView,
+  ticket: { readonly track: string; readonly status: string; readonly closed: boolean } | undefined,
+  tracks: ReadonlyMap<string, boolean>,
+): Promise<boolean> {
+  try {
+    const record = view.record;
+    if (view.state !== "gone" || record.role !== "worker") return false;
+    if (ticket === undefined || ticket.closed || !WANTED.has(ticket.status)) return false;
+    if (tracks.get(ticket.track.toLowerCase()) !== false) return false;
+    return (await worktreeThere(record)) && (await runEnded(stateDir, record)) === undefined;
+  } catch {
+    // Unexpected: keep. The janitor then leaves the worktree and containers alone, the side that loses no data.
+    return true;
+  }
+}
+
+/**
+ * Restore's local rules, shared by `SessionRestore` and `awaitsRestore` so
+ * the janitor keeps exactly what restore would start. Why this run of the
+ * session needs no restore (it exited, or it ended on purpose), or undefined.
+ * A file that is missing or does not parse counts as no file.
+ */
+async function runEnded(stateDir: string, record: SessionRecord): Promise<string | undefined> {
+  const exited = await readExited(exitedFile(stateDir, record.name)).catch(() => undefined);
+  if (exited?.startedAt === record.startedAt) return "it exited before tmux went away";
+  const activity = await readActivity(stateDir, record.name).catch(() => undefined);
+  if (endedOnPurpose(activity, record.startedAt)) return `it ended on purpose (${activity?.message ?? ""})`;
+  return undefined;
+}
+
+/** Whether a worker's recorded worktree is still a folder. */
+async function worktreeThere(record: SessionRecord): Promise<boolean> {
+  return record.worktree !== undefined && (await isDirectory(record.worktree.path));
+}
+
 /** A reason a candidate is not started, reported; or a silent skip. */
 type Verdict = { readonly fail: string } | { readonly skip: string } | { readonly ok: true };
 const fail = (reason: string) => ({ fail: reason }) as const;
@@ -113,14 +190,9 @@ export class SessionRestore {
         report.skipped.push({ ...entry, why: "the triage session is not restored" });
         continue;
       }
-      const exited = await readExited(exitedFile(stateDir, record.name)).catch(() => undefined);
-      if (exited?.startedAt === record.startedAt) {
-        report.skipped.push({ ...entry, why: "it exited before tmux went away" });
-        continue;
-      }
-      const activity = await readActivity(stateDir, record.name).catch(() => undefined);
-      if (endedOnPurpose(activity, record.startedAt)) {
-        report.skipped.push({ ...entry, why: `it ended on purpose (${activity?.message ?? ""})` });
+      const ended = await runEnded(stateDir, record);
+      if (ended !== undefined) {
+        report.skipped.push({ ...entry, why: ended });
         continue;
       }
       candidates.push(record);
@@ -138,7 +210,7 @@ export class SessionRestore {
     let lockHeld = false;
     for (const record of candidates) {
       const entry = { session: record.name, ref: record.ref };
-      const verdict = "error" in tracks ? fail(`its track could not be read: ${tracks.error}`) : trackVerdict(record, tracks);
+      const verdict = "error" in tracks ? fail(`${TRACK_UNREAD}: ${tracks.error}`) : trackVerdict(record, tracks);
       const checked = "ok" in verdict ? await this.checks(record) : verdict;
       if ("skip" in checked) {
         report.skipped.push({ ...entry, why: checked.skip });
@@ -188,7 +260,8 @@ export class SessionRestore {
   private async finish(report: RestoreReport): Promise<RestoreReport> {
     if (report.dryRun) return report;
     const at = new Date(this.deps.clock.now()).toISOString();
-    const file = { version: 1, at, restored: report.restored, failed: report.failed };
+    // Typed by the schema doctor reads it with, so the two cannot drift apart.
+    const file: RestoreFile = { version: 1, at, restored: report.restored, failed: report.failed };
     try {
       await writeFileAtomic(restoreFile(this.deps.sessions.stateDir), `${JSON.stringify(file, null, 2)}\n`);
     } catch (error) {
@@ -203,7 +276,7 @@ export class SessionRestore {
     const { sessions } = this.deps;
     // 1. Its folder.
     if (record.role === "worker") {
-      if (record.worktree === undefined || !(await isDirectory(record.worktree.path))) return fail("its worktree is gone");
+      if (!(await worktreeThere(record))) return fail("its worktree is gone");
     } else if (!(await isDirectory(record.cwd))) {
       return fail("its folder is gone");
     }
@@ -285,8 +358,8 @@ function trackVerdict(record: SessionRecord, results: TrackResults): Verdict {
   if (record.role === "manager") {
     const own = results.find((r) => sameRef(r.entry.ref, record.ref));
     if (own === undefined) return skip("its track is no longer registered");
-    if (own.error !== undefined) return fail(`its track could not be read: ${own.error.message}`);
-    if (own.view === undefined) return fail("its track could not be read: no view");
+    if (own.error !== undefined) return fail(`${TRACK_UNREAD}: ${own.error.message}`);
+    if (own.view === undefined) return fail(`${TRACK_UNREAD}: no view`);
     if (!own.view.fresh) return fail(RATE_LIMITED);
     if (own.view.track.closed) return skip("its track is closed");
     return OK;
@@ -302,7 +375,7 @@ function trackVerdict(record: SessionRecord, results: TrackResults): Verdict {
     const errors = results.filter((r) => r.error !== undefined);
     if (errors.length > 0) {
       const own = errors.find((r) => record.track !== undefined && sameRef(r.entry.ref, record.track)) ?? errors[0];
-      return fail(`its track could not be read: ${own?.error?.message ?? ""}`);
+      return fail(`${TRACK_UNREAD}: ${own?.error?.message ?? ""}`);
     }
     if (results.some((r) => r.view?.fresh === false)) return fail(RATE_LIMITED);
     return fail("its ticket is on no track Klyro reads");
