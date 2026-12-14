@@ -2,6 +2,9 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import type { Env } from "../paths.js";
+import { readHeredocs } from "./heredocs.js";
+
+export { readHeredocs, type HeredocBody, type HeredocResult } from "./heredocs.js";
 
 /** Klyro's Claude Code plugin, shipped beside dist/ in the package. */
 export function pluginDir(): string {
@@ -80,7 +83,14 @@ export interface GuardContext {
  * worker's Bash sandbox and deny rules (src/sessions/sandbox.ts).
  */
 export function guardBash(command: string, role: string | undefined, context: GuardContext = {}): string | undefined {
-  const stripped = withoutQuoted(command);
+  // Two readings of the command: the heredoc reader's, and main's older one
+  // with its heredoc regex. A command passes only when neither finds a
+  // reason, so the reader can only add refusals, never remove one.
+  return checkReading(command, withoutQuoted(command), role, context) ?? checkReading(command, legacyWithoutQuoted(command), role, context);
+}
+
+/** The checks guardBash runs on one reading (`stripped`) of the command. */
+function checkReading(command: string, stripped: string, role: string | undefined, context: GuardContext): string | undefined {
   // Free text in a call that runs outside the worker's sandbox: checked first,
   // so its reason is the one returned.
   if (role === "worker" && FREE_TEXT_CALL.test(stripped) && (SHELL_EXPANSION.test(command) || !onlyPlainText(command))) return FREE_TEXT_REASON;
@@ -180,14 +190,29 @@ function expandHome(path: string, home: string | undefined): string {
 }
 
 /**
- * Removes heredoc bodies, and unquotes quoted strings while turning their
- * spaces and separators into "·". A quoted argument stays visible to the
- * rules (a quoted merge URL or GraphQL mutation is still caught), but a
- * message that mentions a command neither splits the line nor matches a
- * rule, since every rule is anchored at the start of a part.
+ * Removes heredoc bodies the way the shell reads them (see readHeredocs), and
+ * unquotes quoted strings while turning their spaces and separators into "·".
+ * A quoted argument stays visible to the rules (a quoted merge URL or GraphQL
+ * mutation is still caught), but a message that mentions a command neither
+ * splits the line nor matches a rule, since every rule is anchored at the
+ * start of a part.
  */
 export function withoutQuoted(command: string): string {
+  return unquoted(readHeredocs(command).command);
+}
+
+/**
+ * Main's reading before the heredoc reader: one regex removes heredoc bodies,
+ * then the same quote and backslash pass. guardBash still runs it on every
+ * command, so whatever it refused stays refused.
+ */
+function legacyWithoutQuoted(command: string): string {
   const noHeredocs = command.replace(/<<-?\s*(['"]?)(\w+)\1[^\n]*\n[\s\S]*?\n[ \t]*\2[ \t]*(?=\n|$)/g, "<<HEREDOC");
+  return unquoted(noHeredocs);
+}
+
+/** The quote and backslash pass both readings share. */
+function unquoted(noHeredocs: string): string {
   // Backslashes are read as the shell reads them, left to right, so `\\` is
   // consumed before the character after it. Outside quotes:
   // - a backslash before a line break is removed with it, joining the lines,
