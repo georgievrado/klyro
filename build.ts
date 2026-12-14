@@ -123,6 +123,11 @@ class KlyroBuild extends Build {
     .executes(async () => {
       await ViteTasks.build((s) => s.config("web/vite.config.ts"));
       await assertFileExists("dist/ui/index.html");
+      // The theme script must run before first paint (docs/design.md): before every stylesheet and module script.
+      await assertFileExists("dist/ui/theme.js");
+      const order = (await import("./web/theme-order" + ".ts")) as typeof import("./web/theme-order.js");
+      const problem = order.themeScriptOrderProblem(await FileTasks.readText("dist/ui/index.html"));
+      if (problem !== undefined) throw new Error(`dist/ui/index.html: ${problem}`);
     });
 
   /**
