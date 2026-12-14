@@ -19,6 +19,9 @@ import { dependencyChanges, dependencyCount, markedFirst, markerTail, moreLine, 
 import { hasRollbackSection } from "../quality/pr-body.js";
 import { scenarioDigest, scenarioGap } from "../quality/scenario.js";
 import { watchTrust } from "./trust.js";
+import { Acceptance } from "./acceptance.js";
+
+export { acceptQuestionId, isClerkAcceptQuestion } from "./acceptance.js";
 
 /** A PR must stay ready on the same head this long before it merges, so a quick follow-up push is not raced. */
 export const SETTLE_MS = 120_000;
@@ -71,7 +74,7 @@ export interface PullHost {
 type RiskOutcome = { readonly level: "medium" | "high"; readonly rollback: boolean } | { readonly unknown: string } | undefined;
 
 export interface ClerkDeps {
-  readonly tracks: Pick<TrackService, "read" | "setStatus" | "readBrief">;
+  readonly tracks: Pick<TrackService, "read" | "setStatus" | "readBrief" | "readResult">;
   readonly registry: Pick<TrackRegistry, "list">;
   readonly sessions: Pick<SessionService, "list" | "stop" | "trustProblems" | "answerTrust">;
   readonly events: Pick<EventBus, "append">;
@@ -330,6 +333,10 @@ class TrackRun {
   /** Tickets this run moved to done, as `owner/repo#n`; what was read of them before still says otherwise. */
   readonly finished = new Set<string>();
   private readonly pending: Array<{ key: string; event: NewEvent }> = [];
+  /** Each ticket's brief, read at most once per run and shared by the ships, scenario, risk and acceptance checks; a failed read fails them all. */
+  private readonly briefs = new Map<string, ReturnType<TrackService["readBrief"]>>();
+  /** The `ships: none` acceptance flow, sharing this run's brief reads, events and report. */
+  private readonly accepts: Acceptance;
 
   constructor(
     private readonly deps: ClerkDeps,
@@ -340,7 +347,22 @@ class TrackRun {
     private readonly viewer: string,
     /** Writes the clerk's state now, right after a change on GitHub it must not forget. */
     private readonly save: () => Promise<void>,
-  ) {}
+  ) {
+    this.accepts = new Acceptance(deps, {
+      track,
+      readBrief: (ref) => this.readBrief(ref),
+      emit: (key, event) => this.emit(key, event),
+      act: (line) => this.act(line),
+      note: (line) => this.report.notes.push(line),
+      done: (t) => {
+        if (!this.dry) {
+          delete this.state.heldForMerge[t.toLowerCase()];
+          delete this.state.workerMissing[t.toLowerCase()];
+        }
+        this.finished.add(t);
+      },
+    });
+  }
 
   private get now(): number {
     return this.deps.clock.now();
@@ -348,6 +370,17 @@ class TrackRun {
 
   private get dry(): boolean {
     return this.deps.dryRun === true;
+  }
+
+  /** The ticket's brief as GitHub has it on this run: read fresh once per run, never kept across runs. */
+  private readBrief(ref: IssueRef): ReturnType<TrackService["readBrief"]> {
+    const key = formatIssueRef(ref).toLowerCase();
+    let read = this.briefs.get(key);
+    if (read === undefined) {
+      read = this.deps.tracks.readBrief(ref);
+      this.briefs.set(key, read);
+    }
+    return read;
   }
 
   /** Queues an event unless one with this key was already sent or queued. */
@@ -385,6 +418,8 @@ class TrackRun {
   /** `workerActivity` is the live worker's activity state, when its hooks recorded one. */
   async ticket(ticket: Ticket, workerLive: boolean, workerActivity?: string): Promise<void> {
     const t = formatIssueRef(ticket.ref);
+    // An acceptance question counts only while its ticket is in review.
+    if (!ticket.closed && ticket.status !== "review") await this.accepts.withdraw(ticket, undefined, `${t} left review`);
     // A clerk hold ends when the ticket leaves held; a later hold is the owner's.
     if (ticket.status !== "held") delete this.state.heldForMerge[t.toLowerCase()];
     const clerkHeld = this.state.heldForMerge[t.toLowerCase()] !== undefined;
@@ -417,6 +452,10 @@ class TrackRun {
     }
     // Closed by hand, not by a merge: the owner's call, so leave its labels.
     if (ticket.closed) {
+      // Closed by hand while a question waited: the close is the owner's call, so a later answer must not move it.
+      await this.accepts.withdraw(ticket, undefined, `${t} was closed`, true);
+      // A ships: none ticket closed after its result was accepted, with its status not yet written.
+      if (linked.length === 0 && !isFinished(ticket) && (await this.accepts.hasAcceptAnswer(ticket))) await this.accepts.check(ticket, linked, true);
       for (const p of pulls) await this.withdrawStaleMergeQuestions(p, `${t} was closed`, true);
       return;
     }
@@ -434,6 +473,7 @@ class TrackRun {
         });
       }
       if (ticket.status === "working") this.watchWorker(ticket, workerLive);
+      if (ticket.status === "review") await this.accepts.check(ticket, linked, false);
       return;
     }
     await this.withdrawStaleMergeQuestions(open, `${formatIssueRef(open.ref)} has a new head, ${open.headSha.slice(0, 7)}`);
@@ -536,10 +576,29 @@ class TrackRun {
       return;
     }
 
+    // A ticket that ships nothing never merges a PR, whatever path it would take.
+    let shipsRead;
+    try {
+      shipsRead = await this.readBrief(ticket.ref);
+    } catch (error) {
+      this.report.notes.push(`${pr}: could not read ${t}'s brief to check its ships: line (${(error as Error).message}); not merged this run`);
+      return;
+    }
+    if (shipsRead.brief?.ships === "none") {
+      this.emit(`merge-blocked:ships-none:${key}`, {
+        type: "merge-blocked",
+        ticket: t,
+        pr,
+        detail: `${pr} is open for ${t}, whose brief says ships: none; Klyro does not merge it. Close the PR, or remove the line with klyro brief write`,
+      });
+      return this.notReady(key);
+    }
+
     const dependencies = await this.newDependencies(pull);
     if (dependencies === undefined) return;
-    // The brief is read again right before the question, or, for a held ticket
-    // whose head was asked about already, only once the answer lets it merge.
+    // The scenario is checked against this run's read of the brief right before
+    // the question, or, for a held ticket whose head was asked about already,
+    // only once the answer lets it merge.
     const asked = ticket.status === "held" && this.state.sent[mergeQuestionKey(pr, pull.headSha)] !== undefined;
     const beforeQuestion = asked ? scenario : await this.recheckScenario(ticket, pull, workerBusy);
     if (!letsMerge(beforeQuestion)) return;
@@ -585,8 +644,9 @@ class TrackRun {
    * could edit the issue could otherwise take the scenario out.
    *
    * Once nothing is missing on a head, later runs use what was read then.
-   * `fresh` reads the brief whatever is known: the clerk does so right before
-   * it asks for a merge and before it merges, so a later edit is still seen.
+   * `fresh` checks this run's read of the brief whatever is known: the clerk
+   * does so right before it asks for a merge and before it merges, so an edit
+   * made before this run is still seen.
    */
   private async scenario(ticket: Ticket, pull: LinkedPull, fresh: boolean): Promise<ScenarioCheck> {
     const t = formatIssueRef(ticket.ref);
@@ -600,7 +660,7 @@ class TrackRun {
     delete this.state.scenarios[key];
     let read;
     try {
-      read = await this.deps.tracks.readBrief(ticket.ref);
+      read = await this.readBrief(ticket.ref);
     } catch (error) {
       this.report.notes.push(`${formatIssueRef(pull.ref)}: could not read ${t}'s brief to check its scenario (${(error as Error).message}); not merged this run`);
       return { state: "unread" };
@@ -619,8 +679,8 @@ class TrackRun {
   }
 
   /**
-   * The scenario of a PR that is otherwise ready to merge, with its brief read
-   * again for an edit since the last read. One that went missing is reported,
+   * The scenario of a PR that is otherwise ready to merge, checked against
+   * this run's read of the brief. One that went missing is reported,
    * and the PR starts its settle window over.
    */
   private async recheckScenario(ticket: Ticket, pull: LinkedPull, workerBusy: boolean): Promise<ScenarioCheck> {
@@ -708,7 +768,7 @@ class TrackRun {
     const pr = formatIssueRef(pull.ref);
     let read;
     try {
-      read = await this.deps.tracks.readBrief(ticket.ref);
+      read = await this.readBrief(ticket.ref);
     } catch (error) {
       this.report.notes.push(`${pr}: could not read ${t}'s brief to check its risk (${(error as Error).message}); not asked this run`);
       return "unread";
