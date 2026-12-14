@@ -196,6 +196,12 @@ export const configSchema = z.strictObject({
       acceptedBypass: z.array(z.string().regex(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/, "must be owner/repo")).default([]),
     })
     .prefault({}),
+  watchdog: z
+    .strictObject({
+      /** How long a session must stay stalled, or a track short of startable tickets, before the clerk acts. */
+      thresholdMinutes: z.number().int().min(5).max(240).default(15),
+    })
+    .prefault({}),
   janitor: z
     .strictObject({
       /**

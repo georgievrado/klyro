@@ -85,8 +85,11 @@ export class Inbox {
     if (options.clerk !== true && isRepoTrustInput(input)) {
       throw new DecisionError("only Klyro asks for a standing folder-trust approval (klyro repo-trust ask); a session cannot post one");
     }
-    if (options.clerk !== true && isAcceptInput(input)) {
+    if (options.clerk !== true && claimsReservedPrefix(input, "accept-")) {
       throw new DecisionError(`only Klyro's clerk asks the owner to accept a result; a session cannot post a decision whose id starts with "accept-"`);
+    }
+    if (options.clerk !== true && claimsReservedPrefix(input, "stall-ready-")) {
+      throw new DecisionError(`only Klyro's clerk asks whether to brief a short track; a session cannot post a decision whose id starts with "stall-ready-"`);
     }
     const result = await this.deps.store.post(input, options.fresh !== undefined ? { fresh: options.fresh } : {});
     // Only the post that created it runs the pick; a repeated post leaves it alone.
@@ -235,11 +238,11 @@ function isRepoTrustInput(input: unknown): boolean {
   return value.repoTrust !== undefined || (typeof value.id === "string" && value.id.trim().toLowerCase().startsWith("repo-trust-"));
 }
 
-/** Whether a posted decision claims the clerk's result-acceptance id prefix, in any case. */
-function isAcceptInput(input: unknown): boolean {
+/** Whether a posted decision's id starts with `prefix`, a prefix only Klyro's clerk uses, in any case. */
+function claimsReservedPrefix(input: unknown, prefix: string): boolean {
   if (input === null || typeof input !== "object") return false;
   const id = (input as Record<string, unknown>).id;
-  return typeof id === "string" && id.trim().toLowerCase().startsWith("accept-");
+  return typeof id === "string" && id.trim().toLowerCase().startsWith(prefix);
 }
 
 /** The event text for an answered trust decision: the clerk acts on it, not the manager. */

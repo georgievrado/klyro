@@ -24,6 +24,9 @@ import { DockerJanitor } from "./janitor/docker.js";
 import { formatBytes, readJanitorState } from "./janitor/janitor.js";
 import { readRestoreFile } from "./sessions/restore.js";
 import { safeText } from "./text.js";
+import { ClerkStateStore } from "./pipeline/state.js";
+import { screenLines } from "./sessions/screen-redact.js";
+import { Tmux } from "./sessions/tmux.js";
 import { claudeProjectsDir, readResumedAt, readTriageRuns, TRIAGE_SESSION, triagePause } from "./triage-cost.js";
 import { backendUrl, checkServe, ServeRecordStore } from "./remote/serve.js";
 import { Tailscale } from "./remote/tailscale.js";
@@ -54,6 +57,8 @@ export interface DoctorDeps {
   readonly root?: string;
   /** Lets tests reach a fake GitHub. */
   readonly github?: Pick<GitHubClientOptions, "fetch" | "throttle">;
+  /** A session's screen, or undefined when it cannot be read; by default read from tmux. */
+  readonly readScreen?: (session: string) => Promise<string | undefined>;
 }
 
 const MIN_NODE: readonly [number, number] = [26, 0];
@@ -147,6 +152,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
     guard("sandbox", () => checkSandbox(deps)),
     guard("disk", () => checkDisk(deps)),
     guard("sessions", () => checkRestore(deps)),
+    guard("stalls", () => checkStalls(deps)),
     guard("remote", () => checkRemote(deps)),
     checkGitHub(deps),
     guard("branch protection", () => checkBranchProtection(deps)),
@@ -410,6 +416,48 @@ async function checkRestore(deps: DoctorDeps): Promise<Omit<CheckResult, "name">
   const n = file.failed.length;
   const more = n > RESTORE_ITEMS ? `; and ${n - RESTORE_ITEMS} more (klyro session restore --dry-run lists them)` : "";
   return { status: "warn", detail: `the last restore (${at}) left ${n} failure${n === 1 ? "" : "s"}: ${items.join("; ")}${more}` };
+}
+
+/** Reads a session's screen through tmux, or undefined when it cannot be read. */
+function tmuxScreenReader(deps: DoctorDeps): (session: string) => Promise<string | undefined> {
+  const tmux = new Tmux(deps.run, systemClock, deps.env);
+  return async (session) => {
+    try {
+      return await tmux.capture(session);
+    } catch {
+      return undefined;
+    }
+  };
+}
+
+/** The most stalled sessions the `stalls` check names. */
+const STALL_ITEMS = 5;
+
+/**
+ * Sessions the clerk's stall watchdog found stalled with nothing it could name,
+ * past its threshold (SPEC "Stall watchdog"). Their last lines are read now,
+ * never stored: escaped, cut, with the input box and anything secret-looking hidden.
+ */
+async function checkStalls(deps: DoctorDeps): Promise<Omit<CheckResult, "name">> {
+  const state = await new ClerkStateStore(join(deps.paths.stateDir, "clerk.json")).read();
+  const now = deps.now ?? Date.now();
+  const stalled = Object.values(state.watchdog).filter((e) => e.health !== undefined && e.session !== undefined);
+  if (stalled.length === 0) return { status: "ok", detail: "no stalled sessions" };
+  // Read live on each check, never cached: at most STALL_ITEMS captures, and only while a stall has no cause.
+  const readScreen = deps.readScreen ?? tmuxScreenReader(deps);
+  const items = await Promise.all(
+    stalled.slice(0, STALL_ITEMS).map(async (e) => {
+      const session = e.session ?? "";
+      const minutes = Math.floor((now - e.since) / 60_000);
+      const head = `${safeText(session)} (${safeText(e.ticket ?? e.track)}): ${e.health?.state ?? "idle"} with nothing Klyro can name for ${minutes} min`;
+      const screen = await readScreen(session);
+      return screen === undefined
+        ? `${head}; its screen could not be read: klyro session peek ${safeText(session)}`
+        : `${head}; last lines: ${screenLines(screen)}`;
+    }),
+  );
+  const more = stalled.length > STALL_ITEMS ? `; and ${stalled.length - STALL_ITEMS} more` : "";
+  return { status: "warn", detail: `${stalled.length} stalled session(s): ${items.join("; ")}${more}` };
 }
 
 /** The sandbox probe and `claude --version` are kept this long: doctor runs on every Now page load. */
