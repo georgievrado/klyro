@@ -51,16 +51,109 @@ export function dependencyChanges(files: readonly PullFile[]): string[] {
     const detector = DETECTORS.find((d) => d.match.test(file.filename));
     if (detector === undefined) continue;
     if (file.status === "removed") {
-      if (detector.removalCounts === true) out.push(`${file.filename}: removed; check it by hand`);
+      if (detector.removalCounts === true) out.push(`${file.filename}: ${REMOVED_LINE}`);
       continue;
     }
     if (file.patch === undefined || file.patch === "") {
-      out.push(`${file.filename}: changed, but GitHub sent no diff to read (too large); check it by hand`);
+      out.push(`${file.filename}: ${NO_DIFF_LINE}`);
       continue;
     }
     for (const change of detector.read(file.filename, file.patch)) out.push(`${file.filename}: ${change}`);
   }
-  return out.length > MAX_DEPENDENCY_LINES ? [...out.slice(0, MAX_DEPENDENCY_LINES), `+${out.length - MAX_DEPENDENCY_LINES} more`] : out;
+  if (out.length <= MAX_DEPENDENCY_LINES) return out;
+  // When it cuts, lines marked for a look go first, so the cut never folds one into the count.
+  const ordered = markedFirst(out);
+  return [...ordered.slice(0, MAX_DEPENDENCY_LINES), moreLine(ordered.length - MAX_DEPENDENCY_LINES)];
+}
+
+/** The count entry `dependencyChanges` ends with when it cut the lines; only the last entry is read this way. */
+const MORE = /^\+(\d+) more$/;
+
+/** The count entry for `n` lines not listed: the one place its text is written. */
+export function moreLine(n: number): string {
+  return `+${n} more`;
+}
+
+/** The number a count entry written by `moreLine` holds, or undefined for any other text. */
+export function moreCount(line: string): number | undefined {
+  const match = MORE.exec(line);
+  return match === null ? undefined : Number(match[1]);
+}
+
+/** The ends of a line that asks the owner to check it by hand, and of a package resolved from an unusual host. */
+export const HAND_CHECK = "; check it by hand";
+/** The lines the detectors write for a hand check, after the file; `markerTail` reads the same texts. */
+export const REMOVED_LINE = `removed${HAND_CHECK}`;
+export const NO_DIFF_LINE = `changed, but GitHub sent no diff to read (too large)${HAND_CHECK}`;
+export const touchedLine = (plus: number, minus: number): string => `changed (${plus} lines added, ${minus} removed)${HAND_CHECK}`;
+export const scriptLine = (name: string): string => `script "${name}" changed${HAND_CHECK}`;
+
+/** A text as a regex that matches only itself. */
+const literal = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const RESOLVED_FROM = ", resolved from ";
+
+/** Whether `dependencyChanges` marked the line as needing a look: a hand check or an unusual registry. */
+function isRisky(line: string): boolean {
+  return markerTail(line) !== undefined;
+}
+
+/** The hand-check line forms only `touched` and `packageJson` write. */
+// Built from the writers themselves, with a stand-in for the parts that vary.
+const TOUCHED_LINE = new RegExp(`^${literal(touchedLine(0, 1)).replace("0", "\\d+").replace("1", "\\d+")}$`);
+const SCRIPT_LINE = new RegExp(`^${literal(scriptLine("\u0000")).replace("\u0000", '[^"]*')}$`);
+
+/**
+ * A line's file and the rest: the shortest start, up to a ": ", that a
+ * detector reads. A path may hold ": " itself; a package name after the
+ * file cannot change which detector wrote the line.
+ */
+function lineParts(line: string): { detector: Detector; rest: string } | undefined {
+  for (let at = line.indexOf(": "); at !== -1; at = line.indexOf(": ", at + 1)) {
+    const file = line.slice(0, at);
+    const detector = DETECTORS.find((d) => d.match.test(file));
+    if (detector !== undefined) return { detector, rest: line.slice(at + 2) };
+  }
+  return undefined;
+}
+
+/**
+ * The end of a marked line that names why it is marked: the hand check, or
+ * the unusual hosts it resolves from. Undefined for a line that is not marked.
+ */
+export function markerTail(line: string): string | undefined {
+  // Only a form the line's own detector writes counts, so a package name cannot forge a mark.
+  const parts = lineParts(line);
+  if (parts === undefined) return undefined;
+  const { detector, rest } = parts;
+  if (rest === NO_DIFF_LINE) return HAND_CHECK;
+  if (rest === REMOVED_LINE && detector.removalCounts === true) return HAND_CHECK;
+  if (detector.read === touched && TOUCHED_LINE.test(rest)) return HAND_CHECK;
+  if (detector.read === packageJson && SCRIPT_LINE.test(rest)) return HAND_CHECK;
+  // A lockfile is the PR's own text: a host named in it counts wherever packageLock put it.
+  if (detector.read === packageLock) {
+    const at = rest.indexOf(RESOLVED_FROM);
+    if (at !== -1) return rest.slice(at);
+  }
+  return undefined;
+}
+
+/** The lines marked for a look first, then the rest; each group keeps its order. */
+export function markedFirst(lines: readonly string[]): string[] {
+  return [...lines.filter(isRisky), ...lines.filter((line) => !isRisky(line))];
+}
+
+/** The lines of `dependencyChanges` output, and how many more it counted without listing. */
+export function splitChanges(changes: readonly string[]): { lines: string[]; more: number } {
+  const last = changes.at(-1);
+  const more = last === undefined ? undefined : moreCount(last);
+  if (more === undefined) return { lines: [...changes], more: 0 };
+  return { lines: changes.slice(0, -1), more };
+}
+
+/** How many dependencies `dependencyChanges` found, its `+N more` count included. */
+export function dependencyCount(changes: readonly string[]): number {
+  const { lines, more } = splitChanges(changes);
+  return lines.length + more;
 }
 
 interface DiffLine {
@@ -166,7 +259,7 @@ function packageJson(_file: string, patch: string): string[] {
     (line.kind === "+" ? added : removed).push([name, spec]);
   }
   const changedScripts = [...scripts].filter(([, [before, after]]) => after !== undefined && after !== before).map(([name]) => name);
-  return [...describe(added, removed), ...changedScripts.map((name) => `script "${name}" changed; check it by hand`)];
+  return [...describe(added, removed), ...changedScripts.map(scriptLine)];
 }
 
 /** Where npm and Yarn packages come from; a `resolved` URL elsewhere is named. */
@@ -231,7 +324,7 @@ function packageLock(_file: string, patch: string): string[] {
   }
   const out: string[] = [];
   for (const [name, e] of entries) {
-    const from = [...e.hosts].map((h) => `, resolved from ${h}`).join("");
+    const from = [...e.hosts].map((h) => `${RESOLVED_FROM}${h}`).join("");
     if (e.keyAdded && !e.keyRemoved) out.push(`added ${name}${e.after !== "" ? ` ${e.after}` : ""}${from}`);
     else if (e.keyRemoved && !e.keyAdded) continue;
     else if (e.before !== e.after && (e.before !== "" || e.after !== "")) out.push(`${name} ${e.before || "(unknown)"} -> ${e.after || "(unknown)"}${from}`);
@@ -248,7 +341,7 @@ function touched(_file: string, patch: string): string[] {
   const lines = diffLines(patch);
   const plus = lines.filter((l) => l.kind === "+").length;
   const minus = lines.filter((l) => l.kind === "-").length;
-  return plus + minus === 0 ? [] : [`changed (${plus} lines added, ${minus} removed); check it by hand`];
+  return plus + minus === 0 ? [] : [touchedLine(plus, minus)];
 }
 
 function requirementsTxt(_file: string, patch: string): string[] {

@@ -12,9 +12,10 @@ import { formatIssueRef, type IssueRef, parseIssueRef, sameIssue } from "../tick
 import type { TrackRegistry, TrackSwitches } from "../tracks/registry.js";
 import type { TrackService } from "../tracks/service.js";
 import type { Inbox } from "../decisions/inbox.js";
-import type { Decision } from "../decisions/model.js";
+import { type Decision, MAX_EVIDENCE, MAX_FACT } from "../decisions/model.js";
+import { safeText } from "../text.js";
 import { approvalKey, type ClerkState, type ClerkStateStore, mergeQuestionKey } from "./state.js";
-import { dependencyChanges, type PullFile } from "./dependencies.js";
+import { dependencyChanges, dependencyCount, markedFirst, markerTail, moreLine, type PullFile, splitChanges } from "./dependencies.js";
 import { hasRollbackSection } from "../quality/pr-body.js";
 import { scenarioDigest, scenarioGap } from "../quality/scenario.js";
 import { watchTrust } from "./trust.js";
@@ -728,7 +729,8 @@ class TrackRun {
   private holdReason(ticket: Ticket, dependencies: readonly string[]): string {
     if (ticket.askBeforeMerge) return `${formatIssueRef(ticket.ref)} is labelled klyro:ask-before-merge`;
     if (!this.switches.autoMerge) return `auto_merge is off on the track ${formatIssueRef(this.track)}`;
-    return `it adds or changes ${dependencies.length === 1 ? "a dependency" : `${dependencies.length} dependencies`} (hold_new_dependencies is on)`;
+    const count = dependencyCount(dependencies);
+    return `it adds or changes ${count === 1 ? "a dependency" : `${count} dependencies`} (hold_new_dependencies is on)`;
   }
 
   private mergeQuestion(ticket: Ticket, pull: LinkedPull, id: string, dependencies: readonly string[], scenarioPassed: boolean, risk: RiskOutcome): Record<string, unknown> {
@@ -742,6 +744,17 @@ class TrackRun {
         : "level" in risk
           ? [{ fact: `The brief marks this change risk: ${risk.level}; the PR body has ${risk.rollback ? "a" : "no"} ## Rollback section`, source: pull.url }]
           : [{ fact: `The brief's risk is unknown: ${risk.unknown}`, source: ticket.url }];
+    // Every fact that is not a dependency fact goes here; the dependency facts get the room left.
+    const fixed = [
+      { fact: `Checks passed on the head commit ${pull.headSha.slice(0, 7)}`, source: pull.url },
+      { fact: "A reviewer with write access approved this head, and no change request stands", source: `${pull.url}/files` },
+      { fact: `GitHub reports the merge as ${pull.mergeState}, into the default branch ${pull.baseRef}`, source: pull.url },
+      ...(this.switches.qualityGate
+        ? [{ fact: "Klyro's security gate and code review passed on this head (klyro/security, klyro/review)", source: `${pull.url}#security-and-review` }]
+        : []),
+      ...(scenarioPassed ? [{ fact: "The brief's scenario passed on this head (klyro/scenario)", source: `${pull.url}#security-and-review` }] : []),
+      ...riskFacts,
+    ];
     return {
       id,
       track: formatIssueRef(this.track),
@@ -751,17 +764,7 @@ class TrackRun {
       kind: "approval",
       question: `Merge ${pr} for ${t}${riskTag} into ${pull.baseRef}?`,
       why: `${why}, so Klyro merges only with your go-ahead.`,
-      evidence: [
-        { fact: `Checks passed on the head commit ${pull.headSha.slice(0, 7)}`, source: pull.url },
-        { fact: "A reviewer with write access approved this head, and no change request stands", source: `${pull.url}/files` },
-        { fact: `GitHub reports the merge as ${pull.mergeState}, into the default branch ${pull.baseRef}`, source: pull.url },
-        ...(this.switches.qualityGate
-          ? [{ fact: "Klyro's security gate and code review passed on this head (klyro/security, klyro/review)", source: `${pull.url}#security-and-review` }]
-          : []),
-        ...(scenarioPassed ? [{ fact: "The brief's scenario passed on this head (klyro/scenario)", source: `${pull.url}#security-and-review` }] : []),
-        ...riskFacts,
-        ...dependencies.map((change) => ({ fact: `Dependency: ${change}`, source: `${pull.url}/files` })),
-      ],
+      evidence: mergeEvidence(fixed, dependencies, `${pull.url}/files`),
       options: [
         {
           id: "merge",
@@ -1068,6 +1071,78 @@ export function qualityGateGaps(pull: Pick<LinkedPull, "statuses">, viewer: stri
 /** Whether the clerk asked this decision: may a PR merge? */
 export function isClerkMergeQuestion(decision: Pick<Decision, "posted">): boolean {
   return decision.posted.session === "clerk" && decision.posted.kind === "approval" && decision.posted.id.startsWith("merge-");
+}
+
+/** The most of a marked line's tail a cut fact keeps after its `…`. */
+const MAX_MARKER_TAIL = 300;
+
+const isHighSurrogate = (unit: number) => unit >= 0xd800 && unit <= 0xdbff;
+const isLowSurrogate = (unit: number) => unit >= 0xdc00 && unit <= 0xdfff;
+
+/**
+ * One line as its own fact, cut with `…` when it is longer than a fact may
+ * be. A marked line keeps its marker tail (the hand check, or the hosts it
+ * resolves from) after the `…`, so a long name cannot hide it.
+ */
+function singleFact(line: string): string {
+  const fact = `Dependency: ${line}`;
+  if (fact.length <= MAX_FACT) return fact;
+  let tail = markerTail(line) ?? "";
+  if (tail.length > MAX_MARKER_TAIL) {
+    tail = tail.slice(-MAX_MARKER_TAIL);
+    if (isLowSurrogate(tail.charCodeAt(0))) tail = tail.slice(1);
+  }
+  let cut = fact.slice(0, MAX_FACT - 1 - tail.length);
+  // Never leave half of a surrogate pair at the end.
+  if (isHighSurrogate(cut.charCodeAt(cut.length - 1))) cut = cut.slice(0, -1);
+  return `${cut}…${tail}`;
+}
+
+/** The last fact: whole lines in order, then how many are not shown. */
+function listFact(lines: readonly string[], notShown: number): string {
+  return `Dependencies: ${[...lines, ...(notShown > 0 ? [moreLine(notShown)] : [])].join("; ")}`;
+}
+
+/**
+ * The merge question's dependency facts, at most `room` of them, each within
+ * `MAX_FACT`. Each line is its own fact while they all fit; otherwise the
+ * last fact lists as many more whole lines as fit and how many are not
+ * shown. With dependencies and no room it throws, so the clerk never posts
+ * a question that hides them.
+ */
+export function dependencyFacts(changes: readonly string[], room: number): string[] {
+  const split = splitChanges(changes);
+  // Lines marked for a look come first, so they get their own fact; the rest keep their order.
+  const lines = markedFirst(split.lines).map(safeText);
+  const more = split.more;
+  if (lines.length + more === 0) return [];
+  if (room < 1) throw new Error("no room in the merge question for the dependency facts");
+  if (more === 0 && lines.length <= room) return lines.map(singleFact);
+  const singles = Math.min(room - 1, lines.length);
+  const facts = lines.slice(0, singles).map(singleFact);
+  let listed = 0;
+  for (let i = singles; i < lines.length; i++) {
+    const notShown = lines.length - i - 1 + more;
+    if (listFact(lines.slice(singles, i + 1), notShown).length > MAX_FACT) break;
+    listed += 1;
+  }
+  facts.push(listFact(lines.slice(singles, singles + listed), lines.length - singles - listed + more));
+  return facts;
+}
+
+/**
+ * The merge question's evidence: the fixed facts, then the dependency facts in
+ * the room left. It refuses evidence the inbox would refuse, so a fact added
+ * outside the fixed ones fails here rather than in the store.
+ */
+export function mergeEvidence(
+  fixed: readonly { fact: string; source: string }[],
+  dependencies: readonly string[],
+  source: string,
+): Array<{ fact: string; source: string }> {
+  const evidence = [...fixed, ...dependencyFacts(dependencies, MAX_EVIDENCE - fixed.length).map((fact) => ({ fact, source }))];
+  if (evidence.length > MAX_EVIDENCE) throw new Error(`merge question has ${evidence.length} facts; the inbox allows ${MAX_EVIDENCE}`);
+  return evidence;
 }
 
 /** The base id of the clerk's merge question for one PR at one head. */

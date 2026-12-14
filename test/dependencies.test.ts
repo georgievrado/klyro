@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { dependencyChanges, type PullFile } from "../src/pipeline/dependencies.js";
+import { dependencyChanges, dependencyCount, moreCount, moreLine, type PullFile } from "../src/pipeline/dependencies.js";
+import { packageJsonPatch } from "./dependency-fixtures.js";
 
 const file = (filename: string, patch: string | undefined, status = "modified"): PullFile => ({
   filename,
@@ -155,5 +156,23 @@ describe("dependencyChanges", () => {
   it("finds nothing in a moved but unchanged dependency line", () => {
     const patch = ["@@ -1,4 +1,4 @@", '   "dependencies": {', '-    "zod": "4.1.0",', '+    "zod": "4.1.0"', "   }"].join("\n");
     expect(dependencyChanges([file("package.json", patch)])).toEqual([]);
+  });
+});
+
+describe("the +N more entry and the cut", () => {
+  it("writes and reads the +N more entry in one place", () => {
+    expect(moreLine(10)).toBe("+10 more");
+    expect(moreCount(moreLine(10))).toBe(10);
+    expect(moreCount("package.json: added +3 more 1.0.0")).toBeUndefined();
+  });
+
+  it("counts the +N more entry, and keeps a line marked for a look ahead of the 50-line cut", () => {
+    const patch = packageJsonPatch(60);
+    const changes = dependencyChanges([file("package.json", patch), file("yarn.lock", "@@ -1 +1 @@\n-a\n+b")]);
+    expect(changes[0]).toBe("yarn.lock: changed (1 lines added, 1 removed); check it by hand");
+    expect(changes.at(-1)).toBe("+11 more");
+    expect(dependencyCount(changes)).toBe(61);
+    expect(dependencyCount([...Array.from({ length: 3 }, (_, i) => `package.json: added dep-0${i + 1} 1.0.0`), "+5 more"])).toBe(8);
+    expect(dependencyCount(["package.json: added +3 more 1.0.0"])).toBe(1);
   });
 });
