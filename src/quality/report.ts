@@ -112,6 +112,8 @@ export function settle(input: {
   requiredScanners: readonly ScannerName[];
   /** Problems found in git: the history (historyProblems) and what the scan covered (scanCoverage). */
   history: readonly string[];
+  /** A `## Rollback` problem for a risky brief; listed after every other problem. */
+  rollback?: string;
 }): Settlement {
   const problems = [...input.history];
   const gaps: string[] = [];
@@ -137,6 +139,7 @@ export function settle(input: {
   } else if (input.file.findings.some((f) => f.source === "scanner")) {
     problems.push("scanner findings belong in the security report, not the review report");
   }
+  if (input.rollback !== undefined) problems.push(input.rollback);
   if (problems.length > 0) return { state: "failure", description: problems[0] ?? "", problems, gaps };
   const counts = countDispositions(input.file);
   const gapText = gaps.length > 0 ? `; allowed gap: ${gaps.join(", ")}` : "";
@@ -254,8 +257,9 @@ export async function historyProblems(git: Git, file: FindingsFile, head: string
   return problems;
 }
 
-const QUALITY_START = "<!-- klyro:quality -->";
-const QUALITY_END = "<!-- /klyro:quality -->";
+/** Klyro's quality section in a PR body; hasRollbackSection (pr-body.ts) leaves it out. */
+export const QUALITY_START = "<!-- klyro:quality -->";
+export const QUALITY_END = "<!-- /klyro:quality -->";
 const kindStart = (kind: CheckKind) => `<!-- klyro:${kind} -->`;
 const kindEnd = (kind: CheckKind) => `<!-- /klyro:${kind} -->`;
 

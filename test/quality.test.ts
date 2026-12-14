@@ -33,6 +33,7 @@ import {
   suppressions,
 } from "../src/quality/scan.js";
 import { type CheckedRepo, openChecked } from "../src/quality/checked.js";
+import { hasRollbackSection } from "../src/quality/pr-body.js";
 import { type ProofPlan, type ProofResult, renderProofBlock } from "../src/quality/proof.js";
 import { hiddenFromStatus, noRepoEnv, openWorktree, type OpenWorktree, safeGitEnv } from "../src/sessions/safe-git.js";
 import { parseScenarioFile, renderScenarioBlock, scenarioDigest, settleScenario } from "../src/quality/scenario.js";
@@ -749,6 +750,84 @@ const PROVED = {
   runs: { head: RUN_OK, reverted: RUN_FAILED },
 };
 
+describe("hasRollbackSection", () => {
+  const OPEN = "<!" + "--";
+  const CLOSE = "--" + ">";
+  const FENCE = "```";
+  const lines = (...l: string[]) => l.join("\n");
+
+  it("finds a level 2 Rollback heading with text, fenced text included", () => {
+    expect(hasRollbackSection("## Rollback\n\nRevert, then run x.")).toBe(true);
+    expect(hasRollbackSection(lines("## rollback ##", "", FENCE, "x", FENCE))).toBe(true);
+    expect(hasRollbackSection(lines("## Rollback", "", "### Steps"))).toBe(true);
+  });
+
+  it("refuses a section with no text, a fenced heading, and a level 3 heading", () => {
+    expect(hasRollbackSection("## Rollback\n\n## Next\n\ntext")).toBe(false);
+    expect(hasRollbackSection("## Rollback\n\n# Next\n\ntext")).toBe(false);
+    expect(hasRollbackSection(lines(FENCE, "## Rollback", "", "text", FENCE))).toBe(false);
+    expect(hasRollbackSection("### Rollback\n\ntext")).toBe(false);
+    expect(hasRollbackSection("")).toBe(false);
+  });
+
+  it("leaves out Klyro's quality section", () => {
+    const body = lines("Intro", "<!-- klyro:quality -->", "## Rollback", "", "text", "<!-- /klyro:quality -->");
+    expect(hasRollbackSection(body)).toBe(false);
+  });
+
+  it("leaves out HTML comments as GitHub reads them", () => {
+    expect(hasRollbackSection(lines(OPEN, "## Rollback", "", "text", CLOSE))).toBe(false);
+    expect(hasRollbackSection(lines(`${OPEN} note ${CLOSE}`, "## Rollback", "", "text"))).toBe(true);
+    // A fence line inside a comment opens nothing: the second comment hides the heading.
+    expect(hasRollbackSection(lines(OPEN, FENCE, CLOSE, OPEN, FENCE, "## Rollback", "", "steps", CLOSE, FENCE))).toBe(false);
+    // An opener inside inline code opens nothing: the heading sits inside the fence.
+    expect(hasRollbackSection(lines(`Use \`${OPEN}\` here`, FENCE, CLOSE, "## Rollback", "text", FENCE))).toBe(false);
+    expect(hasRollbackSection(lines("## Rollback", "", `Use \`${OPEN}\` with care.`))).toBe(true);
+    // Text after a one-line comment's closer stays.
+    expect(hasRollbackSection(lines("## Rollback", "", `${OPEN} hidden ${CLOSE} steps`))).toBe(true);
+    expect(hasRollbackSection(lines("## Rollback", "", `${OPEN} hidden ${CLOSE}`))).toBe(false);
+    // An opener with no closer drops the rest of the body.
+    expect(hasRollbackSection(lines(OPEN, "## Rollback", "", "text"))).toBe(false);
+  });
+
+  it("leaves out raw-HTML blocks", () => {
+    expect(hasRollbackSection(lines("<script>", "## Rollback", "", "steps", "</script>"))).toBe(false);
+    expect(hasRollbackSection(lines("<PRE>", "## Rollback", "", "steps"))).toBe(false);
+    expect(hasRollbackSection(lines("<style>", "</STYLE>", "## Rollback", "", "steps"))).toBe(true);
+    // Only the tag name itself opens a block, as in CommonMark.
+    expect(hasRollbackSection(lines("<preview>", "## Rollback", "", "steps"))).toBe(true);
+  });
+
+  it("ends a section at a setext heading, which counts as no text", () => {
+    expect(hasRollbackSection("## Rollback\nNext\n---")).toBe(false);
+    expect(hasRollbackSection("## Rollback\nNext\n===")).toBe(false);
+    expect(hasRollbackSection("Rollback\n---\n\nsteps")).toBe(true);
+    expect(hasRollbackSection("## Rollback\n\nsteps\n\nNext\n---")).toBe(true);
+    // After a list item or a quote, the line is a thematic break, not a setext underline.
+    expect(hasRollbackSection("## Rollback\n- revert\n---")).toBe(true);
+    // Every line of the paragraph above the underline is part of the heading.
+    expect(hasRollbackSection("## Rollback\nNext\nsteps\n---")).toBe(false);
+    expect(hasRollbackSection("## Rollback\n\nsteps\n\nNext\nthing\n===")).toBe(true);
+    expect(hasRollbackSection("Roll\nback\n---\n\nsteps")).toBe(false);
+    expect(hasRollbackSection("## Rollback\n> revert\n---")).toBe(true);
+  });
+
+  it("reads a heading's text without its closing hashes, and a long crafted line in linear time", () => {
+    expect(hasRollbackSection("## Rollback #\n\nsteps")).toBe(true);
+    expect(hasRollbackSection("##\tROLLBACK\t##  \n\nsteps")).toBe(true);
+    expect(hasRollbackSection("##Rollback\n\nsteps")).toBe(false);
+    // A heading line holding a line separator or a lone carriage return is still a heading.
+    expect(hasRollbackSection("## Rollback\n## Next\u2028\n\ntext")).toBe(false);
+    expect(hasRollbackSection("## Rollback\n## Next\r")).toBe(false);
+    // A lone carriage return ends a line, so the heading after it ends the empty section.
+    expect(hasRollbackSection("## Rollback\n\r## Next\n\nx")).toBe(false);
+    expect(hasRollbackSection("## Rollback\r\rsteps")).toBe(true);
+    expect(hasRollbackSection("## Rollback\u2029\n\nsteps")).toBe(true);
+    // A backtracking heading match would take far longer than the test timeout on this line.
+    expect(hasRollbackSection(`## a${" ".repeat(100_000)}\rb\n## Rollback\n\nsteps`)).toBe(true);
+  });
+});
+
 describe("klyro check report", () => {
   async function world(options: { localHead?: string; issue?: string; dirty?: string; hidden?: string; proof?: ProofGit; body?: string } = {}) {
     const gh = new FakeGitHub();
@@ -888,6 +967,52 @@ describe("klyro check report", () => {
   });
 
   const SCENARIO = "1. Run `klyro x`. It prints y.";
+  /** A brief with `line` before its first section, such as `risk: high`. */
+  const briefLine = (line: string) =>
+    `<!-- klyro:brief -->\n${line}\n\n## Goal\n\nG\n\n## Acceptance\n\n- a\n\n## Out of scope\n\nNone.\n\n## Accepted edge cases\n\nNone.\n<!-- /klyro:brief -->`;
+  const PR_BODY = "Adds X.\n\nCloses o/r#2\n\n## What existing users lose\n\nNothing.";
+
+  it("fails the review of a risk: high brief until the PR body has a ## Rollback section", async () => {
+    const w = await world({ issue: briefLine("risk: high") });
+    const missing = await w.report("review", await w.file([]));
+    expect(missing.failed).toBe(true);
+    expect(missing.output).toContain("## Rollback");
+    expect(missing.output).toContain('  open: the brief says risk: high; add a "## Rollback" section');
+    expect(w.gh.statuses.map((s) => [s.context, s.state])).toEqual([["klyro/review", "failure"]]);
+    expect((w.gh.statuses[0]?.description ?? "").startsWith('the brief says risk: high; add a "## Rollback" section')).toBe(true);
+    expect(w.gh.pulls[0]?.body).toContain("- Open: the brief says risk: high");
+    const fixed = await world({ issue: briefLine("risk: high"), body: `${PR_BODY}\n\n## Rollback\n\nRevert, then run x down.` });
+    expect((await fixed.report("review", await fixed.file([]))).failed).toBe(false);
+    expect(fixed.gh.statuses.map((s) => [s.context, s.state])).toEqual([["klyro/review", "success"]]);
+  });
+
+  it("never reads the brief for security, and passes the review of a ticket with no brief the owner last edited", async () => {
+    const w = await world({ issue: briefLine("risk: high") });
+    await saveScan(w.paths.stateDir, scan(ALL_RAN));
+    expect((await w.report("security", await w.file([]))).failed).toBe(false);
+    expect(w.gh.statuses.map((s) => [s.context, s.state])).toEqual([["klyro/security", "success"]]);
+    w.gh.issue("o/r#2").lastEditedBy = "mallory";
+    w.gh.issue("o/r#2").body = briefLine("risk: SECRET-MARKER");
+    expect((await w.report("security", await w.file([]))).failed).toBe(false);
+    const plain = await world({ issue: "text" });
+    plain.gh.issue("o/r#2").lastEditedBy = "owner";
+    expect((await plain.report("review", await plain.file([]))).failed).toBe(false);
+    expect(plain.gh.statuses.map((s) => [s.context, s.state])).toEqual([["klyro/review", "success"]]);
+  });
+
+  it("refuses the review, writing nothing, for a brief that cannot be read or that someone else last edited or removed", async () => {
+    const refused = async (issue: string, editor: string | undefined, error: RegExp) => {
+      const w = await world({ issue });
+      if (editor !== undefined) w.gh.issue("o/r#2").lastEditedBy = editor;
+      await expect(w.report("review", await w.file([]))).rejects.toThrow(error);
+      expect(w.gh.statuses).toEqual([]);
+      expect(w.gh.pulls[0]?.body).toBe(PR_BODY);
+    };
+    await refused(briefLine("risk: high"), "mallory", /someone other than the owner last edited/);
+    await refused(briefLine("risk: SECRET-MARKER"), undefined, /has a brief that cannot be read/);
+    await refused("text", "mallory", /someone other than the owner last edited o\/r#2/);
+    await refused(briefWith(), "mallory", /someone other than the owner last edited/);
+  });
   const briefWith = (scenario?: string) =>
     `<!-- klyro:brief -->\n## Goal\n\nG\n\n## Acceptance\n\n- a\n\n${scenario !== undefined ? `## Scenario\n\n${scenario}\n\n` : ""}## Out of scope\n\nNone.\n\n## Accepted edge cases\n\nNone.\n<!-- /klyro:brief -->`;
   const PASSED = { step: "Run `klyro x`", result: "passed", observed: "printed y" };
