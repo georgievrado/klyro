@@ -2,11 +2,27 @@ import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import type { Command } from "commander";
 import { type ContextDeps, mcpServices } from "../context.js";
-import { createMcpServer, runMcpServer } from "../mcp/server.js";
+import { createMcpServer, type McpWriteServices, runMcpServer } from "../mcp/server.js";
 import { Refusal } from "../refusal.js";
+import { addFriction } from "./extras.js";
+import { addFinding } from "./findings.js";
 import type { CommandIo } from "./tracks.js";
 
 const SESSION_REFUSAL = "klyro mcp is for the owner's own MCP client; a Klyro session reads with the klyro CLI";
+
+/** The session the MCP server's writes are recorded under: the owner's, as from their terminal or the page. */
+const OWNER = "owner";
+
+/**
+ * The MCP server's writes, each the function its CLI command runs, recorded as
+ * session `owner` with no ticket.
+ */
+export function mcpWriteServices(deps: ContextDeps): McpWriteServices {
+  return {
+    addFinding: (input) => addFinding(deps, input, OWNER),
+    addFriction: (input) => addFriction(deps, input, OWNER),
+  };
+}
 
 /** A path as a shell reads it: single-quoted when it holds anything but letters, digits and `/._-`. */
 export function shellQuote(path: string): string {
@@ -22,11 +38,14 @@ export interface McpStdio {
 
 const processStdio = (): McpStdio => ({ input: process.stdin, output: process.stdout, exit: (code) => process.exit(code) });
 
-/** `klyro mcp`: the read-only MCP server for the owner's own MCP client, over stdio. */
+/**
+ * `klyro mcp`: the MCP server for the owner's own MCP client, over stdio. Its tools
+ * read tracks, tickets and decisions, and write only findings and friction entries.
+ */
 export function registerMcpCommands(program: Command, deps: ContextDeps, io: CommandIo & { readonly stdio?: McpStdio }): void {
   program
     .command("mcp")
-    .description("Serve Klyro's read-only MCP server over stdio, for your own MCP client")
+    .description("Serve Klyro's MCP server over stdio, for your own MCP client: reads, plus findings and friction entries")
     .option("--install", "print the `claude mcp add` command that connects Claude Code to it; changes nothing")
     .action(async (options: { install?: boolean }) => {
       // A session already reads all of this with the CLI; an empty value counts as set.
@@ -38,7 +57,7 @@ export function registerMcpCommands(program: Command, deps: ContextDeps, io: Com
       }
       // stdout is the protocol channel: nothing else is written to it.
       const stdio = io.stdio ?? processStdio();
-      await runMcpServer(createMcpServer(mcpServices(deps)), stdio.input, stdio.output);
+      await runMcpServer(createMcpServer({ ...mcpServices(deps), ...mcpWriteServices(deps) }), stdio.input, stdio.output);
       // A read still pending past the grace wait holds a socket or a child process open; the server
       // is closed, so the process ends here, once what it wrote to stdout has gone out.
       await new Promise<void>((resolve) => stdio.output.write("", () => resolve()));
