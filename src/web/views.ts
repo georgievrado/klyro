@@ -2,7 +2,7 @@ import type { Clock } from "../clock.js";
 import type { KlyroConfig } from "../config.js";
 import type { Decision } from "../decisions/model.js";
 import type { DecisionStore } from "../decisions/store.js";
-import { isClerkMergeQuestion } from "../pipeline/clerk.js";
+import { CLERK_SESSION, failedQuestionPull, isClerkMergeQuestion } from "../pipeline/clerk.js";
 import type { EventBus } from "../events/bus.js";
 import type { Escalation } from "../pipeline/state.js";
 import { activityJson } from "../sessions/activity.js";
@@ -14,6 +14,7 @@ import type { TrackEntry, TrackRegistry } from "../tracks/registry.js";
 import type { TrackService, TrackView } from "../tracks/service.js";
 import {
   activityText,
+  duration,
   type HealthItem,
   type NeedItem,
   type NowView,
@@ -237,11 +238,27 @@ export class WebViews {
   /**
    * What the clerk raised to the owner, shown only while the worker is still
    * in the same state since the same time: one that moved on drops off at once.
+   * The clerk's own entries (a merge question the inbox refused) match no
+   * session: the clerk drops them on the first run that posts the question.
+   * They link to the PR (`failedQuestionPull` reads it from the text the
+   * clerk wrote), since the question never reached the Decisions page. Each
+   * failing run writes them again, so their age shows a clerk that stopped.
    */
   private async stillStuck(rows: readonly SessionRow[]): Promise<NeedItem[]> {
+    const now = this.deps.clock.now();
     const raised = await (this.deps.escalations?.() ?? Promise.resolve([])).catch((): readonly Escalation[] => []);
     const items: NeedItem[] = [];
     for (const e of raised) {
+      if (e.session === CLERK_SESSION) {
+        const pull = failedQuestionPull(e.text);
+        const link = pull === undefined ? undefined : `https://github.com/${pull.owner}/${pull.repo}/pull/${pull.number}`;
+        items.push({
+          kind: "ticket",
+          text: `${e.text} (raised ${duration(now - e.at)} ago). Klyro asks again on each clerk run; tell the track's manager if it keeps failing.`,
+          ...(link !== undefined ? { link } : {}),
+        });
+        continue;
+      }
       const row = rows.find((r) => r.name === e.session);
       if (row?.activity === undefined || row.activity.state !== e.state || row.activity.since !== new Date(e.since).toISOString()) continue;
       const next = ESCALATION_ACTION[e.state] ?? ESCALATION_ACTION.quiet;
