@@ -136,7 +136,7 @@ export function registerBriefCommands(program: Command, deps: ContextDeps, io: B
   const hook = program.command("hook").description("Claude Code hooks for Klyro sessions; the plugin runs these");
 
   /** Records what the session did for its activity state. Never fails: a hook must not break the session. */
-  const note = async (input: HookInput, event: ActivityEvent, extra: { message?: string; notificationType?: string } = {}) => {
+  const note = async (input: HookInput, event: ActivityEvent, extra: { message?: string; notificationType?: string; source?: string } = {}) => {
     const session = deps.env.KLYRO_SESSION;
     if (session === undefined || session === "") return;
     try {
@@ -156,7 +156,8 @@ export function registerBriefCommands(program: Command, deps: ContextDeps, io: B
     .description("Print the rules and this session's role as SessionStart context")
     .action(async () => {
       const input = parseJson<SessionStartInput & HookInput>(await io.stdin());
-      await note(input, "start");
+      // parseJson checks no types: keep the source only when it is one Claude Code sends.
+      await note(input, "start", typeof input.source === "string" && START_SOURCES.has(input.source) ? { source: input.source } : {});
       // Started or cleared, the session no longer has the work its run of API errors was about.
       if ((input.source === "startup" || input.source === "clear") && deps.env.KLYRO_SESSION) {
         await clearFailures(deps.paths.stateDir, deps.env.KLYRO_SESSION);
@@ -265,6 +266,9 @@ function firstQuestion(questions: unknown): string {
   const text = (first as { question?: unknown }).question;
   return typeof text === "string" ? text : "";
 }
+
+/** The SessionStart sources Claude Code sends; any other value is not recorded. */
+const START_SOURCES: ReadonlySet<string> = new Set(["startup", "resume", "clear", "compact"]);
 
 /** A hook's input; anything unreadable counts as empty, so a hook never breaks a session. */
 function parseJson<T>(text: string): Partial<T> {
