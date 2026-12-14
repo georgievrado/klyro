@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ASK_FIRST } from "../decisions/model.js";
+import { ASK_FIRST, BATCH_MAX } from "../decisions/model.js";
 import {
   CHANGE_TYPES,
   type DecisionsResponse,
@@ -240,6 +240,7 @@ export const decisionViewSchema = z
   })
   .meta({ id: "DecisionView" });
 export const answeredSchema = decisionViewSchema.extend({ told: z.boolean() }).meta({ id: "AnsweredDecision" });
+export const batchAnsweredSchema = z.strictObject({ decisions: z.array(decisionViewSchema), told: z.boolean() }).meta({ id: "BatchAnsweredDecisions" });
 export const decisionsSchema = z
   .strictObject({
     decisions: z.array(decisionViewSchema),
@@ -267,6 +268,18 @@ export const answerBody = z
     assertion: webauthnResponse.optional(),
   })
   .meta({ id: "AnswerRequest" });
+
+/** Several trust decisions answered with one option: each with the digest the owner saw. */
+const batchEntries = z.array(z.strictObject({ id: z.string().max(120), digest: z.string().max(100) })).min(1).max(BATCH_MAX);
+export const batchChallengeBody = z.strictObject({ entries: batchEntries, chosen: z.string().min(1).max(40) }).meta({ id: "BatchChallengeRequest" });
+export const batchAnswerBody = z
+  .strictObject({
+    entries: batchEntries,
+    chosen: z.string().min(1).max(40),
+    /** A WebAuthn assertion for the batch challenge issued for this list. */
+    assertion: webauthnResponse,
+  })
+  .meta({ id: "BatchAnswerRequest" });
 
 export const settingsChange = z
   .discriminatedUnion("kind", [

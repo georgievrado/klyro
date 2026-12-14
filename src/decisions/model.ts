@@ -98,12 +98,24 @@ export const postSchema = z
 
 export type PostedDecision = z.infer<typeof postSchema> & { readonly id: string };
 
+/** The most trust decisions one batch answer covers. */
+export const BATCH_MAX = 20;
+
 const signatureSchema = z.strictObject({
   credentialId: z.string(),
   /** The random part of the challenge; the rest is derived from the decision and the answer. */
   nonce: z.string(),
   /** The WebAuthn assertion as the browser returned it (JSON). */
   assertion: z.record(z.string(), z.unknown()),
+  /**
+   * Set when one signature answered several trust decisions at once: the sorted
+   * list of each one's id, digest and the chosen option, as the owner signed it.
+   */
+  batch: z
+    .array(z.strictObject({ id: z.string(), digest: z.string(), chosen: z.string() }))
+    .min(1)
+    .max(BATCH_MAX)
+    .optional(),
 });
 export type AnswerSignature = z.infer<typeof signatureSchema>;
 
@@ -209,6 +221,11 @@ export function needsSignature(decision: Pick<Decision, "posted">, requireSignat
   // Trusting a folder weakens a safety check, so it is signed whatever the track's switch says (SPEC "Signed changes").
   if (decision.posted.askFirst === "trust-folder") return true;
   return decision.posted.askFirst !== undefined && requireSignature;
+}
+
+/** A decision that asks the owner to trust a folder: only Klyro's clerk posts, acts on or withdraws it. */
+export function isTrustDecision(decision: Pick<Decision, "posted">): boolean {
+  return decision.posted.askFirst === "trust-folder";
 }
 
 export function optionLabel(decision: Pick<Decision, "posted">, id: string): string {

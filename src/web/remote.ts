@@ -1,8 +1,8 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { z } from "zod";
 import type { Clock } from "../clock.js";
-import { type Inbox, isTrustDecision } from "../decisions/inbox.js";
-import type { PublicDecision } from "../decisions/model.js";
+import type { Inbox } from "../decisions/inbox.js";
+import { isTrustDecision, type PublicDecision } from "../decisions/model.js";
 import { type SignedAction, SignatureError, Signer } from "../decisions/passkey.js";
 import { EnrollmentError, type EnrollmentStore, type RemoteKeyStore } from "../decisions/remote-keys.js";
 import { serveOrigin } from "../remote/serve.js";
@@ -11,7 +11,7 @@ import type { SettingsService } from "../settings.js";
 import type { UpdatesService } from "../updates.js";
 import { apiPath, assertHandlers, type Handlers, openApiText, STREAMED } from "./api.js";
 import type { LiveFeed } from "./feed.js";
-import type { answerBody, challengeBody, passkeyOptionsBody, registerBody, settingsBody, signChallengeBody, updateRunBody } from "./schemas.js";
+import type { answerBody, batchAnswerBody, batchChallengeBody, challengeBody, passkeyOptionsBody, registerBody, settingsBody, signChallengeBody, updateRunBody } from "./schemas.js";
 import { close, DEFAULT_UI_DIR, dispatch, HttpError, listen, redirect, refuseUpgrade, SECURITY_HEADERS, send, serveApp, withdraw } from "./server.js";
 import type { SessionTerminals } from "./terminal.js";
 import type { awayBody, withdrawBody } from "./schemas-actions.js";
@@ -239,6 +239,17 @@ function remoteHandlers(deps: RemoteServerDeps, signer: Signer): Handlers {
       );
       deps.onAnswered?.(result.view.decision);
       return { ...result.view, told: result.told };
+    },
+    postDecisionBatchChallenge: async ({ body }) => {
+      const input = body as z.infer<typeof batchChallengeBody>;
+      return signer.batchOptions(await deps.inbox.batchDecisions(input.entries), input.chosen);
+    },
+    postDecisionBatchAnswer: async ({ body }) => {
+      const input = body as z.infer<typeof batchAnswerBody>;
+      // Signed with a passkey registered on this origin.
+      const result = await deps.inbox.answerBatch({ entries: input.entries, chosen: input.chosen, by: "remote", assertion: input.assertion as never }, signer);
+      for (const view of result.views) deps.onAnswered?.(view.decision);
+      return { decisions: result.views, told: result.told };
     },
     postSettings: async ({ body }) => {
       const { assertion, ...change } = body as z.infer<typeof settingsBody>;
