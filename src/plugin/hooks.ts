@@ -89,8 +89,10 @@ export function guardBash(command: string, role: string | undefined, context: Gu
   if (DOWNLOAD_TO_SHELL.some((pattern) => pattern.test(stripped))) return DOWNLOAD_REASON;
   // Each part of a chain, pipe or background `&` is checked on its own, after
   // heredoc bodies are removed and quoted text is made one word (see withoutQuoted).
-  // An `&` in a redirection (`2>&1`, `>&2`, `&>file`) is not a separator.
-  for (const part of stripped.split(/&&|\|\||;|\||\n|(?<![<>])&(?!>)/)) {
+  // An `&` in a redirection (`2>&1`, `>&2`, `&>file`) is not a separator, and
+  // neither is the `|` of a clobber redirect (`>|file`): every `>` left after
+  // withoutQuoted is a real redirect.
+  for (const part of stripped.split(/&&|\|\||;|(?<!>)\||\n|(?<![<>])&(?!>)/)) {
     const reason = guardOne(part.trim(), role) ?? guardPaths(part, context) ?? (role === "worker" ? ghFileReason(part.trim(), context) : undefined);
     if (reason !== undefined) return reason;
   }
@@ -106,9 +108,13 @@ const SHELLS = String.raw`(?:sudo(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+)?(?:env\s+(?:\
 const FETCH = String.raw`(?:\S*/)?(?:curl|wget)\b`;
 const DOWNLOAD_TO_SHELL: readonly RegExp[] = [
   // curl … | sh, wget -O- … | python, curl … | tee f | sudo sh
-  // The span may hold a redirect with `&` (`2>&1`, `<&0`, `&>f`), an escaped `\;`
-  // or `\&`, and the pipe may be `|&`. A lone `&` ends it: the download then runs
-  // in the background, and no shell reads what it prints. Each character fits
+  // The span may hold a redirect with `&` (`2>&1`, `<&0`, `&>f`), and the pipe
+  // may be `|&`. An escaped `\;`, `\&` or `\|` reaches it as "\u00a6" (see
+  // withoutQuoted), which any span character fits. A `\;` or `\&` left in the
+  // input is a literal backslash before a real separator (`\\;` in the shell):
+  // the span still runs across it, which can only refuse more, never less.
+  // A lone `&` ends it: the download then runs in the background, and no
+  // shell reads what it prints. Each character fits
   // one alternative only (`[<>]&` and `\\[;&]` written as lookbehinds), or a
   // run of `\&>` or `<&>` would backtrack exponentially and time the guard out.
   new RegExp(String.raw`(?:^|[\s;&(])${FETCH}(?:[^;&\n]|(?<=\\);|&(?<=[\\<>]&)|&(?=>)(?<![\\<>]&))*\|&?\s*${SHELLS}`),
@@ -138,7 +144,7 @@ const ENV_REASON = "A session reads .env files only inside its own folder; anoth
  * spaces in it (a message: withoutQuoted joins it with "·") is text, not a path.
  */
 function guardPaths(part: string, context: GuardContext): string | undefined {
-  for (const word of part.split(/[\s=<>@]+/)) {
+  for (const word of part.split(/[\s=<>@|]+/)) {
     if (word === "" || word.includes("\u00b7")) continue;
     const reason = pathReason(word, context);
     if (reason !== undefined) return reason;
@@ -188,8 +194,12 @@ export function withoutQuoted(command: string): string {
   //   even in the middle of a word;
   // - `\<` and `\>` become "\u2039" and "\u203a", text and never a redirect, so every `<`
   //   and `>` left in the result is a real redirect;
-  // - before whitespace, `;`, `&` or `|` the backslash is kept, so an escaped
-  //   space still holds a path together;
+  // - `\;`, `\&` and `\|` become "\u00a6", one character that is text and
+  //   never a separator, so the split cannot cut a command where the shell
+  //   does not. A `\;` left in the result is a literal backslash followed by
+  //   a real separator (`\\;` in the shell);
+  // - before whitespace the backslash is kept, so an escaped space still holds
+  //   a path together;
   // - before anything else it is dropped: `k\lyro` reads as `klyro`.
   // Inside double quotes only a backslash before `$`, a backtick, `"`, `\` or a
   // line break is dropped; inside single quotes every backslash stays. Quoted
@@ -199,7 +209,8 @@ export function withoutQuoted(command: string): string {
       if (m === "\\\n") return "";
       if (m === "\\<") return "\u2039";
       if (m === "\\>") return "\u203a";
-      return /^\\[^\s;&|]$/.test(m) ? m.slice(1) : m;
+      if (/^\\[;&|]$/.test(m)) return "\u00a6";
+      return /^\\\S$/.test(m) ? m.slice(1) : m;
     }
     const text = single ?? (double ?? "").replace(/\\(\n|[$\x60"\\])/g, (_, c: string) => (c === "\n" ? "" : c));
     return text.replace(/[\s;&|]/g, "\u00b7").replace(/</g, "\u2039").replace(/>/g, "\u203a");
@@ -275,7 +286,7 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
     new RegExp(`${START}(?:npm|pnpm|yarn)\\s+(?:config\\s+(?:set|edit|delete)|set|login|adduser|logout|token)\\b`),
     "A session never changes registry sign-in or config; tokens stay as the owner set them.",
   ],
-  [/>>?\s*[^\s\u00b7]*\.npmrc(?=[\s)]|$)/, "A session never writes to a .npmrc: registry tokens stay as the owner set them."],
+  [/>(?:>|\|)?\s*[^\s\u00b7]*\.npmrc(?=[\s)]|$)/, "A session never writes to a .npmrc: registry tokens stay as the owner set them."],
   [/(?:^|[\s:])_auth(?:Token)?\s*=/, "A session never writes registry tokens."],
   [
     new RegExp(`${START}(?:\\S*\\/)?claude\\b.*\\s--(?:dangerously-skip-permissions|allow-dangerously-skip-permissions|settings|setting-sources|permission-mode)(?=[\\s=]|$)`),
