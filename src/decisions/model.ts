@@ -51,6 +51,24 @@ export const trustSchema = z.strictObject({
 });
 export type TrustTarget = z.infer<typeof trustSchema>;
 
+/** The option of a standing folder-trust approval by which the owner declines it. */
+export const REPO_TRUST_ASK_EACH_TIME = "ask-each-time";
+
+/** Whether `text` names a repository as `owner/repo`, as GitHub names allow, with a repo part other than `.` and `..`. */
+export function isRepoName(text: string): boolean {
+  if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(text)) return false;
+  const repo = text.slice(text.indexOf("/") + 1);
+  return repo !== "." && repo !== "..";
+}
+
+/** The repository a standing folder-trust approval covers, and when it ends (SPEC "Decision inbox"). */
+export const repoTrustSchema = z.strictObject({
+  /** `owner/repo` in lower case. */
+  repo: z.string().refine((repo) => isRepoName(repo) && repo === repo.toLowerCase(), { message: "must be owner/repo in lower case" }),
+  expiresAt: z.iso.datetime(),
+});
+export type RepoTrust = z.infer<typeof repoTrustSchema>;
+
 export const optionSchema = z.strictObject({
   id: z.string().regex(OPTION_ID, "use lowercase letters, digits and dashes"),
   label: text(120).refine((label) => !/^option\s*[a-z0-9]?$/i.test(label), { message: 'say what the option does, not "Option A"' }),
@@ -85,6 +103,8 @@ export const postSchema = z
     important: z.boolean().default(false),
     /** Only on a "trust-folder" decision, which only Klyro's clerk posts. */
     trust: trustSchema.optional(),
+    /** Only on a standing folder-trust approval, which only `klyro repo-trust ask` posts. */
+    repoTrust: repoTrustSchema.optional(),
   })
   .superRefine((value, ctx) => {
     if ((value.trust !== undefined) !== (value.askFirst === "trust-folder")) {
@@ -93,6 +113,15 @@ export const postSchema = z
     if (value.trust !== undefined) {
       if (value.session !== "clerk") ctx.addIssue({ code: "custom", path: ["session"], message: 'a trust-folder decision is posted by "clerk"' });
       if (value.id?.startsWith("trust-") !== true) ctx.addIssue({ code: "custom", path: ["id"], message: 'a trust-folder decision has an id that starts with "trust-"' });
+    }
+    if (value.repoTrust !== undefined) {
+      if (value.askFirst !== "loosen-access") ctx.addIssue({ code: "custom", path: ["askFirst"], message: 'a repo-trust decision asks before "loosen-access"' });
+      if (value.session !== "clerk") ctx.addIssue({ code: "custom", path: ["session"], message: 'a repo-trust decision is posted by "clerk"' });
+      if (value.id?.startsWith("repo-trust-") !== true) ctx.addIssue({ code: "custom", path: ["id"], message: 'a repo-trust decision has an id that starts with "repo-trust-"' });
+      if (value.ticket !== undefined) ctx.addIssue({ code: "custom", path: ["ticket"], message: "a repo-trust decision names no ticket" });
+      if (value.pr !== undefined) ctx.addIssue({ code: "custom", path: ["pr"], message: "a repo-trust decision names no pr" });
+    } else if (value.id?.startsWith("repo-trust-") === true) {
+      ctx.addIssue({ code: "custom", path: ["repoTrust"], message: 'a decision whose id starts with "repo-trust-" has repoTrust' });
     }
     const ids = value.options.map((o) => o.id);
     const dup = ids.find((id, i) => ids.indexOf(id) !== i);
@@ -226,12 +255,19 @@ export function defaultId(question: string, now: Date): string {
 export function needsSignature(decision: Pick<Decision, "posted">, requireSignature: boolean): boolean {
   // Trusting a folder weakens a safety check, so it is signed whatever the track's switch says (SPEC "Signed changes").
   if (decision.posted.askFirst === "trust-folder") return true;
+  // A standing folder-trust approval lets the clerk trust folders unseen: always signed too.
+  if (isRepoTrustDecision(decision)) return true;
   return decision.posted.askFirst !== undefined && requireSignature;
 }
 
 /** A decision that asks the owner to trust a folder: only Klyro's clerk posts, acts on or withdraws it. */
 export function isTrustDecision(decision: Pick<Decision, "posted">): boolean {
   return decision.posted.askFirst === "trust-folder";
+}
+
+/** A standing folder-trust approval for one repository: never marked acted on, so the owner can always revoke it. */
+export function isRepoTrustDecision(decision: Pick<Decision, "posted">): boolean {
+  return decision.posted.repoTrust !== undefined;
 }
 
 export function optionLabel(decision: Pick<Decision, "posted">, id: string): string {
