@@ -10,6 +10,7 @@ import { reportsDir } from "./scorecard.js";
 import { localDate } from "./snapshot.js";
 import { safeText } from "./text.js";
 import { parseRepoName } from "./tickets/ref.js";
+import type { MemoryDigestRepo } from "./memory-digest-types.js";
 
 /**
  * The daily repo memory digest: once a day, for each repo whose memory changed
@@ -346,11 +347,162 @@ async function prune(stateDir: string, today: string): Promise<void> {
   }
   const cutoff = Date.parse(`${today}T00:00:00Z`) - KEEP_DAYS * DAY;
   for (const name of names) {
-    const date = /^memory-(\d{4}-\d{2}-\d{2})\.md$/.exec(name)?.[1];
+    const date = digestDate(name);
     if (date === undefined) continue;
-    const at = Date.parse(`${date}T00:00:00Z`);
-    // A date that does not format back to itself, such as 2026-02-30, is not a digest's.
-    if (Number.isNaN(at) || new Date(at).toISOString().slice(0, 10) !== date) continue;
-    if (at < cutoff) await rm(join(dir, name), { force: true });
+    if (Date.parse(`${date}T00:00:00Z`) < cutoff) await rm(join(dir, name), { force: true });
   }
+}
+
+/** The date of a `memory-<YYYY-MM-DD>.md` name whose date is a real calendar date. */
+export function digestDate(name: string): string | undefined {
+  const date = /^memory-(\d{4}-\d{2}-\d{2})\.md$/.exec(name)?.[1];
+  if (date === undefined) return undefined;
+  const at = Date.parse(`${date}T00:00:00Z`);
+  // A date that does not format back to itself, such as 2026-02-30, is not a digest's.
+  if (Number.isNaN(at) || new Date(at).toISOString().slice(0, 10) !== date) return undefined;
+  return date;
+}
+
+/** The newest digest in `reports/`, by the date in its name; none when the folder or a digest is missing. */
+export async function latestDigest(stateDir: string): Promise<{ file: string; date: string } | undefined> {
+  const dir = reportsDir(stateDir);
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch (error) {
+    if (isNotFound(error)) return undefined;
+    throw error;
+  }
+  let newest: string | undefined;
+  for (const name of names) {
+    const date = digestDate(name);
+    if (date !== undefined && (newest === undefined || date > newest)) newest = date;
+  }
+  return newest === undefined ? undefined : { file: digestFile(stateDir, newest), date: newest };
+}
+
+const SINCE_LINE = /^Since (.+): (\d+) added, (\d+) retired, (\d+) recalls?\.$/;
+const OPEN_FENCE = /^(`{3,})text$/;
+const MORE_LINE = /^And (\d+) more (added|retired); klyro recall (\S+) --all lists them\.$/;
+
+/**
+ * Reads one digest file. It accepts exactly what `memoryDigest` writes, plus
+ * blank lines anywhere outside a facts block:
+ * - line 1 is the title for `date`;
+ * - before the first section, exactly one cost line (`DIGEST_COST`) and nothing else;
+ * - one or more sections, each a `## owner/repo` heading whose repo no earlier
+ *   section has, then its Since line, then `No facts to list.` or a facts block
+ *   (a fence of 3 or more backticks and `text`, its lines taken as they are, up to
+ *   the same fence), then at most one `And <n> more added` and one
+ *   `And <n> more retired` line, each naming the section's own repo;
+ * - every count a safe integer, and no facts block left open at the end.
+ * Anything else throws `line <n>: <rule>`; the message never holds the file's own text.
+ */
+export function parseDigest(text: string, date: string): MemoryDigestRepo[] {
+  const lines = text.split("\n");
+  function fail(index: number, rule: string): never {
+    throw new Error(`line ${index + 1}: ${rule}`);
+  }
+  const count = (raw: string, index: number): number => {
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n)) fail(index, "count too large");
+    return n;
+  };
+  if (lines[0] !== title(date)) fail(0, `not the title for ${date}`);
+
+  interface Draft {
+    repo: string;
+    /** The heading's line, which a section's own errors name. */
+    start: number;
+    since?: { since: string; added: number; retired: number; recalls: number };
+    lines?: string[];
+    moreAdded?: number;
+    moreRetired?: number;
+  }
+  const repos: MemoryDigestRepo[] = [];
+  const seen = new Set<string>();
+  let current: Draft | undefined;
+  // The writer puts exactly one cost line between the title and the first section.
+  let costSeen = false;
+  let fence: string | undefined;
+  let block: string[] = [];
+  const finish = () => {
+    if (current === undefined) return;
+    if (current.since === undefined) fail(current.start, "section has no Since line");
+    if (current.lines === undefined) fail(current.start, "section has no facts block");
+    repos.push({
+      repo: current.repo,
+      ...current.since,
+      lines: current.lines,
+      moreAdded: current.moreAdded ?? 0,
+      moreRetired: current.moreRetired ?? 0,
+    });
+  };
+
+  for (const [i, line] of lines.entries()) {
+    if (i === 0) continue;
+    if (fence !== undefined) {
+      if (line === fence) {
+        if (current === undefined) fail(i, "facts block outside a section");
+        current.lines = block;
+        fence = undefined;
+      } else {
+        block.push(line);
+      }
+      continue;
+    }
+    if (line === "") continue;
+    const heading = headingRepo(line);
+    if (heading !== undefined) {
+      if (!costSeen) fail(i, "no cost line before the first section");
+      finish();
+      if (seen.has(heading)) fail(i, "repo heading repeated");
+      seen.add(heading);
+      current = { repo: heading, start: i };
+      continue;
+    }
+    if (current === undefined) {
+      if (line !== DIGEST_COST) fail(i, "unexpected line before the first section");
+      if (costSeen) fail(i, "cost line repeated");
+      costSeen = true;
+      continue;
+    }
+    if (current.since === undefined) {
+      const m = SINCE_LINE.exec(line);
+      if (m === null) fail(i, "expected the Since line");
+      const [, since, added, retired, recalls] = m;
+      current.since = {
+        since: since ?? fail(i, "expected the Since line"),
+        added: count(added ?? fail(i, "expected the Since line"), i),
+        retired: count(retired ?? fail(i, "expected the Since line"), i),
+        recalls: count(recalls ?? fail(i, "expected the Since line"), i),
+      };
+      continue;
+    }
+    if (current.lines === undefined) {
+      if (line === "No facts to list.") {
+        current.lines = [];
+        continue;
+      }
+      const open = OPEN_FENCE.exec(line);
+      if (open === null) fail(i, "expected a facts block or No facts to list.");
+      fence = open[1] ?? fail(i, "expected a facts block or No facts to list.");
+      block = [];
+      continue;
+    }
+    const more = MORE_LINE.exec(line);
+    if (more === null) fail(i, "unexpected line in a section");
+    const [, n, kind, repo] = more;
+    // The writer names the section's own repo, as its heading does.
+    if (headingRepo(`## ${repo ?? ""}`) !== current.repo) fail(i, "And line names another repo");
+    const key = kind === "added" ? "moreAdded" : "moreRetired";
+    if (current[key] !== undefined) fail(i, "And line repeated");
+    current[key] = count(n ?? fail(i, "unexpected line in a section"), i);
+  }
+  // The file's last line: the writer ends it with a newline, which split leaves as an empty last element.
+  const last = Math.max(0, text.endsWith("\n") ? lines.length - 2 : lines.length - 1);
+  if (fence !== undefined) fail(last, "facts block not closed");
+  if (current === undefined) fail(last, "no repo section");
+  finish();
+  return repos;
 }
