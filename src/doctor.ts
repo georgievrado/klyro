@@ -6,6 +6,7 @@ import type { Runner } from "./exec.js";
 import { ensurePrivateDir, writeFileAtomic } from "./fsutil.js";
 import { type BranchProtection, bypassGaps, readBranchProtection, ruleGaps } from "./github/protection.js";
 import { SearchCache } from "./github/search-cache.js";
+import { codexReadiness } from "./sessions/codex.js";
 import { type SandboxSupport, sandboxReadiness } from "./sessions/sandbox.js";
 import type { TrackJson } from "./github/ref-json.js";
 import { githubParts } from "./github/refs.js";
@@ -85,13 +86,17 @@ const TOOLS: ReadonlyArray<readonly [string, string, string]> = [
 
 /** Runs every setup check. Never throws: a check that errors reports `fail`. */
 export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
+  const codex = await loadConfig(deps.paths.configFile).then(r => r.config.sessions.runtime === "codex", () => false);
   const checks: Array<Promise<CheckResult>> = [
     guard("node", async () => checkNode(deps.nodeVersion)),
     guard("platform", async () => {
       const platform = detectPlatform({ platform: deps.platform, run: deps.run, paths: deps.paths, env: deps.env });
       return { status: "ok", detail: `${platform.name}, jobs via ${platform.scheduler.kind}` };
     }),
-    ...TOOLS.map(([tool, flag, why]) =>
+    ...TOOLS.map(([tool, flag, why]) => codex && tool === "claude" ? guard("codex", async () => {
+      const support = await codexReadiness(deps.run);
+      return { status: support.ok ? "ok" : "fail", detail: support.detail };
+    }) :
       guard(tool, async () => {
         const result = await deps.run(tool, [flag], { timeoutMs: 15_000 });
         if (result.code !== 0) return { status: "fail", detail: `not found or not working (${why})` };
@@ -395,6 +400,7 @@ async function checkSandbox(deps: DoctorDeps): Promise<Omit<CheckResult, "name">
     if (error instanceof ConfigError) return { status: "warn", detail: "not checked: the config cannot be read" };
     throw error;
   }
+  if (config.sessions.runtime === "codex") return { status: "warn", detail: "Codex workspace-write with untrusted approvals. Review Klyro hooks with /hooks before working." };
   const options = config.sessions.sandbox;
   if (!options.enabled) return { status: "warn", detail: "off (sessions.sandbox.enabled): workers run without deny rules or the Bash sandbox" };
   const support = await cachedReadiness(deps, config.sessions.claude);
