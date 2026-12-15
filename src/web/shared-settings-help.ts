@@ -185,7 +185,7 @@ const CONFIG_HELP: SettingsHelp = {
     default: "claude",
     options: [
       { value: "claude", text: "Claude Code with the Klyro plugin." },
-      { value: "codex", text: "Codex CLI with workspace-write and untrusted approvals." },
+      { value: "codex", text: "Codex CLI with workspace-write and on-request approvals." },
     ],
     risk: "high",
     confirm: { text: "New sessions will use a different sandbox and approval model. Switch runtime?" },
