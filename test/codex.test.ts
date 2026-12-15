@@ -35,3 +35,17 @@ it("resumes only a thread with matching Codex session metadata and folder", asyn
   expect(await codexConversation(root, record, root)).toEqual({ id });
   expect(await codexConversation(root, { ...record, cwd: "/other" }, root)).toHaveProperty("fail");
 });
+
+it("requires enabled, trusted hooks for the actual Klyro executable", async () => {
+  const { pendingHooks } = await import("../src/sessions/codex-trust.js");
+  const hooks = ["sessionStart", "userPromptSubmit", "preToolUse", "stop"].map((eventName, i) => ({
+    eventName, source: "sessionFlags", enabled: true, trustStatus: "trusted", matcher: i === 2 ? "^Bash$" : null,
+    command: "'node' 'bin' hook " + ["session-start", "prompt", "guard-bash", "stop"][i],
+  }));
+  expect(pendingHooks(hooks, "node", "bin")).toEqual([]);
+  expect(pendingHooks(hooks, "node", "other")).toHaveLength(4);
+  hooks[0]!.enabled = false;
+  hooks[1]!.trustStatus = "modified";
+  hooks[2]!.trustStatus = "untrusted";
+  expect(pendingHooks(hooks.slice(0, 3), "node", "bin")).toHaveLength(4);
+});

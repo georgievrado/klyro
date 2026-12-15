@@ -18,19 +18,24 @@ function quote(s: string) {
   return "'" + s.replaceAll("'", "'\\''") + "'";
 }
 
+export function hookCommands(node: string, bin: string) {
+  const hook = (event: string, name: string, matcher?: string) => ({
+    event, matcher, command: quote(node) + " " + quote(bin) + " hook " + name,
+  });
+  return [
+    hook("SessionStart", "session-start"),
+    hook("UserPromptSubmit", "prompt"),
+    hook("PreToolUse", "guard-bash", "^Bash$"),
+    hook("Stop", "stop"),
+  ];
+}
+
 /** Scope hooks to this launch. Codex still asks the owner to trust new hooks. */
 export function codexHooks(node: string, bin: string) {
-  const hook = (event: string, name: string, matcher?: string) => {
-    const command = JSON.stringify(quote(node) + " " + quote(bin) + " hook " + name);
+  return hookCommands(node, bin).flatMap(({ event, matcher, command }) => {
     const match = matcher ? "matcher=" + JSON.stringify(matcher) + "," : "";
-    return ["-c", "hooks." + event + "=[{" + match + 'hooks=[{type="command",command=' + command + ",timeout=30}]}]"];
-  };
-  return [
-    ...hook("SessionStart", "session-start"),
-    ...hook("UserPromptSubmit", "prompt"),
-    ...hook("PreToolUse", "guard-bash", "^Bash$"),
-    ...hook("Stop", "stop"),
-  ];
+    return ["-c", "hooks." + event + "=[{" + match + 'hooks=[{type="command",command=' + JSON.stringify(command) + ",timeout=30}]}]"];
+  });
 }
 
 export async function codexCommand(role: Role, plugin: string, node: string, bin: string, additions: string) {

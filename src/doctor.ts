@@ -6,6 +6,8 @@ import type { Runner } from "./exec.js";
 import { ensurePrivateDir, writeFileAtomic } from "./fsutil.js";
 import { type BranchProtection, bypassGaps, readBranchProtection, ruleGaps } from "./github/protection.js";
 import { SearchCache } from "./github/search-cache.js";
+import { inspectCodexHooks } from "./sessions/codex-trust.js";
+import { fileURLToPath } from "node:url";
 import { codexReadiness } from "./sessions/codex.js";
 import { type SandboxSupport, sandboxReadiness } from "./sessions/sandbox.js";
 import type { TrackJson } from "./github/ref-json.js";
@@ -400,7 +402,13 @@ async function checkSandbox(deps: DoctorDeps): Promise<Omit<CheckResult, "name">
     if (error instanceof ConfigError) return { status: "warn", detail: "not checked: the config cannot be read" };
     throw error;
   }
-  if (config.sessions.runtime === "codex") return { status: "warn", detail: "Codex workspace-write with untrusted approvals. Review Klyro hooks with /hooks before working." };
+  if (config.sessions.runtime === "codex") {
+    const pending = await inspectCodexHooks(process.execPath, fileURLToPath(new URL("./bin.js", import.meta.url)));
+    const policy = "Codex workspace-write with untrusted approvals.";
+    if (!pending) return { status: "warn", detail: policy + " Could not verify hooks. Check /hooks in a Klyro Codex session." };
+    if (pending.length) return { status: "warn", detail: policy + " Review missing, disabled or untrusted hooks in a Klyro Codex session with /hooks: " + pending.join(", ") };
+    return { status: "ok", detail: policy + " All four Klyro hooks enabled and trusted." };
+  }
   const options = config.sessions.sandbox;
   if (!options.enabled) return { status: "warn", detail: "off (sessions.sandbox.enabled): workers run without deny rules or the Bash sandbox" };
   const support = await cachedReadiness(deps, config.sessions.claude);
