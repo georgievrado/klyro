@@ -44,6 +44,9 @@ const workerSettings = z
   })
   .prefault({});
 
+/** The numeric id of the GitHub Actions App, whose check runs any workflow in a PR can create. */
+export const GITHUB_ACTIONS_APP_ID = 15368;
+
 export const configSchema = z.strictObject({
   version: z.literal(1).default(1),
   /** IANA time zone for away hours and daily jobs. Defaults to the machine's. */
@@ -194,6 +197,25 @@ export const configSchema = z.strictObject({
        * Every other gap in the branch's rules still warns.
        */
       acceptedBypass: z.array(z.string().regex(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/, "must be owner/repo")).default([]),
+      /**
+       * The owner's own Klyro GitHub App. With its numeric App id set, the clerk
+       * also counts that App's newest check run on a PR's head for each quality
+       * gate context, and the run then decides alone (SPEC "Quality gate").
+       * Only for an App whose private key no workflow a PR's branch can change
+       * can read (never an Actions secret): such a workflow could post passing runs.
+       */
+      checksApp: z
+        .strictObject({
+          id: z
+            .number()
+            .int()
+            .positive()
+            // GitHub Actions' own App: a PR's workflow could post its runs, so it can never be the trusted App.
+            .refine((id) => id !== GITHUB_ACTIONS_APP_ID, "must be your own Klyro GitHub App's id, not GitHub Actions' (15368)")
+            .nullable()
+            .default(null),
+        })
+        .prefault({}),
     })
     .prefault({}),
   watchdog: z
