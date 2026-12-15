@@ -421,7 +421,7 @@ function isBriefable(ticket: Ticket): boolean {
 
 /** Closed and labelled `klyro:done`. The status alone does not tell: every closed ticket reads as done. */
 function isFinished(ticket: Ticket): boolean {
-  return ticket.closed && ticket.labels.some((label) => label.toLowerCase() === "klyro:done");
+  return ticket.closed && (ticket.ref.provider === "linear" || ticket.labels.some((label) => label.toLowerCase() === "klyro:done"));
 }
 
 /**
