@@ -1,0 +1,204 @@
+/*
+ * The /design page (Design.tsx). Each sample takes a shape class for its group
+ * (.sample-swatch, .sample-bar, .sample-type, .sample-box, .sample-raised) and
+ * its own rule, named .sample and the token, such as .sample--bg, that sets the
+ * token. A new token needs its own rule here unless it is a layer (a z-index
+ * shows nothing on its own); Design.test.tsx names any that lacks one.
+ * Sample boxes take layout sizes in literals, as docs/design.md allows.
+ */
+.design-page section {
+  margin-top: var(--space-7);
+}
+
+.sample {
+  display: inline-block;
+  vertical-align: middle;
+}
+
+.sample-swatch {
+  width: 1.5rem;
+  height: 1.5rem;
+  border: 1px solid var(--line);
+}
+
+.sample-bar {
+  height: 0.75rem;
+  background: var(--accent);
+}
+
+.sample-type {
+  line-height: 1;
+}
+
+.sample-box {
+  width: 2rem;
+  height: 1.5rem;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent);
+}
+
+.sample-raised {
+  width: 2rem;
+  height: 1.5rem;
+  background: var(--panel);
+}
+
+.sample--bg {
+  background: var(--bg);
+}
+
+.sample--panel {
+  background: var(--panel);
+}
+
+.sample--text {
+  background: var(--text);
+}
+
+.sample--muted {
+  background: var(--muted);
+}
+
+.sample--line {
+  background: var(--line);
+}
+
+.sample--control-edge {
+  background: var(--control-edge);
+}
+
+.sample--accent {
+  background: var(--accent);
+}
+
+.sample--accent-text {
+  background: var(--accent-text);
+}
+
+.sample--accent-soft {
+  background: var(--accent-soft);
+}
+
+.sample--good {
+  background: var(--good);
+}
+
+.sample--good-soft {
+  background: var(--good-soft);
+}
+
+.sample--warn {
+  background: var(--warn);
+}
+
+.sample--warn-soft {
+  background: var(--warn-soft);
+}
+
+.sample--bad {
+  background: var(--bad);
+}
+
+.sample--bad-soft {
+  background: var(--bad-soft);
+}
+
+.sample--knob {
+  background: var(--knob);
+}
+
+.sample--term-bg {
+  background: var(--term-bg);
+}
+
+.sample--term-fg {
+  background: var(--term-fg);
+}
+
+.sample--backdrop {
+  background: var(--backdrop);
+}
+
+.sample--space-1 {
+  width: var(--space-1);
+}
+
+.sample--space-2 {
+  width: var(--space-2);
+}
+
+.sample--space-3 {
+  width: var(--space-3);
+}
+
+.sample--space-4 {
+  width: var(--space-4);
+}
+
+.sample--space-5 {
+  width: var(--space-5);
+}
+
+.sample--space-6 {
+  width: var(--space-6);
+}
+
+.sample--space-7 {
+  width: var(--space-7);
+}
+
+.sample--space-8 {
+  width: var(--space-8);
+}
+
+.sample--font-sans {
+  font-family: var(--font-sans);
+}
+
+.sample--font-mono {
+  font-family: var(--font-mono);
+}
+
+.sample--text-xs {
+  font-size: var(--text-xs);
+}
+
+.sample--text-sm {
+  font-size: var(--text-sm);
+}
+
+.sample--text-md {
+  font-size: var(--text-md);
+}
+
+.sample--text-lg {
+  font-size: var(--text-lg);
+}
+
+.sample--text-xl {
+  font-size: var(--text-xl);
+}
+
+.sample--radius-sm {
+  border-radius: var(--radius-sm);
+}
+
+.sample--radius {
+  border-radius: var(--radius);
+}
+
+.sample--radius-lg {
+  border-radius: var(--radius-lg);
+}
+
+.sample--radius-full {
+  border-radius: var(--radius-full);
+}
+
+.sample--shadow-1 {
+  box-shadow: var(--shadow-1);
+}
+
+.sample--shadow-2 {
+  box-shadow: var(--shadow-2);
+}
