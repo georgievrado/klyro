@@ -5,6 +5,7 @@ import { linearRef, configureLinear } from "../src/linear/refs.js";
 import { ticketUrl, ticketRepo, parseTicketRef } from "../src/refs.js";
 import { githubParts } from "../src/github/refs.js";
 import { isStartable } from "../src/tickets/model.js";
+import { isFinished, needsClerk } from "../src/pipeline/clerk.js";
 import { StatusConflictError } from "../src/tracker/tracker.js";
 
 const team = "11111111-1111-1111-1111-111111111111";
@@ -18,6 +19,13 @@ const issue = {
     { type: "blocks", issue: { identifier: "ENG-3", state: { type: "started" } } },
   ], pageInfo: { hasNextPage: false } },
 };
+it("recognizes completed Linear tickets without a GitHub done label", async () => {
+  const tracker = new LinearTracker(await tempDir(), "test", fake({ issue: { ...issue, state: { name: "Done" } } }));
+  const { ticket } = await tracker.readTicket(ref);
+  expect(isFinished(ticket)).toBe(true);
+  expect(needsClerk(ticket)).toBe(false);
+});
+
 function fake(...values: unknown[]) {
   return vi.fn(async (_url: unknown, _options?: RequestInit) => Response.json({ data: values.shift() }));
 }

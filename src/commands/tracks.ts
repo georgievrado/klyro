@@ -10,6 +10,7 @@ import { formatTicketRef, parseTicketRef, sameTicket } from "../refs.js";
 import { refsAsJson } from "../github/ref-json.js";
 import { fromTicketRef, parseRepo } from "../tickets/ref.js";
 import { STATUSES } from "../tickets/status.js";
+import { marksFor } from "../tracker/marks.js";
 import { InvalidRequest, Refusal } from "../refusal.js";
 import { loadConfig } from "../config.js";
 import { safeText } from "../text.js";
@@ -46,7 +47,7 @@ export function registerTrackCommands(program: Command, deps: ContextDeps, io: C
 
   track
     .command("add <issue>")
-    .description("Run a parent issue as a track here: labels it klyro:track and registers it")
+    .description(`Run a parent issue as a track here: labels it ${marksFor("github").track} and registers it`)
     .action(async (issue: string) => {
       const ref = parseTicketRef(issue);
       const { view, added } = await (await service()).add(ref);
@@ -56,7 +57,7 @@ export function registerTrackCommands(program: Command, deps: ContextDeps, io: C
 
   track
     .command("remove <issue>")
-    .description("Stop running a track here and remove its klyro:track label; tickets keep their labels")
+    .description(`Stop running a track here and remove its ${marksFor("github").track} label; tickets keep their labels`)
     .action(async (issue: string) => {
       const ref = parseTicketRef(issue);
       const removed = await (await service()).remove(ref);

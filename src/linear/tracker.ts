@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { ticketUrl, type TicketRef } from "../refs.js";
 import type { Ticket, Track } from "../tickets/model.js";
 import type { TicketStatus } from "../tickets/status.js";
+import { marksFor } from "../tracker/marks.js";
 import { StatusConflictError, TicketNotFoundError, type Tracker, type SetStatusOptions } from "../tracker/tracker.js";
 import { createHash } from "node:crypto";
 import { RESULT_MARKER } from "../tickets/brief.js";
@@ -20,7 +21,7 @@ const states: Record<string, TicketStatus> = {
   Backlog: "new", Todo: "ready", "In Progress": "working", "In Review": "review",
   Done: "done", Canceled: "done", Duplicate: "done",
 };
-const transitions = { ready: "Todo", new: "Backlog", working: "In Progress", review: "In Review", done: "Done" };
+const marks = marksFor("linear");
 
 interface Node {
   id: string;
@@ -65,7 +66,7 @@ export function asTicket(r: Row, detail?: Detail): Ticket {
   const ref = linearRef(r.id);
   let status = Object.hasOwn(states, r.status) ? states[r.status]! : "held";
   const labels = detail?.labels.nodes.map(l => l.name) ?? [];
-  if (labels.includes("klyro:held") && status !== "done") status = "held";
+  if (labels.includes(marks.status("held")) && status !== "done") status = "held";
   const blockedBy = [];
   let blockersUnread = detail?.inverseRelations.pageInfo.hasNextPage ? 1 : 0;
   for (const relation of detail?.inverseRelations.nodes ?? []) {
@@ -75,7 +76,7 @@ export function asTicket(r: Row, detail?: Detail): Ticket {
     blockedBy.push({ ref: linearRef(identifier), closed: ["completed", "canceled", "duplicate"].includes(state.type) });
   }
   return { ref, url: ticketUrl(ref), title: r.title, labels, blockedBy, blockersUnread,
-    status, closed: status === "done", askBeforeMerge: labels.includes("klyro:ask-before-merge"),
+    status, closed: status === "done", askBeforeMerge: labels.includes(marks.askBeforeMerge),
     ...((!detail && status === "ready") || !Object.hasOwn(states, r.status) || detail?.labels.pageInfo.hasNextPage === true ? { statusProblem: "Incomplete or unknown Linear status" } : {}),
   };
 }
@@ -150,7 +151,7 @@ export class LinearTracker implements Tracker {
         return asTicket(row(child), child);
       });
       return { ref, url: ticketUrl(ref), title: parent.title, closed: asTicket(row(parent), parent).closed,
-        labelled: parent.labels.nodes.some(l => l.name === "klyro:track"), tickets, ticketsTruncated: false, fetchedAt: new Date(now()).toISOString() };
+        labelled: parent.labels.nodes.some(l => l.name === marks.track), tickets, ticketsTruncated: false, fetchedAt: new Date(now()).toISOString() };
     }
     const { at, issues } = await this.list(now);
     const parent = issues.find(r => r.id === ref.key);
@@ -204,26 +205,26 @@ export class LinearTracker implements Tracker {
 
   async markTrack(ref: TicketRef) {
     const d = await this.detail(ref);
-    await this.update(d, { addedLabelIds: [await this.label("klyro:track")] });
+    await this.update(d, { addedLabelIds: [await this.label(marks.track)] });
   }
 
   async unmarkTrack(ref: TicketRef) {
     const d = await this.detail(ref);
-    const label = d.labels.nodes.find(l => l.name === "klyro:track");
+    const label = d.labels.nodes.find(l => l.name === marks.track);
     if (label) await this.update(d, { removedLabelIds: [label.id] });
   }
 
   async setStatus(ref: TicketRef, status: TicketStatus, options: SetStatusOptions = {}) {
     const input: Record<string, unknown> = {};
-    if (status === "held") input.addedLabelIds = [await this.label("klyro:held")];
-    else input.stateId = await this.stateId(transitions[status]);
+    if (status === "held") input.addedLabelIds = [await this.label(marks.status("held"))];
+    else input.stateId = await this.stateId(marks.status(status));
     const d = await this.detail(ref);
     const current = asTicket(row(d), d);
     if (current.statusProblem || (options.from && !options.from.includes(current.status))) throw new StatusConflictError("Linear state changed");
     if (current.status === status) return;
     if (current.closed || (options.from && status === "working" && current.status === "ready" &&
         (current.blockersUnread || current.blockedBy.some(b => !b.closed)))) throw new StatusConflictError("Linear issue closed or blocked");
-    const held = d.labels.nodes.find(l => l.name === "klyro:held");
+    const held = d.labels.nodes.find(l => l.name === marks.status("held"));
     if (held) input.removedLabelIds = [held.id];
     const updated = await this.update(d, input);
     if (asTicket(row(updated), { ...d, ...updated }).status !== status) throw new Error("Linear status did not persist");
