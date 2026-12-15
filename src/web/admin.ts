@@ -34,7 +34,10 @@ import {
   type MemoryDigestView,
   type PasskeyStatus,
   type RemoteView,
+  STALL_FIX_ROWS,
+  type StallFixRow,
 } from "./shared-admin.js";
+import type { StallFix } from "../pipeline/state.js";
 import { Refusal } from "../refusal.js";
 import { LockTimeoutError, withLock } from "../lock.js";
 
@@ -66,6 +69,8 @@ export interface AdminDeps {
   readonly remoteKeys: Pick<RemoteKeyStore, "list" | "remove">;
   readonly enrollment: Pick<EnrollmentStore, "issue">;
   readonly passkeys: Pick<PasskeyStore, "read">;
+  /** The clerk's state as clerk.json holds it, for the stall watchdog's fix log. */
+  readonly clerkState: () => Promise<{ readonly stallFixes: readonly StallFix[] }>;
 }
 
 const JOBS_DIR = "admin";
@@ -89,7 +94,29 @@ export class AdminService {
   async health(refresh: boolean): Promise<HealthView> {
     const checks = await this.deps.health(refresh);
     const { registered } = await this.passkey();
-    return { at: new Date(this.deps.clock.now()).toISOString(), checks, passkey: registered };
+    return { at: new Date(this.deps.clock.now()).toISOString(), checks, passkey: registered, fixes: await this.stallFixes() };
+  }
+
+  /** The stall watchdog's last STALL_FIX_ROWS fixes from clerk.json, newest first; none when the file cannot be read. */
+  private async stallFixes(): Promise<StallFixRow[]> {
+    let fixes: readonly StallFix[];
+    try {
+      ({ stallFixes: fixes } = await this.deps.clerkState());
+    } catch {
+      return [];
+    }
+    return fixes
+      .slice(-STALL_FIX_ROWS)
+      .reverse()
+      .map((f) => ({
+        at: new Date(f.at).toISOString(),
+        session: f.session,
+        track: f.track,
+        ...(f.ticket !== undefined ? { ticket: f.ticket } : {}),
+        cause: f.cause,
+        what: f.what,
+        outcome: f.outcome,
+      }));
   }
 
   /** Runs one Health action; a failure is reported in its lines, not thrown. */

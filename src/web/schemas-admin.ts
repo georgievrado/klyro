@@ -11,7 +11,11 @@ import {
   type MemoryDigestView,
   type PasskeyStatus,
   type RemoteView,
+  STALL_FIX_CAUSES,
+  STALL_FIX_OUTCOMES,
+  STALL_FIX_ROWS,
 } from "./shared-admin.js";
+import type { STALL_CAUSES } from "../pipeline/state.js";
 
 /**
  * Bodies and answers of the admin routes (Health, Improve, and the All
@@ -33,7 +37,20 @@ export const checkFixSchema = z
 const healthCheck = z
   .strictObject({ name: z.string(), status: z.enum(["ok", "warn", "fail"]), detail: z.string(), fixes: z.array(checkFixSchema).optional() })
   .meta({ id: "HealthCheck" });
-export const healthSchema = z.strictObject({ at: iso, checks: z.array(healthCheck), passkey: z.boolean() }).meta({ id: "HealthView" });
+const stallFixRow = z
+  .strictObject({
+    at: iso,
+    session: z.string(),
+    track: z.string(),
+    ticket: z.string().optional(),
+    cause: z.enum(STALL_FIX_CAUSES),
+    what: z.string(),
+    outcome: z.enum(STALL_FIX_OUTCOMES),
+  })
+  .meta({ id: "StallFixRow" });
+export const healthSchema = z
+  .strictObject({ at: iso, checks: z.array(healthCheck), passkey: z.boolean(), fixes: z.array(stallFixRow).max(STALL_FIX_ROWS) })
+  .meta({ id: "HealthView" });
 
 /** One Health action; uninstalling the jobs carries an assertion once a passkey is registered. */
 export const healthActionBody = z.strictObject({ action: z.enum(HEALTH_ACTIONS), assertion: webauthnResponse.optional() }).meta({ id: "HealthActionRequest" });
@@ -207,4 +224,6 @@ export type AdminSchemaChecks = [
   Assert<Matches<z.infer<typeof configViewSchema>, ConfigView>>,
   Assert<Matches<z.infer<typeof remoteViewSchema>, RemoteView>>,
   Assert<Matches<z.infer<typeof passkeyStatus>, PasskeyStatus>>,
+  // The Health page's cause list is the clerk's own.
+  Assert<Matches<(typeof STALL_FIX_CAUSES)[number], (typeof STALL_CAUSES)[number]>>,
 ];
