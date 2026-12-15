@@ -496,10 +496,11 @@ export class TrackRun {
     return read;
   }
 
-  /** Queues an event unless one with this key was already sent or queued. */
-  private emit(key: string, event: NewEvent): void {
-    if (this.state.sent[key] !== undefined || this.pending.some((p) => p.key === key)) return;
+  /** Queues the event once per key; true when it was queued now, false when the key was already sent or queued. */
+  private emit(key: string, event: NewEvent): boolean {
+    if (this.state.sent[key] !== undefined || this.pending.some((p) => p.key === key)) return false;
     this.pending.push({ key, event });
+    return true;
   }
 
   private act(line: string): void {
@@ -648,6 +649,8 @@ export class TrackRun {
       });
       return this.notReady(key);
     }
+    // After the early returns: activity seen on a run that leaves before the emit would be stored as seen and never sent.
+    const activity = this.reviewActivity(key, pull);
     if (pull.conflicting || pull.mergeState === "dirty") {
       this.emit(`conflicts:${atHead}`, {
         type: "conflicts",
@@ -659,12 +662,27 @@ export class TrackRun {
     if (pull.checks === "failure") {
       this.emit(`ci-failed:${atHead}`, { type: "ci-failed", ticket: t, pr, detail: `${pr}: checks failed on ${pull.headSha.slice(0, 7)}` });
     }
-    if (pull.reviewDecision === "changes_requested") {
-      this.emit(`changes-requested:${atHead}`, {
+    // Keyed by the newest writer's changes-requested review seen too, so a new one on the same head wakes the worker again.
+    const reviewKey = `changes-requested:${atHead}:${this.state.reviewSeen[key]?.review || "-"}`;
+    const reviewNew =
+      pull.reviewDecision === "changes_requested" &&
+      this.emit(reviewKey, {
         type: "changes-requested",
         ticket: t,
         pr,
         detail: `${pr}: a reviewer asked for changes`,
+      });
+    // New or reopened review threads wake the worker whatever GitHub's decision, unless the review event above already does.
+    if (!reviewNew && (activity.added.length > 0 || activity.reopened.length > 0)) {
+      const parts = [
+        ...(activity.added.length > 0 ? [`new ${activity.added.join(", ")}`] : []),
+        ...(activity.reopened.length > 0 ? [`reopened ${activity.reopened.join(", ")}`] : []),
+      ];
+      this.emit(`changes-requested:${key}:activity:${this.state.reviewSeen[key]?.markAt ?? this.now}`, {
+        type: "changes-requested",
+        ticket: t,
+        pr,
+        detail: `${pr}: review threads need the worker on ${pull.headSha.slice(0, 7)}: ${parts.join("; ")}; fix each or contest it in its thread`,
       });
     }
 
@@ -1091,9 +1109,13 @@ export class TrackRun {
     }
     this.reviewWaits.add(timer);
     let since = this.state.gateMissingSince[timer];
-    if (since === undefined || since.head !== pull.headSha) since = this.state.gateMissingSince[timer] = { head: pull.headSha, since: this.now };
+    // New review activity on the same head (a review, a thread, a reopen) restarts the wait, so it can be told again.
+    const markAt = this.state.reviewSeen[key]?.markAt ?? 0;
+    if (since === undefined || since.head !== pull.headSha || since.since < markAt) {
+      since = this.state.gateMissingSince[timer] = { head: pull.headSha, since: this.now };
+    }
     if (workerBusy) return;
-    const sentKey = `review-stuck:${key}:${pull.headSha}`;
+    const sentKey = markAt === 0 ? `review-stuck:${key}:${pull.headSha}` : `review-stuck:${key}:${pull.headSha}:${markAt}`;
     const sha7 = pull.headSha.slice(0, 7);
     const review = REVIEW_WORDS[pull.reviewDecision];
     if (this.now - since.since >= REVIEW_STUCK_MS) {
@@ -1117,6 +1139,58 @@ export class TrackRun {
         text: reviewStuckText(pr, t, sha7, review, { approvedOnHead: pull.approvedAtHead }),
       };
     }
+  }
+
+  /**
+   * Compares this run's review activity on a PR with the last run's, in
+   * `reviewSeen`, and records it. Reports the ids of new trusted threads, on
+   * any head, and of threads reopened since they were seen resolved; a
+   * new writer changes-requested review only moves `markAt`, since the review
+   * event's own key tells it apart. The first run that sees
+   * a PR reports nothing, so a fresh state does not flood events.
+   */
+  private reviewActivity(key: string, pull: LinkedPull): { added: string[]; reopened: string[] } {
+    const threads = pull.reviewThreads ?? [];
+    const last = pull.lastChangesReview;
+    const entry = this.state.reviewSeen[key];
+    const result = { added: [] as string[], reopened: [] as string[] };
+    if (entry === undefined) {
+      this.state.reviewSeen[key] = {
+        at: this.now,
+        review: last?.id ?? "",
+        reviewAt: last?.at ?? "",
+        threads: threads.map((th) => th.id),
+        resolved: threads.filter((th) => th.resolved).map((th) => th.id),
+        markAt: 0,
+      };
+      return result;
+    }
+    // An id change with an older or equal time is a writer's newer verdict exposing an older review, not a new one.
+    const newReview = last !== undefined && last.id !== entry.review && laterThan(last.at, entry.reviewAt);
+    const seen = new Set(entry.threads);
+    const resolved = new Set(entry.resolved);
+    const viewer = this.viewer.toLowerCase();
+    for (const th of threads) {
+      if (!seen.has(th.id)) {
+        if (!th.resolved && th.trusted && th.author.toLowerCase() !== viewer) result.added.push(th.id);
+        seen.add(th.id);
+      }
+      if (th.resolved) {
+        resolved.add(th.id);
+      } else if (resolved.delete(th.id)) {
+        result.reopened.push(th.id);
+      }
+    }
+    if (newReview || result.added.length > 0 || result.reopened.length > 0) entry.markAt = this.now;
+    entry.threads = [...seen];
+    entry.resolved = [...resolved];
+    entry.at = this.now;
+    // Keep the newest review seen: an approval that exposes an older change request must not key a new event.
+    if (newReview) {
+      entry.review = last.id;
+      entry.reviewAt = last.at;
+    }
+    return result;
   }
 
   private notReady(key: string, keepBlocked = false): void {
@@ -1458,4 +1532,12 @@ export function mergeQuestionId(pull: Pick<LinkedPull, "ref" | "headSha">): stri
   const change: ChangeRef = pull.ref;
   const repo = createHash("sha256").update(changeIdentity(change)).digest("hex").slice(0, 10);
   return `merge-${changeShortId(change)}-${repo}-${pull.headSha.slice(0, 12).toLowerCase()}`;
+}
+
+/** `a` is a later ISO time than `b`; any valid time beats "". */
+function laterThan(a: string, b: string): boolean {
+  const ta = Date.parse(a);
+  if (Number.isNaN(ta)) return false;
+  const tb = Date.parse(b);
+  return Number.isNaN(tb) || ta > tb;
 }
