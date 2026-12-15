@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import type { Clock } from "./clock.js";
@@ -73,10 +73,15 @@ export function memoryFile(stateDir: string, repo: string): string {
   return join(stateDir, "memory", owner, `${name}.json`);
 }
 
+/** How long `cleanShort` counts a text: code points once whitespace is collapsed and trimmed and the text is NFC. */
+export function shortLength(text: string): number {
+  return [...text.replace(/\s+/g, " ").trim().normalize("NFC")].length;
+}
+
 /** Whitespace collapsed and trimmed, NFC, at most 240 code points, nothing hidden; `name` names the text in each message. */
 export function cleanShort(text: string, name: string): string {
   const normal = text.replace(/\s+/g, " ").trim().normalize("NFC");
-  const length = [...normal].length;
+  const length = shortLength(normal);
   if (length > MAX_FACT) throw new Error(`${name} has ${length} characters; keep it to ${MAX_FACT}`);
   const clean = cleanText(normal, name);
   if (hasUnsafeChar(clean)) throw new Error(`${name} holds a control or hidden character`);
@@ -121,6 +126,53 @@ function byId(a: Fact, b: Fact): number {
 /** Newest first; ties by id, ascending. */
 function newestFirst(a: Fact, b: Fact): number {
   return Date.parse(lastSeen(b).at) - Date.parse(lastSeen(a).at) || byId(a, b);
+}
+
+/**
+ * The facts `recall` lists: live ones only unless `all`, each holding every
+ * term (lowercased, from `searchTerms`), newest `lastSeen` first, ties by id.
+ * Pure: it neither reads nor writes.
+ */
+export function pickFacts(facts: readonly Fact[], terms: readonly string[], all: boolean): Fact[] {
+  return facts
+    .filter((f) => all || f.retired === undefined)
+    .filter((f) => {
+      const text = f.text.toLowerCase();
+      return terms.every((t) => text.includes(t));
+    })
+    .sort(newestFirst);
+}
+
+/**
+ * Every repo with a memory file, `memory/<owner>/<name>.json`, sorted by name.
+ * A name the store would not read back unchanged (upper case, `..`), a file
+ * that is not `.json`, and a folder under an owner are skipped. A missing
+ * `memory/` folder has none; any other error listing it is thrown.
+ */
+export async function memoryRepos(stateDir: string): Promise<string[]> {
+  const root = join(stateDir, "memory");
+  const list = async (dir: string) => {
+    try {
+      return await readdir(dir, { withFileTypes: true });
+    } catch (error) {
+      if (isNotFound(error)) return [];
+      throw error;
+    }
+  };
+  const repos: string[] = [];
+  for (const owner of await list(root)) {
+    if (!owner.isDirectory()) continue;
+    for (const entry of await list(join(root, owner.name))) {
+      if (!entry.isFile() || !entry.name.endsWith(".json") || entry.name === ".json") continue;
+      const name = `${owner.name}/${entry.name.slice(0, -".json".length)}`;
+      try {
+        if (parseRepoName(name) === name) repos.push(name);
+      } catch {
+        // Not a repo name: skipped, as the digest skips it.
+      }
+    }
+  }
+  return repos.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
 export class MemoryStore {
@@ -193,14 +245,7 @@ export class MemoryStore {
   async recall(repoText: string, terms: readonly string[] = [], options: { all?: boolean } = {}): Promise<{ repo: string; facts: Fact[] }> {
     const repo = parseRepoName(repoText);
     const all = options.all === true;
-    const pick = (facts: readonly Fact[]) =>
-      facts
-        .filter((f) => all || f.retired === undefined)
-        .filter((f) => {
-          const text = f.text.toLowerCase();
-          return terms.every((t) => text.includes(t));
-        })
-        .sort(newestFirst);
+    const pick = (facts: readonly Fact[]) => pickFacts(facts, terms, all);
     const found = pick(await this.read(repo));
     if (terms.length === 0 || all || found.length === 0) return { repo, facts: found };
     const file = memoryFile(this.deps.stateDir, repo);
