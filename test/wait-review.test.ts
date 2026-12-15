@@ -1,0 +1,294 @@
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import type { GitHubClient } from "../src/github/client.js";
+import { parseChangeRef } from "../src/refs.js";
+import { SessionRegistry, type SessionRecord } from "../src/sessions/registry.js";
+import {
+  CHECKS_GRACE_MS,
+  MAX_READ_FAILURES,
+  readReviewSnapshot,
+  type ReviewSnapshot,
+  type SeenReview,
+  WAIT_POLL_MS,
+  WAIT_TIMEOUT_MS,
+  waitForReview,
+  waitOutcomeText,
+  workerOpenPull,
+} from "../src/sessions/wait-review.js";
+import { buildProgram } from "../src/cli.js";
+import { FakeClock, fakeRunner, tempDir, tempPaths } from "./helpers.js";
+
+const HEAD = "a".repeat(40);
+const NEXT = "b".repeat(40);
+const PR = parseChangeRef("o/r#7");
+
+function snap(over: Partial<ReviewSnapshot> = {}): ReviewSnapshot {
+  return { state: "open", headSha: HEAD, decision: "changes_requested", checks: "success", reviews: [], ...over };
+}
+
+function review(id: string, over: Partial<SeenReview> = {}): SeenReview {
+  return { id, state: "COMMENTED", author: "bee[bot]", commit: HEAD, ...over };
+}
+
+/** Each read returns the next snapshot; the last one repeats. */
+function reads(...snapshots: ReviewSnapshot[]) {
+  let i = 0;
+  const calls = { count: 0 };
+  const read = async () => {
+    calls.count++;
+    const s = snapshots[Math.min(i, snapshots.length - 1)];
+    i++;
+    if (s === undefined) throw new Error("no snapshot");
+    return s;
+  };
+  return { read, calls };
+}
+
+describe("waitForReview", () => {
+  it("ends once a new review on the head shows in two reads in a row", async () => {
+    const old = review("r0");
+    const landed = snap({ reviews: [old, review("r1")] });
+    const { read, calls } = reads(snap({ reviews: [old] }), snap({ reviews: [old] }), landed, landed);
+    const clock = new FakeClock();
+    const outcome = await waitForReview({ read, clock });
+    expect(outcome.kind).toBe("reviewed");
+    expect(outcome.kind === "reviewed" ? outcome.fresh.map((r) => r.id) : []).toEqual(["r1"]);
+    expect(calls.count).toBe(4);
+    expect(clock.sleeps).toEqual([WAIT_POLL_MS, WAIT_POLL_MS, WAIT_POLL_MS]);
+  });
+
+  it("waits for a reviewer's second review posted between reads before it ends", async () => {
+    const one = snap({ reviews: [review("r1")] });
+    const two = snap({ reviews: [review("r1"), review("r2")] });
+    const outcome = await waitForReview({ read: reads(snap(), one, two, two).read, clock: new FakeClock() });
+    expect(outcome.kind === "reviewed" ? outcome.fresh.map((r) => r.id) : []).toEqual(["r1", "r2"]);
+  });
+
+  it("never counts a review that was there before, or one on an older head", async () => {
+    const before = review("r0");
+    const stale = review("r1", { commit: NEXT });
+    const clock = new FakeClock();
+    const outcome = await waitForReview({ read: reads(snap({ reviews: [before] }), snap({ reviews: [before, stale] })).read, clock, timeoutMs: 5 * WAIT_POLL_MS });
+    expect(outcome.kind).toBe("timeout");
+  });
+
+  it("counts a review on a head pushed while it waits", async () => {
+    const landed = snap({ headSha: NEXT, reviews: [review("r0"), review("r1", { commit: NEXT })] });
+    const outcome = await waitForReview({ read: reads(snap({ reviews: [review("r0")] }), snap({ headSha: NEXT, reviews: [review("r0")] }), landed, landed).read, clock: new FakeClock() });
+    expect(outcome.kind).toBe("reviewed");
+    expect(outcome.snapshot.headSha).toBe(NEXT);
+  });
+
+  it("waits for the head's checks after a review, up to a grace period", async () => {
+    const landed = snap({ checks: "pending", reviews: [review("r1")] });
+    const done = snap({ checks: "failure", reviews: [review("r1")] });
+    const outcome = await waitForReview({ read: reads(snap(), landed, landed, landed, done).read, clock: new FakeClock() });
+    expect(outcome.kind).toBe("reviewed");
+    expect(outcome.snapshot.checks).toBe("failure");
+
+    const clock = new FakeClock();
+    const stuck = await waitForReview({ read: reads(snap(), landed).read, clock });
+    expect(stuck.kind).toBe("reviewed");
+    expect(stuck.snapshot.checks).toBe("pending");
+    expect(clock.sleeps.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(CHECKS_GRACE_MS + 3 * WAIT_POLL_MS);
+  });
+
+  it("ends at once on a PR already approved on its head, or merged", async () => {
+    const approved = snap({ decision: "approved", reviews: [review("r1", { state: "APPROVED" })] });
+    const clock = new FakeClock();
+    expect((await waitForReview({ read: reads(approved).read, clock })).kind).toBe("approved");
+    expect((await waitForReview({ read: reads(snap({ state: "merged" })).read, clock })).kind).toBe("merged");
+    expect(clock.sleeps).toEqual([]);
+  });
+
+  it("stops when the PR closes while it waits", async () => {
+    const outcome = await waitForReview({ read: reads(snap(), snap({ state: "closed" })).read, clock: new FakeClock() });
+    expect(outcome.kind).toBe("closed");
+  });
+
+  it("rides out a failed read and gives up only after several in a row", async () => {
+    const landed = snap({ reviews: [review("r1")] });
+    let n = 0;
+    const flaky = async () => {
+      n++;
+      if (n === 2 || n === 3) throw new Error("HTTP 502");
+      return n === 1 ? snap() : landed;
+    };
+    expect((await waitForReview({ read: flaky, clock: new FakeClock() })).kind).toBe("reviewed");
+
+    let calls = 0;
+    const down = async () => {
+      if (calls++ === 0) return snap();
+      throw new Error("HTTP 502");
+    };
+    await expect(waitForReview({ read: down, clock: new FakeClock() })).rejects.toThrow("HTTP 502");
+    expect(calls).toBe(1 + MAX_READ_FAILURES);
+  });
+
+  it("gives up at its timeout with one read per poll", async () => {
+    const { read, calls } = reads(snap());
+    const clock = new FakeClock();
+    const outcome = await waitForReview({ read, clock });
+    expect(outcome.kind).toBe("timeout");
+    expect(calls.count).toBe(WAIT_TIMEOUT_MS / WAIT_POLL_MS + 1);
+  });
+});
+
+describe("waitOutcomeText", () => {
+  it("names the reviews by login and state only, and says to settle the findings", () => {
+    const text = waitOutcomeText(PR, { kind: "reviewed", snapshot: snap(), fresh: [review("r1", { author: "bee[bot]<b>", state: "COMMENTED" })] });
+    expect(text).toContain("A review landed on o/r#7 at aaaaaaa: bee[bot]b COMMENTED");
+    expect(text).toContain("gh pr view 7 --comments");
+    expect(text).toContain("settle each one now");
+  });
+
+  it("tells the worker not to wait again after a timeout", () => {
+    expect(waitOutcomeText(PR, { kind: "timeout", snapshot: snap() })).toContain("Do not wait again: end your turn.");
+  });
+
+  it("says nothing is left to settle once approved", () => {
+    const text = waitOutcomeText(PR, { kind: "reviewed", snapshot: snap({ decision: "approved" }), fresh: [review("r1", { state: "APPROVED" })] });
+    expect(text).toContain("It is approved");
+  });
+});
+
+function client(answer: (query: string, vars: Record<string, unknown>) => unknown): GitHubClient {
+  return { graphql: async (query: string, vars: Record<string, unknown>) => answer(query, vars) } as unknown as GitHubClient;
+}
+
+describe("readReviewSnapshot", () => {
+  it("drops the author's own reviews and reads the head's checks", async () => {
+    const gh = client((_q, vars) => {
+      expect(vars).toMatchObject({ owner: "o", repo: "r", number: 7 });
+      return {
+        repository: {
+          pullRequest: {
+            state: "OPEN",
+            headRefOid: HEAD,
+            reviewDecision: "CHANGES_REQUESTED",
+            author: { login: "Owner" },
+            commits: { nodes: [{ commit: { oid: HEAD, statusCheckRollup: { state: "PENDING" } } }] },
+            reviews: {
+              nodes: [
+                { id: "a", state: "COMMENTED", author: { login: "owner" }, commit: { oid: HEAD } },
+                { id: "b", state: "CHANGES_REQUESTED", author: { login: "bee[bot]" }, commit: { oid: HEAD } },
+                null,
+              ],
+            },
+          },
+        },
+      };
+    });
+    const s = await readReviewSnapshot(gh, PR);
+    expect(s).toEqual({ state: "open", headSha: HEAD, decision: "changes_requested", checks: "pending", reviews: [{ id: "b", state: "CHANGES_REQUESTED", author: "bee[bot]", commit: HEAD }] });
+  });
+
+  it("reads checks on another commit than the head as pending", async () => {
+    const gh = client(() => ({
+      repository: {
+        pullRequest: {
+          state: "MERGED",
+          headRefOid: HEAD,
+          reviewDecision: null,
+          author: null,
+          commits: { nodes: [{ commit: { oid: NEXT, statusCheckRollup: { state: "SUCCESS" } } }] },
+          reviews: { nodes: [] },
+        },
+      },
+    }));
+    expect(await readReviewSnapshot(gh, PR)).toMatchObject({ state: "merged", decision: "none", checks: "pending" });
+  });
+});
+
+describe("workerOpenPull", () => {
+  async function world(env: Record<string, string>, record?: Partial<SessionRecord>) {
+    const paths = await tempPaths();
+    const worktree = await tempDir();
+    await new SessionRegistry(join(paths.stateDir, "sessions.json")).put({
+      name: "klyro-worker-a",
+      role: "worker",
+      ref: "o/r#2",
+      cwd: worktree,
+      worktree: { repoDir: join(paths.stateDir, "repos", "o", "r"), path: worktree, branch: "klyro/2" },
+      startedAt: "2026-12-10T12:00:00.000Z",
+      ...record,
+    } as SessionRecord);
+    return { env: { KLYRO_ROLE: "worker", KLYRO_SESSION: "klyro-worker-a", ...env }, stateDir: paths.stateDir };
+  }
+
+  /** GitHub answers as the owner `owner`, with these PRs closing the ticket. */
+  function linkedTo(...nodes: ReturnType<typeof pullNode>[]): GitHubClient {
+    return client((query) =>
+      query.includes("viewer")
+        ? { viewer: { login: "Owner" }, rateLimit: { remaining: 1, limit: 1, resetAt: "" } }
+        : { repository: { issue: { closedByPullRequestsReferences: { nodes } } } },
+    );
+  }
+  const linked = linkedTo(pullNode(5, "CLOSED"), pullNode(7, "OPEN"));
+
+  it("finds the open PR of the session's own ticket", async () => {
+    const pr = await workerOpenPull(await world({}), linked);
+    expect(pr.key).toBe("o/r#7");
+  });
+
+  it("refuses outside a worker session and a KLYRO_REF naming another ticket", async () => {
+    await expect(workerOpenPull({ env: { KLYRO_ROLE: "manager" }, stateDir: "/nowhere" }, linked)).rejects.toThrow(/only inside a Klyro worker session/);
+    await expect(workerOpenPull(await world({ KLYRO_REF: "o/r#3" }), linked)).rejects.toThrow(/is not this session's ticket/);
+  });
+
+  it("says so when the ticket has no open PR", async () => {
+    await expect(workerOpenPull(await world({}), linkedTo(pullNode(5, "CLOSED")))).rejects.toThrow(/has no open PR of yours from klyro\/2/);
+  });
+
+  it("never picks a PR another account opened, or one from another branch, to close the ticket", async () => {
+    const outsider = linkedTo(pullNode(9, "OPEN", { author: "stranger" }), pullNode(8, "OPEN", { head: "feature" }), pullNode(7, "OPEN"));
+    expect((await workerOpenPull(await world({}), outsider)).key).toBe("o/r#7");
+    await expect(workerOpenPull(await world({}), linkedTo(pullNode(9, "OPEN", { author: "stranger" })))).rejects.toThrow(/has no open PR of yours/);
+  });
+
+  it("refuses when more than one of the owner's open PRs from the branch closes the ticket", async () => {
+    await expect(workerOpenPull(await world({}), linkedTo(pullNode(7, "OPEN"), pullNode(6, "OPEN")))).rejects.toThrow(/more than one open PR/);
+  });
+});
+
+function pullNode(number: number, state: "OPEN" | "CLOSED", over: { author?: string; head?: string } = {}) {
+  return {
+    number,
+    url: `https://github.com/o/r/pull/${number}`,
+    state,
+    isDraft: false,
+    mergedAt: null,
+    headRefName: over.head ?? "klyro/2",
+    headRefOid: HEAD,
+    baseRefName: "main",
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "CLEAN",
+    reviewDecision: null,
+    author: { login: over.author ?? "owner" },
+    repository: { nameWithOwner: "o/r", defaultBranchRef: { name: "main" } },
+    commits: { nodes: [] },
+    closingIssuesReferences: { totalCount: 1 },
+    latestOpinionatedReviews: { nodes: [] },
+  };
+}
+
+describe("klyro worker wait-review", () => {
+  it("refuses a --timeout outside 1 to 120 whole minutes before any GitHub call", async () => {
+    const paths = await tempPaths();
+    for (const timeout of ["0", "121", "1.5", "x"]) {
+      const program = buildProgram({
+        env: { KLYRO_ROLE: "worker", KLYRO_SESSION: "klyro-worker-a" },
+        paths,
+        run: fakeRunner(() => {
+          throw new Error("no command may run");
+        }).run,
+        out: () => {},
+        fail: () => {},
+        interactive: async () => 0,
+        clock: new FakeClock(),
+      });
+      program.exitOverride();
+      await expect(program.parseAsync(["node", "klyro", "worker", "wait-review", "--timeout", timeout])).rejects.toThrow(/--timeout takes whole minutes from 1 to 120/);
+    }
+  });
+});
