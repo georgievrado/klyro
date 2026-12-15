@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { ChangeEntry, UpdatesView } from "../../../src/web/shared";
+import { AUTO_SKIP_THRESHOLD, AUTO_TICK_MINUTES, type ChangeEntry, type UpdatesView } from "../../../src/web/shared";
 import { ago, api } from "../api";
 import { usePoll } from "../usePoll";
 
@@ -107,8 +107,35 @@ function Summary({ data, busy, onUpdate }: { data: UpdatesView; busy: "check" | 
       ) : (
         <p className="muted">Up to date.</p>
       )}
+      <AutoLine auto={data.auto} />
     </div>
   );
+}
+
+/** One line on auto update (updates.*), and what its last check found. */
+function AutoLine({ auto }: { auto: UpdatesView["auto"] }) {
+  const minutes = `every ${auto.intervalMinutes} minutes`;
+  const troubled = auto.failed !== undefined || auto.skips >= AUTO_SKIP_THRESHOLD;
+  return (
+    <>
+      {auto.enabled ? (
+        <p>
+          Auto update: on, {minutes}; {auto.nextCheckAt !== undefined ? `next check at ${localTime(auto.nextCheckAt)}.` : `next check within ${AUTO_TICK_MINUTES} minutes.`}
+        </p>
+      ) : (
+        <p>
+          Auto update: off. Turn it on in <a href="/settings">Settings</a>.
+        </p>
+      )}
+      {auto.last !== undefined && <p className={troubled ? "status error" : "muted small"}>Last check: {auto.last.message}.</p>}
+    </>
+  );
+}
+
+/** An ISO time as HH:MM in the browser's local time. */
+function localTime(iso: string): string {
+  const at = new Date(iso);
+  return `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
 }
 
 function LastRun({ data }: { data: UpdatesView }) {
@@ -119,7 +146,7 @@ function LastRun({ data }: { data: UpdatesView }) {
     <details className="card" open={run.state !== "succeeded"}>
       <summary>
         Last update: {label} {ago(run.finishedAt ?? run.startedAt)}
-        {run.by === "page" ? " (from this page)" : " (from the terminal)"}
+        {run.by === "page" ? " (from this page)" : run.by === "auto" ? " (automatic)" : " (from the terminal)"}
         {run.message !== undefined && <span className={run.state === "failed" || run.state === "interrupted" ? "status error" : "muted"}> · {run.message}</span>}
       </summary>
       {data.log.length > 0 && <pre className="log">{data.log.join("\n")}</pre>}

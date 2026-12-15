@@ -387,7 +387,7 @@ export interface UpdateStatus {
   readonly state: UpdateState;
   readonly startedAt: string;
   readonly finishedAt?: string;
-  readonly by: "cli" | "page";
+  readonly by: "cli" | "page" | "auto";
   readonly pid: number;
   readonly from?: string;
   readonly to?: string;
@@ -420,6 +420,43 @@ export interface UpdatesView {
   readonly fetchFailed?: boolean;
   /** The last lines of the last update's output. */
   readonly log: readonly string[];
+  /** Auto update (updates.*) and what its last check found. */
+  readonly auto: AutoUpdateView;
+}
+
+/** Consecutive counted skips after which auto update warns (`klyro doctor`, Needs you, the Updates page). */
+export const AUTO_SKIP_THRESHOLD = 3;
+
+/** How often the `autoupdate` job runs its tick, in minutes (src/install.ts JOBS). */
+export const AUTO_TICK_MINUTES = 10;
+
+/** What one auto update check found (update/auto.json `last.outcome`). */
+export const AUTO_OUTCOMES = ["current", "started", "skipped", "waiting"] as const;
+export type AutoOutcome = (typeof AUTO_OUTCOMES)[number];
+/** What the last check found, in auto.json and on the Updates page. */
+export interface AutoLast {
+  readonly outcome: AutoOutcome;
+  readonly message: string;
+}
+/** The commit whose update failed, in auto.json and on the Updates page. */
+export interface AutoFailed {
+  readonly commit: string;
+  readonly at: string;
+  readonly message: string;
+}
+
+/** Auto update's settings and state, from the config and update/auto.json. */
+export interface AutoUpdateView {
+  readonly enabled: boolean;
+  readonly intervalMinutes: number;
+  readonly lastCheckAt?: string;
+  /** The first 10-minute tick at which the next check is due, when it runs (`nextCheckAt` in autoupdate.ts); absent before the first check. */
+  readonly nextCheckAt?: string;
+  readonly last?: AutoLast;
+  /** Consecutive skips that count toward the doctor's warning. */
+  readonly skips: number;
+  /** The commit whose update failed; auto update waits for a newer one. */
+  readonly failed?: AutoFailed;
 }
 
 /**
