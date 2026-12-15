@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { open, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -12,7 +13,10 @@ import {
   versionAtLeast,
   WORKER_DENY,
 } from "../src/sessions/sandbox.js";
-import { fakeRunner } from "./helpers.js";
+import { type CheckFileHandle, type CheckFileSystem, isProtectedPath, protectedReadPaths, readCheckFile } from "../src/sessions/protected-paths.js";
+import { runProcess } from "../src/exec.js";
+import { openedPathOf } from "../src/platform/open-path.js";
+import { fakeRunner, rejectionWithin, tempDir } from "./helpers.js";
 
 const base = { stateDir: "/Users/me/.local/state/klyro", configDir: "/Users/me/.config/klyro", allowDomains: [], writable: [], autoCompactPercent: null, remoteControl: "owner" } as const;
 
@@ -272,5 +276,137 @@ describe("sandboxSupport", () => {
     expect(versionAtLeast([2, 1, 336], [2, 1, 314])).toBe(true);
     expect(versionAtLeast([2, 1, 300], [2, 1, 314])).toBe(false);
     expect(versionAtLeast([3, 0, 0], [2, 1, 314])).toBe(true);
+  });
+});
+
+describe("protectedReadPaths", () => {
+  const realPaths = { "/Users/me/.local/state/klyro": "/Volumes/data/klyro-state", "/Users/me/.config/klyro": "/Volumes/data/klyro-config" };
+  // No path in these tests exists, so nothing resolves and the given home stands.
+  const realpath = async (path: string): Promise<string> => {
+    throw Object.assign(new Error(`no ${path}`), { code: "ENOENT" });
+  };
+
+  it("covers every Read deny rule the sessions get", async () => {
+    const settings = buildSessionSettings({ ...base, role: "worker", sandbox: true, failIfUnavailable: true, realPaths });
+    const deny = (settings.permissions as { deny: string[] }).deny;
+    const list = await protectedReadPaths({ stateDir: base.stateDir, configDir: base.configDir, home: "/Users/me", realPaths, realpath });
+    const reads = deny.filter((rule) => rule.startsWith("Read("));
+    expect(reads.length).toBeGreaterThan(0);
+    for (const rule of reads) {
+      const pattern = rule.slice("Read(".length, -1).replace(/\/\*\*$/, "");
+      const path = pattern.startsWith("~/") ? `/Users/me/${pattern.slice(2)}` : pattern.slice(1);
+      expect(isProtectedPath(path, list, "linux"), rule).toBe(true);
+    }
+  });
+
+  it("holds the given and the real form of the state and config folders, and leaves out what is only kept from edits", async () => {
+    const list = await protectedReadPaths({ stateDir: base.stateDir, configDir: base.configDir, home: "/Users/me", realPaths, realpath });
+    expect(list).toEqual(expect.arrayContaining(["/Users/me/.local/state/klyro/passkey.json", "/Volumes/data/klyro-state/passkey.json", "/Users/me/.config/klyro", "/Volumes/data/klyro-config"]));
+    for (const path of ["/Users/me/.local/state/klyro/overlaps.json", "/Users/me/.local/state/klyro/memory/o.json", "/Users/me/.npmrc", "/Users/me/.local/state/klyro/worktrees/o/r/1/f.json"]) {
+      expect(isProtectedPath(path, list, "linux"), path).toBe(false);
+    }
+  });
+
+  it("adds each credential path's real form and the credentials under the home's real path", async () => {
+    const real = async (path: string): Promise<string> => {
+      if (path === "/home/me") return "/data/home/me";
+      if (path === "/home/me/.ssh") return "/home/me/dotfiles/ssh";
+      throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    };
+    const list = await protectedReadPaths({ stateDir: "/s", configDir: "/c", home: "/home/me", realpath: real });
+    expect(list).toEqual(expect.arrayContaining(["/home/me/.ssh", "/home/me/dotfiles/ssh", "/data/home/me/.ssh", "/data/home/me/.config/gh"]));
+    expect(isProtectedPath("/home/me/dotfiles/ssh/id_x", list, "linux")).toBe(true);
+    expect(isProtectedPath("/home/me/dotfiles/sshx/id_x", list, "linux")).toBe(false);
+  });
+
+  it("ignores letter case only on darwin", () => {
+    expect(isProtectedPath("/Users/Me/.SSH/id", ["/Users/me/.ssh"], "darwin")).toBe(true);
+    expect(isProtectedPath("/Users/Me/.SSH/id", ["/Users/me/.ssh"], "linux")).toBe(false);
+    expect(isProtectedPath("/System/Volumes/Data/Users/me/.ssh/id", ["/Users/me/.ssh"], "darwin")).toBe(true);
+    expect(isProtectedPath("/Users/me/.ssh/id", ["/System/Volumes/Data/Users/me/.ssh"], "darwin")).toBe(true);
+    expect(isProtectedPath("/System/Volumes/Database/x", ["/x"], "darwin")).toBe(false);
+  });
+});
+
+describe("readCheckFile", () => {
+  const list = ["/s/decisions", "/s/passkey.json"];
+  const failing = (code: string) => async (): Promise<string> => {
+    throw Object.assign(new Error(code), { code });
+  };
+  const unused = async (): Promise<never> => {
+    throw new Error("must not be reached");
+  };
+  const fsWith = (over: Partial<CheckFileSystem>): CheckFileSystem => ({ realpath: unused, lstat: unused, open: unused, stat: unused, ...over });
+
+  it("refuses a protected path whose real path cannot be read, and names why a plain one fails", async () => {
+    await expect(readCheckFile("/s/decisions/d.json", list, fsWith({ realpath: failing("EACCES") }), "linux")).rejects.toThrow(/is a protected Klyro or credential path/);
+    await expect(readCheckFile("/w/missing.json", list, fsWith({ realpath: failing("ENOENT") }), "linux")).rejects.toThrow("/w/missing.json does not exist");
+    await expect(readCheckFile("/w/closed.json", list, fsWith({ realpath: failing("EACCES") }), "linux")).rejects.toThrow("/w/closed.json could not be opened (EACCES)");
+  });
+
+  const entry = (kind: "file" | "folder" | "link", ino: number) => ({ isFile: () => kind === "file", isDirectory: () => kind === "folder", dev: 1, ino });
+
+  function swapping(second: string, ino: number, checkedIno = 1, folder: (call: number) => ReturnType<typeof entry> = () => entry("folder", 9)): CheckFileSystem {
+    let calls = 0;
+    let folderCalls = 0;
+    const handle: CheckFileHandle = {
+      stat: async () => ({ isFile: () => true, nlink: 1, size: 2, dev: 1, ino: 1 }),
+      read: async () => ({ bytesRead: 0 }),
+      close: async () => undefined,
+    };
+    return {
+      realpath: async (path) => {
+        calls += 1;
+        return calls === 1 ? path : second;
+      },
+      lstat: async (path) => {
+        if (path === "/w") return folder((folderCalls += 1));
+        return path === "/" ? entry("folder", 2) : entry("file", checkedIno);
+      },
+      open: async () => handle,
+      stat: async () => ({ dev: 1, ino }),
+    };
+  }
+
+  it("refuses a file swapped between the check and the read", async () => {
+    await expect(readCheckFile("/w/f.json", list, swapping("/w/other.json", 1), "linux")).rejects.toThrow("/w/f.json changed while Klyro read it");
+    await expect(readCheckFile("/w/f.json", list, swapping("/w/f.json", 2), "linux")).rejects.toThrow("/w/f.json changed while Klyro read it");
+    // A folder in the path swapped between the check and the open: the opened file is not the checked one.
+    await expect(readCheckFile("/w/f.json", list, swapping("/w/f.json", 1, 3), "linux")).rejects.toThrow("/w/f.json changed while Klyro read it");
+    expect(await readCheckFile("/w/f.json", list, swapping("/w/f.json", 1), "linux")).toBe("");
+  });
+
+  it("refuses a file under a folder that is a symlink, or that was swapped during the open", async () => {
+    await expect(readCheckFile("/w/f.json", list, swapping("/w/f.json", 1, 1, () => entry("link", 9)), "linux")).rejects.toThrow("/w/f.json changed while Klyro read it");
+    // The folder is a real one before the open and another one after it.
+    await expect(readCheckFile("/w/f.json", list, swapping("/w/f.json", 1, 1, (call) => entry("folder", call === 1 ? 9 : 10)), "linux")).rejects.toThrow("/w/f.json changed while Klyro read it");
+    await expect(readCheckFile("/w/f.json", list, swapping("/w/f.json", 1, 1, (call) => (call === 1 ? entry("folder", 9) : entry("link", 9))), "linux")).rejects.toThrow("/w/f.json changed while Klyro read it");
+  });
+
+  it("refuses a handle the platform says names another path", async () => {
+    const elsewhere = { ...swapping("/w/f.json", 1), openedPath: async () => "/home/u/.ssh/id_x" };
+    await expect(readCheckFile("/w/f.json", list, elsewhere, "linux")).rejects.toThrow("/w/f.json changed while Klyro read it");
+    const same = { ...swapping("/w/f.json", 1), openedPath: async () => "/w/f.json" };
+    expect(await readCheckFile("/w/f.json", list, same, "linux")).toBe("");
+  });
+
+  it("asks the OS which path an open file names only on Linux", async () => {
+    const file = join(await realpath(await tempDir()), "f.json");
+    await writeFile(file, "{}");
+    const handle = await open(file, "r");
+    try {
+      expect(await openedPathOf(handle.fd, "darwin")).toBeUndefined();
+      if (process.platform === "linux") expect(await openedPathOf(handle.fd, "linux")).toBe(file);
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it("refuses a FIFO at once instead of waiting on it", async () => {
+    const dir = await tempDir();
+    const fifo = join(dir, "fifo");
+    expect((await runProcess("mkfifo", [fifo])).code).toBe(0);
+    // Only the read is timed: one that waited on the FIFO would never return.
+    expect(await rejectionWithin(readCheckFile(fifo, []), 1000)).toMatch(/is not a regular file/);
   });
 });
