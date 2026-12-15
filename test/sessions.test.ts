@@ -770,7 +770,7 @@ it("starts a Codex worker on its own branch with the owner approval policy and s
   const args = tmux.sessions.get(record.name)!.options.command;
   expect(args[0]).toBe("codex");
   expect(args).toContain("workspace-write");
-  expect(args).toContain("untrusted");
+  expect(args).toContain("on-request");
   expect(args).not.toContain("--plugin-dir");
   expect(args.at(-1)).toContain("klyro/2");
   expect((await svc.launchCurrent(record)).codex).toEqual(args.slice(0, -2));
