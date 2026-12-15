@@ -453,7 +453,8 @@ export async function codexConversation(stateDir: string, record: SessionRecord,
   if (!path) return fail;
   const dir = join(root, "sessions");
   if (!path.startsWith(dir + "/") || !/^\d{4}\/\d\d\/\d\d\/rollout-[^/]+\.jsonl$/.test(path.slice(dir.length + 1))) return fail;
-  if (await realpath(path).catch(() => "") !== path) return fail;
+  const canonicalRoot = await realpath(root).catch(() => undefined);
+  if (!canonicalRoot || await realpath(path).catch(() => "") !== join(canonicalRoot, path.slice(root.length))) return fail;
   if (!(await lstat(path).catch(() => undefined))?.isFile()) return fail;
   const stream = createReadStream(path, { encoding: "utf8", end: 1024 * 1024 });
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
