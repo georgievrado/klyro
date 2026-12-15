@@ -17,7 +17,7 @@ it("requires a signed-in Codex CLI with hooks", async () => {
 });
 it("uses the role rules, lifecycle hooks and native approval policy", async () => {
   const args = await codexCommand("worker", join(import.meta.dirname, "../plugin"), "/bin/node", "/dir with space/cli", "owner additions");
-  expect(args.slice(0, 5)).toEqual(["codex", "--sandbox", "workspace-write", "--ask-for-approval", "untrusted"]);
+  expect(args.slice(0, 5)).toEqual(["codex", "--sandbox", "workspace-write", "--ask-for-approval", "on-request"]);
   expect(args.join(" ")).toContain("skills/worker/SKILL.md");
   expect(args.join(" ")).toContain("owner additions");
   expect(args.join(" ")).toContain("hook guard-bash");

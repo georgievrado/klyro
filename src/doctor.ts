@@ -404,7 +404,7 @@ async function checkSandbox(deps: DoctorDeps): Promise<Omit<CheckResult, "name">
   }
   if (config.sessions.runtime === "codex") {
     const pending = await inspectCodexHooks(process.execPath, fileURLToPath(new URL("./bin.js", import.meta.url)));
-    const policy = "Codex workspace-write with untrusted approvals.";
+    const policy = "Codex workspace-write with on-request approvals.";
     if (!pending) return { status: "warn", detail: policy + " Could not verify hooks. Check /hooks in a Klyro Codex session." };
     if (pending.length) return { status: "warn", detail: policy + " Review missing, disabled or untrusted hooks in a Klyro Codex session with /hooks: " + pending.join(", ") };
     return { status: "ok", detail: policy + " All four Klyro hooks enabled and trusted." };

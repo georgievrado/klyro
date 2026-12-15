@@ -9,9 +9,9 @@ export async function codexReadiness(run: Runner): Promise<SandboxSupport> {
   if (version.code !== 0) return { ok: false, detail: "Install the Codex CLI on PATH" };
   const result = await run("codex", ["login", "status"], { timeoutMs: 15000 });
   if (result.code !== 0) return { ok: false, detail: "Sign in with codex login" };
-  const hooks = await run("codex", ["features", "list"], { timeoutMs: 15000 });
+  const hooks = await run("codex", ["--sandbox", "workspace-write", "--ask-for-approval", "on-request", "features", "list"], { timeoutMs: 15000 });
   if (hooks.code !== 0 || !/^hooks\s+\S+\s+true\s*$/m.test(hooks.stdout)) return { ok: false, detail: "Codex needs hooks enabled" };
-  return { ok: true, detail: version.stdout.trim() + " signed in, workspace-write with untrusted approvals" };
+  return { ok: true, detail: version.stdout.trim() + " signed in, workspace-write with on-request approvals" };
 }
 
 function quote(s: string) {
@@ -47,7 +47,7 @@ export async function codexCommand(role: Role, plugin: string, node: string, bin
     "Use only available tools. If a required independent review or permission is unavailable, stop and ask the owner through Klyro. Never self-approve.",
     "Only the clerk can merge. Do not write commit statuses directly. Use Klyro commands for all gated operations.",
   ].join("\n");
-  return ["codex", "--sandbox", "workspace-write", "--ask-for-approval", "untrusted",
+  return ["codex", "--sandbox", "workspace-write", "--ask-for-approval", "on-request",
     "-c", "developer_instructions=" + JSON.stringify(instructions),
     "-c", "check_for_update_on_startup=false", "-c", "sandbox_workspace_write.network_access=false", ...codexHooks(node, bin)];
 }
