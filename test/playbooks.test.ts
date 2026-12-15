@@ -1,4 +1,4 @@
-import { readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildProgram } from "../src/cli.js";
@@ -1247,10 +1247,49 @@ describe("guardBash", () => {
     expect(guardBash("cat ~/.yarnrc.yml", "worker", context)).toMatch(/credentials/);
   });
 
+  it("refuses Klyro's GitHub App key in the default and in a configured config folder, and allows its config.json", () => {
+    const APP_KEY = /Klyro's GitHub App key/;
+    const deny = (output: string) => (JSON.parse(output) as { hookSpecificOutput: { permissionDecisionReason: string } }).hookSpecificOutput.permissionDecisionReason;
+    for (const [env, configDir] of [
+      [{ HOME: "/Users/me" }, "/Users/me/.config/klyro"],
+      [{ HOME: "/Users/me" }, "/data/klyro-config"],
+    ] as const) {
+      for (const role of ["worker", "manager"]) {
+        const at = { ...env, KLYRO_ROLE: role, KLYRO_ROOT: "/w" };
+        const keys = configDir === "/data/klyro-config" ? [`${configDir}/github-app.pem`] : [`${configDir}/github-app.pem`, "~/.config/klyro/github-app.pem"];
+        for (const key of keys) {
+          for (const command of [`cat ${key}`, `cp ${key} x`, `ln ${key} x`]) {
+            const output = runGuardHook("guard-bash", at, JSON.stringify({ tool_input: { command } }), "/s", configDir);
+            expect(output, `${role} ${command}`).not.toBe("");
+            expect(deny(output)).toMatch(APP_KEY);
+          }
+        }
+        const read = runGuardHook("guard-file", at, JSON.stringify({ tool_input: { file_path: `${configDir}/github-app.pem` } }), "/s", configDir);
+        expect(deny(read)).toMatch(APP_KEY);
+        expect(runGuardHook("guard-bash", at, JSON.stringify({ tool_input: { command: `cat ${configDir}/config.json` } }), "/s", configDir)).toBe("");
+      }
+    }
+  });
+
+  it("refuses the App key named from the current folder, through a link to the config folder, or in other letter case", async () => {
+    const root = await tempDir();
+    const configDir = join(root, "config");
+    await mkdir(configDir);
+    await writeFile(join(configDir, "github-app.pem"), "not a key");
+    await symlink(configDir, join(root, "alias"));
+    const at = { home: "/Users/me", stateDir: "/s", configDir, root: "/w", cwd: configDir };
+    for (const command of ["cat github-app.pem", `cat ${join(root, "alias", "github-app.pem")}`, `cp ${join(root, "alias")}/./github-app.pem x`]) {
+      expect(guardBash(command, "manager", at), command).toMatch(/Klyro's GitHub App key/);
+    }
+    expect(guardFile(join(root, "alias", "github-app.pem"), at)).toMatch(/Klyro's GitHub App key/);
+    if (process.platform === "darwin") expect(guardBash(`cat ${join(configDir, "GitHub-App.pem")}`, "manager", at)).toMatch(/Klyro's GitHub App key/);
+    expect(guardBash("cat config.json", "manager", at)).toBeUndefined();
+  });
+
   it("runs the guards from a light entry that bin.ts loads without the CLI", async () => {
-    expect(runGuardHook("guard-file", { KLYRO_ROOT: "/w" }, JSON.stringify({ tool_input: { file_path: "/x/.ssh/id_rsa" } }), "/s")).toMatch(/"permissionDecision":"deny"/);
-    expect(runGuardHook("guard-bash", { KLYRO_ROLE: "worker" }, JSON.stringify({ tool_input: { command: "npm test" } }), "/s")).toBe("");
-    expect(runGuardHook("guard-bash", {}, "not json", "/s")).toBe("");
+    expect(runGuardHook("guard-file", { KLYRO_ROOT: "/w" }, JSON.stringify({ tool_input: { file_path: "/x/.ssh/id_rsa" } }), "/s", "/c")).toMatch(/"permissionDecision":"deny"/);
+    expect(runGuardHook("guard-bash", { KLYRO_ROLE: "worker" }, JSON.stringify({ tool_input: { command: "npm test" } }), "/s", "/c")).toBe("");
+    expect(runGuardHook("guard-bash", {}, "not json", "/s", "/c")).toBe("");
     const bin = await readFile(join(pluginDir(), "..", "src", "bin.ts"), "utf8");
     for (const hook of GUARD_HOOKS) expect(bin).toContain(`"${hook}"`);
   });
