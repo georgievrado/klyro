@@ -490,6 +490,7 @@ export async function createClerk(deps: ContextDeps, options: { dryRun?: boolean
     clock,
     watchdog: config.watchdog,
     checksApp: config.github.checksApp.id,
+    sensitivePaths: config.sensitivePaths,
     ...(options.dryRun ? { dryRun: true } : {}),
   });
 }
