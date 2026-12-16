@@ -1,5 +1,17 @@
 import type { RepoAccess } from "../codehost/access.js";
 
+/** origin as Klyro may print it: userinfo that can hold a password becomes `***`, control and invisible characters become `?`, and it is cut to 200 characters. */
+export function printableOrigin(origin: string): string {
+  // A URL with a scheme (`https://`, `ssh://`): everything from `://` up to the last `@` is userinfo.
+  const schemeUserinfo = /(:\/\/)[\s\S]*@/;
+  // An scp-like `user:pass@host:path`, only when a `:` comes before the `@`, so `git@host:path` stays.
+  const scpUserinfo = /^[^\s/@]*:[\s\S]*@/;
+  // Exclusive on purpose: on a scheme URL, the scp pattern would also eat `https:`.
+  const hidden = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(origin) ? origin.replace(schemeUserinfo, "$1***@") : origin.replace(scpUserinfo, "***@");
+  const shown = hidden.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/g, "?");
+  return shown.length > 200 ? `${shown.slice(0, 200)}\u2026` : shown;
+}
+
 /** GitHub's repo access: `gh` for clones, the push check and sign-in; git over HTTPS with gh's credentials. */
 export const githubRepoAccess: RepoAccess = {
   provider: "github",
@@ -11,7 +23,7 @@ export const githubRepoAccess: RepoAccess = {
   },
   originUrl(origin) {
     const repo = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/.exec(origin);
-    if (repo === null) throw new Error(`origin is ${origin}, not a github.com repo; Klyro pushes only to GitHub`);
+    if (repo === null) throw new Error(`origin is ${printableOrigin(origin)}, not a github.com repo; Klyro pushes only to GitHub`);
     return `https://github.com/${repo[1]}/${repo[2]}.git`;
   },
   clone(run, owner, repo, dir) {
