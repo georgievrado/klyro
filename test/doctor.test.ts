@@ -703,6 +703,37 @@ describe("doctor: checks app", () => {
     await forbidden.noLeak();
   });
 
+  it("is ok on a repo without the App: that repo keeps the owner's statuses", async () => {
+    const s = await setup();
+    s.gh.failInstallation = 404;
+    expect(await s.run()).toEqual({
+      name: "checks app",
+      status: "ok",
+      detail: `App klyro-checks (id ${APP_ID}) signs in, installed on no track repo; not installed on o/r, which keep your own statuses`,
+    });
+    await s.noLeak();
+  });
+
+  it("names the repos it is installed on and the ones that keep statuses, when tracks mix them", async () => {
+    const s = await setup();
+    await writeFile(
+      join(s.d.paths.configDir, "tracks.json"),
+      JSON.stringify({
+        version: 1,
+        tracks: [
+          { ref: "o/r#1", addedAt: "2026-12-01T00:00:00.000Z", switches: {} },
+          { ref: "o/other#1", addedAt: "2026-12-01T00:00:00.000Z", switches: {} },
+        ],
+      }),
+    );
+    s.gh.notInstalledOn.add("o/other");
+    expect(await s.run()).toMatchObject({
+      status: "ok",
+      detail: `App klyro-checks (id ${APP_ID}) signs in, installed with checks: write on o/r; not installed on o/other, which keep your own statuses`,
+    });
+    await s.noLeak();
+  });
+
   it("fails an App without checks write, and each installation problem", async () => {
     const noChecks = await setup();
     noChecks.gh.appPermissions = { metadata: "read" };
@@ -710,16 +741,13 @@ describe("doctor: checks app", () => {
       status: "fail",
       detail: "App klyro-checks does not have Checks: Read and write; give it that permission on GitHub, then accept it on each installation",
     });
-    const notInstalled = await setup();
-    notInstalled.gh.failInstallation = 404;
-    expect(await notInstalled.run()).toMatchObject({ status: "fail", detail: "o/r: the App is not installed" });
     const lacking = await setup();
     lacking.gh.installationPermissions = { metadata: "read" };
     expect(await lacking.run()).toMatchObject({ status: "fail", detail: "o/r: its installation lacks Checks: Read and write" });
     const suspended = await setup();
     suspended.gh.installationSuspendedAt = "2026-12-01T00:00:00Z";
     expect(await suspended.run()).toMatchObject({ status: "fail", detail: "o/r: the App's installation is suspended" });
-    for (const s of [noChecks, notInstalled, lacking, suspended]) await s.noLeak();
+    for (const s of [noChecks, lacking, suspended]) await s.noLeak();
   });
 
   it("keeps its answers for hours, retries a refusal sooner, and reads again when the id or the key changes", async () => {
