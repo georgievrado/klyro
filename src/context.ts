@@ -7,6 +7,7 @@ import { autoUpdateView } from "./autoupdate.js";
 import { runBlindPick } from "./decisions/blind.js";
 import { Inbox } from "./decisions/inbox.js";
 import { EnrollmentStore, RemoteKeyStore } from "./decisions/remote-keys.js";
+import { IdentityStore } from "./identity/store.js";
 import { ServeRecordStore } from "./remote/serve.js";
 import { PasskeyStore } from "./decisions/passkey.js";
 import { DecisionStore } from "./decisions/store.js";
@@ -402,6 +403,19 @@ export async function createInbox(deps: ContextDeps): Promise<{ inbox: Inbox; pa
 /** Passkeys registered from the owner's other devices over Tailscale. */
 export function remoteKeyStore(deps: Pick<ContextDeps, "paths" | "clock">): RemoteKeyStore {
   return new RemoteKeyStore(klyroFiles.remoteKeys(deps.paths.stateDir), deps.clock ?? systemClock);
+}
+
+/** What taking a sign-in code says when none is waiting. */
+export const NO_SIGN_IN_CODE = "no sign-in code is waiting; run `klyro identity code` in a terminal on Klyro's machine";
+
+/** The sign-in devices and sessions in `<state>/identity/`. */
+export function identityStore(deps: Pick<ContextDeps, "paths" | "clock">): IdentityStore {
+  return new IdentityStore(deps.paths.stateDir, deps.clock ?? systemClock);
+}
+
+/** One-time codes from `klyro identity code`, in `<state>/identity/enroll.json`. */
+export function identityCodes(deps: Pick<ContextDeps, "paths" | "clock">): EnrollmentStore {
+  return new EnrollmentStore(join(deps.paths.stateDir, "identity", "enroll.json"), deps.clock ?? systemClock, NO_SIGN_IN_CODE);
 }
 
 /** One-time codes from `klyro remote enroll`. */
