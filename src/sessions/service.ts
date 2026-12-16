@@ -27,6 +27,7 @@ import type { Workspaces } from "./git.js";
 import type { LaunchCurrent, LaunchRecord } from "./launch-record.js";
 import type { Role, SessionRecord, SessionRegistry } from "./registry.js";
 import { buildBaseSettings, buildSessionSettings, type SandboxSupport, settingsFile } from "./sandbox.js";
+import { plainScreen } from "./screen-redact.js";
 import type { Tmux, TmuxSession } from "./tmux.js";
 
 /** The one triage session's tmux name. */
@@ -455,12 +456,13 @@ export class SessionService {
     }
   }
 
-  async capture(nameOrRef: string, lines?: number): Promise<string> {
+  async capture(nameOrRef: string, lines?: number, options?: { readonly styles?: boolean }): Promise<string> {
     const session = await this.find(nameOrRef);
     if (session.state === "gone") throw new SessionError(`${session.record.name} has no tmux session left to read`);
-    const screen = await this.deps.tmux.capture(session.record.name, lines);
+    const screen = await this.deps.tmux.capture(session.record.name, lines, options);
     // Only a whole screen tells: a few lines from its bottom may miss the prompt.
-    if (lines === undefined && screenState(screen) !== "needs-trust") {
+    // A styled capture holds SGR codes, which can split the prompt's words.
+    if (lines === undefined && screenState(options?.styles === true ? plainScreen(screen) : screen) !== "needs-trust") {
       const activity = await readActivity(this.deps.stateDir, session.record.name).catch(() => undefined);
       if (hadTurn(activity, session.record.startedAt)) await this.markLeftTrust(session.record);
     }
