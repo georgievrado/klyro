@@ -1053,6 +1053,7 @@ export class TrackRun {
       since: this.now,
       at: this.now,
       text,
+      reason,
     };
   }
 
