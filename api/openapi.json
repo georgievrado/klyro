@@ -3022,6 +3022,11 @@
             "type": "integer",
             "minimum": -9007199254740991,
             "maximum": 9007199254740991
+          },
+          "prUrl": {
+            "type": "string",
+            "format": "starts_with",
+            "pattern": "^https:\\/\\/.*"
           }
         },
         "required": [
@@ -6598,9 +6603,6 @@
             "type": "integer",
             "minimum": -9007199254740991,
             "maximum": 9007199254740991
-          },
-          "repoUrl": {
-            "type": "string"
           },
           "blocked": {
             "type": "string"
