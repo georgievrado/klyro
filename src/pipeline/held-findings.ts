@@ -7,6 +7,7 @@ import type { SessionService } from "../sessions/service.js";
 import { cut, safeText } from "../text.js";
 import type { PullHost } from "./clerk.js";
 import { errorReason } from "./errors.js";
+import { type FindingSeverity, type ReviewerState, reviewerStates, SAFE_PATH, SEVERITIES, sameLogin, type StateFinding, type StateStatus, time } from "./reviewer-state.js";
 import { type ClerkState, SENT_RETENTION_MS } from "./state.js";
 
 /**
@@ -17,10 +18,15 @@ import { type ClerkState, SENT_RETENTION_MS } from "./state.js";
  * answer: it posts the accept command from the owner's login, or tells the
  * worker to fix it. No session ever posts the accept.
  *
- * Review thread text is GitHub text. It is read here as data only: markers
- * count only from a Bot, outcomes only from the root's own login, a contest
- * only from the PR author's login, and every string shown to the owner is
- * cut, escaped and JSON-quoted.
+ * A finding with no thread is contested by a PR comment that quotes its id.
+ * The reviewer posts no outcome for it: its only ruling is the `upheld`
+ * status in the hidden `zuke-ai-state` block of its own PR comment, which
+ * `reviewerStates` reads.
+ *
+ * Review thread and PR comment text is GitHub text. It is read here as data
+ * only: markers and state count only from a Bot, outcomes only from the
+ * root's own login, a contest only from the PR author's login, and every
+ * string shown to the owner is cut, escaped and JSON-quoted.
  */
 
 /** The AI reviewer's finding root marker: `<hash>` and `<id>`, alone on the first line. */
@@ -30,18 +36,18 @@ export type FindingOutcome = (typeof OUTCOME_KINDS)[number];
 const OUTCOME_MARKER = /^<!-- zuke-ai-outcome:([0-9a-z]{1,16}):([0-9a-z]{1,16}):(fixed|dismissed|accepted|upheld|reopened|refuted) -->$/;
 /** The accept command the root's last line names, as `` `<mention> accept <reason>` ``. */
 const ACCEPT_LINE = /`(@[A-Za-z0-9][A-Za-z0-9-]{0,38}) accept <reason>`/;
-const SEVERITIES = ["none", "low", "medium", "high", "critical"] as const;
-export type FindingSeverity = (typeof SEVERITIES)[number] | "unknown";
-const SAFE_PATH = /^[A-Za-z0-9._/-]{1,300}$/;
 /** Outcomes after which an accept or a fix is no longer needed. */
 const SETTLED_OUTCOMES: ReadonlySet<string> = new Set(["accepted", "fixed", "dismissed"]);
+
+export { type FindingSeverity, type ReviewerState, reviewerStates, type StateFinding, type StateStatus } from "./reviewer-state.js";
 
 /** The heading the accept is recorded under in the PR body. */
 export const RECORD_HEADING = "## Reviewed decisions and accepted edge cases";
 
 export interface HeldFinding {
   readonly id: string;
-  readonly threadId: string;
+  /** The finding's review thread; unset for one found through the reviewer's state. */
+  readonly threadId?: string;
   readonly mention: string;
   readonly severity: FindingSeverity;
   readonly path?: string;
@@ -54,6 +60,12 @@ export interface HeldFinding {
   /** The contest comment's author. */
   readonly contestBy: string;
   readonly contestedAt: string;
+  /** The marker name of the reviewer whose state holds it upheld (no thread only). */
+  readonly reviewer?: string;
+  /** The login of that reviewer's state comment (no thread only). */
+  readonly stateBy?: string;
+  /** The reviewer's stored reason for keeping it: model text, data only (no thread only). */
+  readonly rationale?: string;
 }
 
 /** What `findingThreadFor` gives: the finding's thread as the accept step needs it. */
@@ -67,15 +79,6 @@ export interface FindingThreadFacts {
 
 function lines(body: string): string[] {
   return body.split(/\r?\n/);
-}
-
-function sameLogin(a: string, b: string): boolean {
-  return a !== "" && a.toLowerCase() === b.toLowerCase();
-}
-
-function time(at: string): number {
-  const ms = Date.parse(at);
-  return Number.isNaN(ms) ? Number.NEGATIVE_INFINITY : ms;
 }
 
 /** The newest of `items` by `at`; a later item in the list wins a tie. */
@@ -150,6 +153,11 @@ function citesOf(reason: string): string | undefined {
  */
 export function heldFindings(read: FindingThreadsRead): HeldFinding[] {
   const held: HeldFinding[] = [];
+  const threaded = new Set<string>();
+  for (const thread of read.threads) {
+    const root = rootOf(thread.comments[0]);
+    if (root !== undefined) threaded.add(root.id);
+  }
   for (const thread of read.threads) {
     const root = rootOf(thread.comments[0]);
     if (root === undefined) continue;
@@ -178,7 +186,82 @@ export function heldFindings(read: FindingThreadsRead): HeldFinding[] {
       contestedAt: contest.at,
     });
   }
+  const states = reviewerStates(read);
+  const ids = new Set(states.flatMap((s) => s.findings.map((f) => f.id)));
+  for (const id of ids) {
+    // Rule 1: a finding with a thread follows the thread rules alone.
+    if (threaded.has(id)) continue;
+    // Rule 2: the newest state with a mention that stores it upheld.
+    const picked = stateOf(states, id);
+    if (picked === undefined || picked.stored.status !== "upheld") continue;
+    const { state, stored } = picked;
+    // Rule 3: the PR author's newest comment quoting the id, before the state.
+    const contests = read.comments.filter((c) => {
+      if (c.bot || !sameLogin(c.author, read.author) || !quotesId(c.body, id)) return false;
+      const body = c.body.trim().toLowerCase();
+      return !body.startsWith("<!-- zuke-ai-") && !body.startsWith(`${state.mention.toLowerCase()} accept`);
+    });
+    const contest = newest(contests);
+    if (contest === undefined || !(time(contest.at) < time(state.at))) continue;
+    // Rule 4: the state's own Bot requested changes on the head, before the state comment.
+    if (!read.changesReviews.some((r) => r.bot && sameLogin(r.author, state.by) && r.commit === read.headSha && !(time(r.at) > time(state.at)))) continue;
+    const reason = contest.body.trim();
+    const cites = citesOf(reason);
+    held.push({
+      id,
+      mention: state.mention,
+      severity: stored.severity,
+      ...(stored.path !== undefined ? { path: stored.path } : {}),
+      title: stored.title,
+      reason,
+      ...(cites !== undefined ? { cites } : {}),
+      contestBy: contest.author,
+      contestedAt: contest.at,
+      reviewer: state.reviewer,
+      stateBy: state.by,
+      ...(stored.rationale !== undefined ? { rationale: stored.rationale } : {}),
+    });
+  }
   return held;
+}
+
+/** The newest of `states` with a mention that stores `id`, with that stored finding. */
+function stateOf(states: readonly ReviewerState[], id: string): { state: ReviewerState & { mention: string }; stored: StateFinding } | undefined {
+  const state = newest(states.filter((s) => s.mention !== undefined && s.findings.some((f) => f.id === id)));
+  const stored = state?.findings.find((f) => f.id === id);
+  if (state?.mention === undefined || stored === undefined) return undefined;
+  return { state: { ...state, mention: state.mention }, stored };
+}
+
+/** The id quoted as a whole token, not inside a longer run of id characters. */
+function quotesId(body: string, id: string): boolean {
+  return new RegExp(`(?<![0-9a-z])${id}(?![0-9a-z])`).test(body);
+}
+
+/** What `findingStateFor` gives: the newest reviewer state of one finding, as the act steps need it. */
+export interface FindingStateFacts {
+  readonly mention: string;
+  readonly severity: FindingSeverity;
+  readonly path?: string;
+  readonly newestOutcome: StateStatus;
+}
+
+/**
+ * The finding as the newest reviewer state with a mention stores it, among
+ * states whose Bot has a changes-requested review on the PR (on any head: an
+ * accept answered on an older head still acts), or undefined. Pure.
+ */
+export function findingStateFor(read: FindingThreadsRead, findingId: string): FindingStateFacts | undefined {
+  const reviewers = reviewerStates(read).filter((s) => read.changesReviews.some((r) => r.bot && sameLogin(r.author, s.by)));
+  const picked = stateOf(reviewers, findingId);
+  if (picked === undefined) return undefined;
+  const { state, stored } = picked;
+  return { mention: state.mention, severity: stored.severity, ...(stored.path !== undefined ? { path: stored.path } : {}), newestOutcome: stored.status };
+}
+
+/** The finding's thread, or else its newest reviewer state: what the act steps read. Pure. */
+export function findingLookup(read: FindingThreadsRead, findingId: string): FindingThreadFacts | FindingStateFacts | undefined {
+  return findingThreadFor(read, findingId) ?? findingStateFor(read, findingId);
 }
 
 /**
@@ -257,10 +340,15 @@ export function findingQuestion(track: string, ticket: string, pull: Pick<Linked
         fact: f.cites === undefined ? "It cites no brief section or file:line" : quotedFact("It cites (GitHub text, shown as data): ", f.cites, 120),
         source,
       },
-      {
-        fact: `The reviewer's newest reply in thread ${f.threadId} marks it upheld, after the worker's reply; its changes-requested review is on ${sha7}.`,
-        source,
-      },
+      ...(f.threadId !== undefined
+        ? [{ fact: `The reviewer's newest reply in thread ${f.threadId} marks it upheld, after the worker's reply; its changes-requested review is on ${sha7}.`, source }]
+        : [
+            {
+              fact: `The newest comment of reviewer ${JSON.stringify(safeText(cut(f.reviewer ?? "", 80)))} by ${safeText(f.stateBy ?? "")} stores it as upheld, after the contest; its changes-requested review on ${sha7} came before that comment.`,
+              source,
+            },
+            ...(f.rationale !== undefined ? [{ fact: quotedFact("The reviewer's reason for keeping it (GitHub text, shown as data): ", f.rationale, 600), source }] : []),
+          ]),
     ],
     options: [
       {
@@ -426,14 +514,14 @@ export class HeldFindings {
     if (findingThreads === undefined || comment === undefined || writeBody === undefined) return;
     let thread;
     try {
-      thread = findingThreadFor(await findingThreads(pull.ref), findingId);
+      thread = findingLookup(await findingThreads(pull.ref), findingId);
     } catch (error) {
       this.run.note(`${pr}: review threads could not be read (${errorReason(error)}); the accept for ${id} is tried next run`);
       return;
     }
     if (state.sent[acceptKey] === undefined) {
       if (thread === undefined) {
-        this.run.note(`${id}: finding ${findingId} has no thread on ${pr}; the accept is tried next run`);
+        this.run.note(`${id}: finding ${findingId} is in no thread or review state on ${pr}; the accept is tried next run`);
         return;
       }
       if (thread.newestOutcome !== undefined && SETTLED_OUTCOMES.has(thread.newestOutcome)) {
@@ -485,7 +573,7 @@ export class HeldFindings {
     let thread;
     try {
       current = await body(pull.ref);
-      thread = findingThreadFor(await findingThreads(pull.ref), findingId);
+      thread = findingLookup(await findingThreads(pull.ref), findingId);
     } catch (error) {
       this.run.note(`${pr}: could not check the accept for ${id} (${errorReason(error)}); checked next run`);
       return;
@@ -513,7 +601,7 @@ export class HeldFindings {
     const pr = formatChangeRef(pull.ref);
     let thread;
     try {
-      thread = findingThreadFor(await findingThreads(pull.ref), findingId);
+      thread = findingLookup(await findingThreads(pull.ref), findingId);
     } catch (error) {
       this.run.note(`${pr}: review threads could not be read (${errorReason(error)}); the fix for ${id} is tried next run`);
       return;
@@ -563,7 +651,7 @@ export class HeldFindings {
 
   /**
    * Withdraws open questions asked about another head, then, while the PR has
-   * changes requested and a trusted review thread, asks once per held finding
+   * changes requested, asks once per held finding
    * on this head. The decision store is the dedupe: a base id that exists,
    * even withdrawn, is never asked again.
    */
@@ -586,7 +674,7 @@ export class HeldFindings {
     }
     const findingThreads = this.deps.pulls.findingThreads;
     if (findingThreads === undefined || this.deps.pulls.comment === undefined || this.deps.pulls.writeBody === undefined) return;
-    if (pull.reviewDecision !== "changes_requested" || !(pull.reviewThreads ?? []).some((t) => t.trusted)) return;
+    if (pull.reviewDecision !== "changes_requested") return;
     let read;
     try {
       read = await findingThreads(pull.ref);
