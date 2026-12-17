@@ -57,6 +57,8 @@ export interface AgentRuntime extends RuntimeCommandLines {
   readonly displayName: string;
   /** Reads a session's state off its terminal screen, and the folder-trust prompt. */
   readonly screen: ScreenReader;
+  /** How a session gets the role's rules, skill, the owner's additions and the helper agents (klyro-sh/klyro#261). */
+  readonly delivery: RuntimeDelivery;
 }
 
 // Hook events (klyro-sh/klyro#258): what a runtime's hooks tell Klyro, and what Klyro answers, in Klyro's own words.
@@ -210,4 +212,57 @@ export interface RuntimeCommandLines {
   ask(run: Runner, input: AskInput): Promise<AskResult>;
   /** The runtime's own settings its argv carries, as `parseLaunchArgs` returns them in `options`. */
   launchOptions(): Readonly<Record<string, string | null>>;
+}
+
+// Delivery (klyro-sh/klyro#261): the role's rules, skill, additions and helper agents.
+
+/**
+ * One shipped helper agent as a delivery reads it; `AgentFile` in src/roles.ts
+ * is this type. Declared here so no runtime module imports roles.ts, which
+ * loads the config: the guard path reaches this file through
+ * src/runtimes/claude-code/hooks.ts.
+ */
+export interface DeliveryAgent {
+  readonly name: string;
+  /** Its file name in `agents/`. */
+  readonly file: string;
+  readonly model?: string;
+  readonly tools?: string;
+  readonly text: string;
+}
+
+/** What the owner changes for one helper agent; `AgentOverride` in src/roles.ts is this type. */
+export interface DeliveryOverride {
+  readonly model?: string;
+  readonly additions?: string;
+}
+
+/** What a delivery reads: the shipped plugin, where generated copies go, the CLI they run, and each helper agent's change. */
+export interface DeliveryInput {
+  /** The shipped plugin in the clone. */
+  readonly pluginDir: string;
+  readonly stateDir: string;
+  /** The CLI the plugin's hooks and `klyro` shim run: the clone's dist/bin.js. */
+  readonly bin: string;
+  /** The shipped helper agents (`readAgents`). */
+  readonly agents: readonly DeliveryAgent[];
+  /** Each helper agent's model and additions (`agentOverrides`), by name. */
+  readonly overrides: ReadonlyMap<string, DeliveryOverride>;
+}
+
+/** How a runtime delivers a role's rules and helpers to a session (SPEC "AI runtime": deliver the role's rules). */
+export interface RuntimeDelivery {
+  /** The file under `plugin/rules/` appended to the shared rules for this runtime, or null. */
+  readonly rulesAppendix: string | null;
+  /**
+   * What a session would load, writing nothing; `generated` when that is a copy Klyro builds.
+   * `input` is called only when the delivery needs it: a runtime that loads no
+   * plugin returns `{ pluginDir: null }` without reading helper agents or additions.
+   */
+  plan(input: () => Promise<DeliveryInput>): Promise<{ pluginDir: string | null; generated: boolean }>;
+  /** Builds what a new session loads, calling `input` as `plan` does. `inUse` lists generated folders a running session still uses; `now` is in ms. */
+  prepare(
+    input: () => Promise<DeliveryInput>,
+    options: { readonly inUse: readonly string[]; readonly now: number },
+  ): Promise<{ pluginDir: string | null }>;
 }

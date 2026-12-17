@@ -6,7 +6,8 @@ import { buildProgram } from "../src/cli.js";
 import { parseConfig } from "../src/config.js";
 import { guardBash } from "../src/plugin/hooks.js";
 import { pluginDir } from "../src/plugin/hooks.js";
-import { buildRolePlugin, changeSize, checkAdditions, MAX_ADDITIONS, readAgents, RoleError, rolePluginRoot, rolesView, sessionParams } from "../src/roles.js";
+import { changeSize, checkAdditions, MAX_ADDITIONS, readAgents, RoleError, rolesView, sessionParams } from "../src/roles.js";
+import { buildRolePlugin, rolePluginRoot } from "./role-plugin.js";
 import { MAX_ISSUED, PasskeyStore, Signer } from "../src/decisions/passkey.js";
 import { buildSessionSettings, WORKER_DENY } from "../src/sessions/sandbox.js";
 import { SessionRegistry } from "../src/sessions/registry.js";
@@ -276,6 +277,18 @@ describe("sessions with role settings", () => {
     const { svc } = await start({}, { worker: "bad\u0007bell" });
     await expect(svc.startWorker(parseTicketRef("o/r#2"), { prompt: "go" })).rejects.toThrow("additions for worker are not valid");
   });
+
+  it("reads no helper agent on a runtime that loads no plugin, so an invalid agent additions file refuses nothing", async () => {
+    const { svc, tmux } = await start({ runtimes: { "claude-code": { kind: "claude-code", plugin: false } } }, { "klyro-lookup": "bad\u0007bell" });
+    const view = await svc.startWorker(parseTicketRef("o/r#2"), { prompt: "go" });
+    expect(tmux.sessions.get(view.record.name)?.options.command ?? []).not.toContain("--plugin-dir");
+    expect((await svc.launchCurrent(view.record)).pluginDir).toBeNull();
+  });
+
+  it("refuses to start a session when a helper agent's additions are invalid, with the delivery's RoleError text", async () => {
+    const { svc } = await start({}, { "klyro-lookup": "bad\u0007bell" });
+    await expect(svc.startWorker(parseTicketRef("o/r#2"), { prompt: "go" })).rejects.toThrow("the owner's additions for klyro-lookup are not valid (additions may not hold control or hidden characters (U+0007)); fix them with `klyro role prompt klyro-lookup`");
+  });
 });
 
 describe("SettingsService role changes", () => {
@@ -388,6 +401,13 @@ describe("the CLI", () => {
     const shown = out.join("");
     expect(shown).toContain("# Klyro rules");
     expect(shown.trimEnd().endsWith("Keep PRs under 300 lines.")).toBe(true);
+    // A config that does not load still shows the prompt, with the default runtime's appendix.
+    await writeFile(paths.configFile, "{ not json");
+    out.length = 0;
+    await program(["role", "show", "worker"]);
+    expect(out.join("")).toContain("## Claude Code");
+    expect(out.join("").trimEnd().endsWith("Keep PRs under 300 lines.")).toBe(true);
+    await writeFile(paths.configFile, "{}");
     out.length = 0;
     await program(["role", "list"]);
     const listed = out.join("");
