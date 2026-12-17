@@ -3,7 +3,8 @@ import type { Command } from "commander";
 import { AWAY_ASK_REASON, wasSentByKlyro } from "../away.js";
 import { systemClock } from "../clock.js";
 import { runActivityHook } from "../plugin/activity-hook.js";
-import { carryOnLauncher, runStopFailureHook } from "../plugin/stop-failure-hook.js";
+import { carryOnLauncher, resumeWaitLauncher, runStopFailureHook } from "../plugin/stop-failure-hook.js";
+import { compactWaitPending, deleteWait, isCompactPrompt, updateWait, waitLock } from "../sessions/wait.js";
 import { type ActivityEvent, recordActivity } from "../sessions/activity.js";
 import { clearFailures } from "../sessions/failures.js";
 import { awayMode, type ContextDeps, createTrackService } from "../context.js";
@@ -151,6 +152,41 @@ export function registerBriefCommands(program: Command, deps: ContextDeps, io: B
     }
   };
 
+  /**
+   * A typed prompt starts a turn, so the session's wait is over; Klyro's own
+   * carry-on line is a prompt too. Only `/compact` keeps the wait, and marks
+   * that the next Stop ends the compaction's turn. Never fails.
+   */
+  const promptStartsTurn = async (session: string, prompt: string) => {
+    // Only a worker records a wait.
+    if (session === "" || deps.env.KLYRO_ROLE !== "worker") return;
+    try {
+      const lock = waitLock(deps.clock ?? systemClock);
+      if (isCompactPrompt(prompt)) await updateWait(deps.paths.stateDir, session, (wait) => ({ ...wait, compactPrompt: true }), lock);
+      else await deleteWait(deps.paths.stateDir, session, lock);
+    } catch {
+      // A wait left behind is answered by the nudge or the stop hook's rule.
+    }
+  };
+
+  /**
+   * SessionStart from a compaction, in a worker whose compact wait covers a
+   * turn end: notes when the compaction ran and starts the detached
+   * `klyro session resume-wait` that sends its one line. Never fails.
+   */
+  const compactDone = async () => {
+    const session = deps.env.KLYRO_SESSION;
+    if (deps.env.KLYRO_ROLE !== "worker" || session === undefined || session === "") return;
+    try {
+      const now = (deps.clock ?? systemClock).now();
+      const wait = await updateWait(deps.paths.stateDir, session, (w) => (compactWaitPending(w) ? { ...w, compactedAt: now } : undefined), waitLock(deps.clock ?? systemClock));
+      if (wait?.compactedAt !== now) return;
+      await resumeWaitLauncher(deps)(session, wait.at);
+    } catch {
+      // Nothing sends the line: the nudge follows, since compactedAt no longer holds it back.
+    }
+  };
+
   hook
     .command("session-start")
     .description("Print the rules and this session's role as SessionStart context")
@@ -162,6 +198,7 @@ export function registerBriefCommands(program: Command, deps: ContextDeps, io: B
       if ((input.source === "startup" || input.source === "clear") && deps.env.KLYRO_SESSION) {
         await clearFailures(deps.paths.stateDir, deps.env.KLYRO_SESSION);
       }
+      if (input.source === "compact") await compactDone();
       const away = await awayMode(deps)
         .state()
         .catch(() => ({ away: false }));
@@ -178,6 +215,7 @@ export function registerBriefCommands(program: Command, deps: ContextDeps, io: B
       await note(input, "prompt");
       const prompt = typeof input.prompt === "string" ? input.prompt : "";
       const session = deps.env.KLYRO_SESSION ?? "";
+      await promptStartsTurn(session, prompt);
       // A message Klyro typed into the session is not the owner.
       if (prompt.trim() === "" || (await wasSentByKlyro(deps.paths.stateDir, session, prompt))) return;
       const ended = await awayMode(deps).ownerPrompted();
@@ -218,7 +256,8 @@ export function registerBriefCommands(program: Command, deps: ContextDeps, io: B
       .command(name)
       .description(description)
       .action(async () => {
-        await runActivityHook(name, deps.env, await io.stdin(), deps.paths.stateDir, (deps.clock ?? systemClock).now());
+        const clock = deps.clock ?? systemClock;
+        await runActivityHook(name, deps.env, await io.stdin(), deps.paths.stateDir, clock);
       });
   }
 

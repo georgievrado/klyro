@@ -5,6 +5,8 @@ import type { EventBus, NewEvent } from "../events/bus.js";
 import type { CheckRunSummary, CiRun, LinkedPull, ReviewDecision } from "../codehost/codehost.js";
 import { LockTimeoutError, withLock } from "../lock.js";
 import { activityJson, type SessionActivity } from "../sessions/activity.js";
+import { typedPromptText } from "../sessions/screen-redact.js";
+import { checksDoneLine, nudgeLine, readWait, reviewLine, sendOnce, type Wait, waitLock } from "../sessions/wait.js";
 import type { SessionService, SessionState, SessionView } from "../sessions/service.js";
 import type { SessionRestore } from "../sessions/restore.js";
 import { activityText, duration } from "../web/shared.js";
@@ -349,12 +351,12 @@ export class Clerk {
     }
     const left = sessions.filter((s) => !stopped.has(s.record.name));
     const trackNames = entries.map((e) => formatTicketRef(e.ref));
-    await this.watchSessions(state, report, left, trackNames);
+    const told = await this.watchSessions(state, report, left, trackNames);
     // Folder-trust questions: local inputs only, so they run when GitHub cannot be reached.
     await watchTrust(this.deps, state, report, left, trackNames);
     // Stalled sessions: local inputs and this run's reads only, so it runs when GitHub cannot be reached.
     const watched = entries.map((e) => ({ name: formatTicketRef(e.ref), paused: e.switches.paused }));
-    await watchStalls(this.deps, state, report, left, watched, facts);
+    await watchStalls(this.deps, state, report, left, watched, facts, told);
     if (this.deps.dryRun !== true) await this.deps.state.write(state, this.deps.clock.now());
     return report;
   }
@@ -398,8 +400,10 @@ export class Clerk {
    * manager and the worker. A worker question is already an event
    * (`klyro worker ask`); it is raised when left unanswered.
    */
-  private async watchSessions(state: ClerkState, report: ClerkReport, sessions: readonly SessionView[], tracks: readonly string[]): Promise<void> {
+  private async watchSessions(state: ClerkState, report: ClerkReport, sessions: readonly SessionView[], tracks: readonly string[]): Promise<Set<string>> {
     const now = this.deps.clock.now();
+    /** Workers that got a carry-on line or a nudge this run: no event, no escalation, and no watchdog message for them this run. */
+    const lined = new Set<string>();
     const pending = new Map<string, Array<{ key: string; event: NewEvent }>>();
     // The worker entries are rebuilt below; the clerk's own (a merge question that failed) stay.
     for (const [key, entry] of Object.entries(state.escalated)) if (entry.session !== CLERK_SESSION) delete state.escalated[key];
@@ -410,8 +414,11 @@ export class Clerk {
       const info = state.tickets[t.toLowerCase()];
       const track = tracks.find((name) => name.toLowerCase() === (info?.track ?? worker.record.track ?? "").toLowerCase());
       if (track === undefined || info?.closed === true) continue;
-      // Waiting in the background for its PR's checks is how a worker should wait: not idle.
-      const building = info?.status === "working" && !info.ciPending;
+      if (activity.state === "idle" && info !== undefined && (await this.carryOnOrNudge(state, report, worker, activity, info))) {
+        lined.add(worker.record.name);
+        continue;
+      }
+      const building = info !== undefined && isBuilding(info);
       const cause = causeOf(activity.state, building);
       if (cause === undefined || now - activity.since < REPORT_AFTER_MS) continue;
       const name = worker.record.name;
@@ -448,6 +455,105 @@ export class Clerk {
         report.notes.push(`${track}: session events could not be written (${(error as Error).message}); retried next run`);
       }
     }
+    return lined;
+  }
+
+  /**
+   * An idle worker gets the one line its recorded wait is due, or else one
+   * nudge per idle spell. True when a line went out (or would, in a dry run):
+   * the worker then gets no event this run.
+   */
+  private async carryOnOrNudge(state: ClerkState, report: ClerkReport, worker: SessionView, activity: SessionActivity, info: ClerkState["tickets"][string]): Promise<boolean> {
+    let wait: Wait | undefined;
+    try {
+      wait = await readWait(this.deps.stateDir, worker.record.name);
+    } catch {
+      wait = undefined;
+    }
+    if (wait !== undefined && wait.stoppedAt !== undefined && wait.sentAt === undefined && wait.on !== "compact") {
+      return this.sendDueWaitLine(state, report, worker.record.name, wait, info);
+    }
+    // A wait that covers this turn end holds the nudge back, unless it is a compaction that is done.
+    if (wait?.stoppedAt !== undefined && !(wait.on === "compact" && wait.compactedAt !== undefined)) return false;
+    return this.nudgeIdle(state, report, worker, activity, info);
+  }
+
+  /** Whether the session's screen can be read and shows no typed line; read right before anything is written. */
+  private async screenClear(name: string): Promise<boolean> {
+    const screen = await this.deps.sessions.readScreen(name, { styles: true });
+    return screen !== undefined && typedPromptText(screen) === undefined;
+  }
+
+  /**
+   * A stopped ci or review wait whose thing happened (the checks on its head
+   * finished, or a review newer than the wait asks for changes) gets its one
+   * fixed line; `sentAt` is claimed before the send and cleared if it fails.
+   */
+  private async sendDueWaitLine(state: ClerkState, report: ClerkReport, name: string, wait: Wait, info: ClerkState["tickets"][string]): Promise<boolean> {
+    const line = this.carryOnLine(state, wait, info);
+    if (line === undefined || !(await this.screenClear(name))) return false;
+    if (this.deps.dryRun === true) {
+      report.actions.push(`would tell ${name} to carry on (${wait.on})`);
+      return true;
+    }
+    try {
+      const sent = await sendOnce(this.deps.stateDir, name, wait.at, this.deps.clock.now(), (current) => current.stoppedAt !== undefined, () => this.deps.sessions.send(name, line), waitLock(this.deps.clock));
+      if (!sent) return false;
+    } catch (error) {
+      report.notes.push(`${name}: carry-on not sent (${errorReason(error)})`);
+      return false;
+    }
+    report.actions.push(`tell ${name} to carry on (${wait.on})`);
+    return true;
+  }
+
+  /**
+   * A worker idle REPORT_AFTER_MS with no wait, while its ticket is being
+   * built or has changes requested, gets one nudge per idle spell, unless the
+   * watchdog already messaged it in this spell or its screen shows a typed line.
+   */
+  private async nudgeIdle(state: ClerkState, report: ClerkReport, worker: SessionView, activity: SessionActivity, info: ClerkState["tickets"][string]): Promise<boolean> {
+    const name = worker.record.name;
+    const now = this.deps.clock.now();
+    if (now - activity.since < REPORT_AFTER_MS) return false;
+    const building = isBuilding(info);
+    const fixing = info.status === "review" && info.pull?.changesRequested === true;
+    if (!building && !fixing) return false;
+    const key = `nudge:${name.toLowerCase()}:${activity.since}`;
+    if (state.sent[key] !== undefined) return false;
+    // The watchdog already told it to settle the findings in this idle spell.
+    if (fixing && state.stallFixes.some((f) => f.cause === "review-finding" && f.action === "message" && f.session.toLowerCase() === name.toLowerCase() && f.at >= activity.since)) {
+      return false;
+    }
+    if (!(await this.screenClear(name))) return false;
+    if (this.deps.dryRun === true) {
+      report.actions.push(`would nudge ${name}`);
+      return true;
+    }
+    try {
+      await this.deps.sessions.send(name, nudgeLine(Math.floor((now - activity.since) / 60_000), worker.record.ref, info.status));
+    } catch (error) {
+      report.notes.push(`${name}: nudge not sent (${errorReason(error)})`);
+      return false;
+    }
+    state.sent[key] = now;
+    report.actions.push(`nudge ${name}`);
+    return true;
+  }
+
+  /** The line a stopped ci or review wait is due, from the ticket as last read; undefined while it is not due. */
+  private carryOnLine(state: ClerkState, wait: Wait, info: ClerkState["tickets"][string]): string | undefined {
+    const pull = info.pull;
+    if (pull === undefined) return undefined;
+    const key = pull.pr.toLowerCase();
+    if (wait.on === "ci") {
+      return wait.head === pull.head && state.sent[checksDoneKey(pull.pr, pull.head)] !== undefined ? checksDoneLine(pull.pr) : undefined;
+    }
+    if (!pull.changesRequested) return undefined;
+    const seen = state.reviewSeen[key];
+    if (seen === undefined) return undefined;
+    const reviewAt = seen.reviewAt === "" ? Number.NaN : Date.parse(seen.reviewAt);
+    return seen.markAt > wait.at || reviewAt > wait.at ? reviewLine(pull.pr) : undefined;
   }
 }
 
@@ -648,6 +754,9 @@ export class TrackRun {
         );
       known.pull = { pr: formatChangeRef(open.ref), head: open.headSha, approved: open.approvedAtHead, changesRequested: open.reviewDecision === "changes_requested" || reviewFailed };
     }
+    // A worker's ci wait on this head is due once its checks are done: passed, or, on a ready PR, failed with
+    // ci-failed sent (assess), so a macOS loss the clerk holds and re-runs does not count as done.
+    if (open.checks === "success" || (open.checks === "failure" && open.draft)) this.state.sent[checksDoneKey(formatChangeRef(open.ref), open.headSha)] ??= this.now;
     if (open.draft) return;
 
     const pr = formatChangeRef(open.ref);
@@ -725,6 +834,11 @@ export class TrackRun {
     const key = pr.toLowerCase();
     const atHead = `${key}:${pull.headSha}`;
 
+    // A blocked PR sends no ci-failed and has no macOS re-run, so a worker's ci wait on it is due once its checks failed.
+    const blocked = () => {
+      if (pull.checks === "failure") this.state.sent[checksDoneKey(pr, pull.headSha)] ??= this.now;
+      return this.notReady(key);
+    };
     if (pull.closesCount > 1) {
       this.emit(`merge-blocked:several:${key}`, {
         type: "merge-blocked",
@@ -732,7 +846,7 @@ export class TrackRun {
         pr,
         detail: `${pr} closes ${pull.closesCount} issues; Klyro merges only a PR that closes one ticket, so each ticket's merge rules apply`,
       });
-      return this.notReady(key);
+      return blocked();
     }
     if (pull.defaultBranch === "" || pull.baseRef !== pull.defaultBranch) {
       this.emit(`merge-blocked:base:${key}:${pull.baseRef}`, {
@@ -741,7 +855,7 @@ export class TrackRun {
         pr,
         detail: `${pr} targets ${pull.baseRef}, not the default branch ${pull.defaultBranch || "(unknown)"}; Klyro merges only into the default branch`,
       });
-      return this.notReady(key);
+      return blocked();
     }
     // After the early returns: activity seen on a run that leaves before the emit would be stored as seen and never sent.
     const activity = this.reviewActivity(key, pull);
@@ -756,6 +870,7 @@ export class TrackRun {
     if (pull.checks === "failure") {
       const macos = await this.macosRerun(pr, atHead, pull);
       if (macos.kind === "send") {
+        this.state.sent[checksDoneKey(pr, pull.headSha)] ??= this.now;
         this.emit(`ci-failed:${atHead}`, { type: "ci-failed", ticket: t, pr, detail: macos.detail ?? `${pr}: checks failed on ${pull.headSha.slice(0, 7)}` });
       }
     }
@@ -1706,6 +1821,20 @@ export function mergeQuestionId(pull: Pick<LinkedPull, "ref" | "headSha">): stri
   const change: ChangeRef = pull.ref;
   const repo = createHash("sha256").update(changeIdentity(change)).digest("hex").slice(0, 10);
   return `merge-${changeShortId(change)}-${repo}-${pull.headSha.slice(0, 12).toLowerCase()}`;
+}
+
+/** The `sent` key that marks a PR head's checks done, which a worker's ci wait on that head waits for. */
+export function checksDoneKey(pr: string, head: string): string {
+  return `checks-done:${pr.toLowerCase()}:${head}`;
+}
+
+/**
+ * Whether a worker's ticket is being built: working, with no checks pending.
+ * Waiting in the background for its PR's checks is how a worker should wait,
+ * so that is not idle. The worker-idle cause and the nudge both decide by it.
+ */
+function isBuilding(info: ClerkState["tickets"][string]): boolean {
+  return info.status === "working" && !info.ciPending;
 }
 
 /** `a` is a later ISO time than `b`; any valid time beats "". */
