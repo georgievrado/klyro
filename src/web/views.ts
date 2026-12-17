@@ -402,22 +402,27 @@ export class WebViews {
       ...(worker !== undefined ? { actions: sessionActions(worker, ["open-terminal", "peek"]) } : {}),
       related: ticketNeedRelated(e.track, e.ticket, rows, pulls, formatChangeRef(pull)),
     };
+    // Every form shares the header's start and the PR ref; `after` is the age, with the PR's title first once it was read.
+    const item = (reason: readonly string[], after = `, ${ago}.`): NeedItem => ({ ...laidOut(`${lead}: PR `, shortPr, after, reason), ...extra });
     if (!stuck) {
       // The reason is the clerk's `errorReason`, already escaped and cut, shown as it stored it.
-      const why = `the merge question for ${formatTicketRef(ticket)} could not be posted to the inbox (${e.reason ?? ""})`;
-      return { kind: "ticket", text: `${lead}: PR ${shortPr}: ${why}, ${ago}. Klyro asks again on each clerk run; tell the track's manager if it keeps failing.`, ...extra };
+      const reason = [
+        `The merge question for ${formatTicketRef(ticket)} could not be posted to the inbox (${e.reason ?? ""}).`,
+        "Klyro asks again on each clerk run; tell the track's manager if it keeps failing.",
+      ];
+      return item(reason);
     }
     const last = worker !== undefined ? "Open the PR to accept a finding, or the worker's terminal to tell it what to change." : "Open the PR to accept a finding, or tell the track's manager what the worker should do.";
     const read = this.deps.reviewDetail;
-    if (read === undefined) return { kind: "ticket", text: `${lead}: PR ${shortPr}, ${ago}. The PR's review could not be read (no GitHub reader). ${last}`, ...extra };
+    if (read === undefined) return item(["The PR's review could not be read (no GitHub reader).", last]);
     let detail: ReviewDetail;
     try {
       detail = await this.reviews.get(pull, read, refresh);
     } catch (error) {
-      return { kind: "ticket", text: `${lead}: PR ${shortPr}, ${ago}. The PR's review could not be read (${cut(safeText(errorReason(error)), 300)}). ${last}`, ...extra };
+      return item([`The PR's review could not be read (${cut(safeText(errorReason(error)), 300)}).`, last]);
     }
     const prTitle = detail.title !== "" ? ` "${shown(detail.title)}"` : "";
-    return { kind: "ticket", text: [`${lead}: PR ${shortPr}${prTitle}, ${ago}.`, ...reviewSentences(detail), last].join(" "), ...extra };
+    return item([...reviewSentences(detail), last], `${prTitle}, ${ago}.`);
   }
 
   /**
@@ -507,6 +512,11 @@ function ticketOf(ticket: string | undefined): TicketRef | undefined {
 /** A ref without its owner: `klyro-sh/klyro#221` reads `klyro#221`. */
 function shortRef(ref: string): string {
   return ref.slice(ref.indexOf("/") + 1);
+}
+
+/** A clerk item laid out: the header around the short PR ref, then the reason; `text` is the same words on one line. */
+function laidOut(before: string, ref: string, after: string, reason: readonly string[]): Pick<NeedItem, "kind" | "text" | "parts"> {
+  return { kind: "ticket", text: [`${before}${ref}${after}`, ...reason].join(" "), parts: { before, ref, after, reason } };
 }
 
 /** What a stuck PR's review says: who requests changes, what is open, and how many rounds. Every GitHub text is escaped and cut. */
