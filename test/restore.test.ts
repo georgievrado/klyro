@@ -423,6 +423,36 @@ describe("restore: reported reasons", () => {
     await expectFailed(w, name, LAUNCH_MISMATCH);
   });
 
+  it("reports a launch record whose runtime the config no longer has as a mismatch, not an unknown runtime", async () => {
+    const w = await world();
+    const { name } = await w.gone("worker");
+    const file = launchRecordFile(w.stateDir, name);
+    const launch = JSON.parse(await readFile(file, "utf8"));
+    await writeFile(file, JSON.stringify({ ...launch, runtime: "gone" }));
+    await expectFailed(w, name, LAUNCH_MISMATCH);
+  });
+
+  it("reports a runtime that cannot resume, and starts nothing, before it reads the conversation", async () => {
+    const w = await world();
+    const { name, record } = await w.gone("worker");
+    await rm(activityFile(w.stateDir, name));
+    const { resumeArgs: _resume, ...noResume } = w.svc.runtimeOf("claude-code");
+    const sessions: RestoreDeps["sessions"] = {
+      list: (o) => w.svc.list(o),
+      launchCurrent: (r) => w.svc.launchCurrent(r),
+      runtimeOf: () => noResume as ReturnType<SessionService["runtimeOf"]>,
+      sandboxSupport: () => w.svc.sandboxSupport(),
+      projectsDir: () => w.svc.projectsDir(),
+      stateDir: w.stateDir,
+      resume: (n, s, start) => w.svc.resume(n, s, start),
+    };
+    const reason = "its runtime claude-code cannot resume a session";
+    expect(await w.restore(sessions).resumeStart(record)).toEqual({ fail: reason });
+    // With resume, the same session fails on its missing conversation instead.
+    expect(await w.restore().resumeStart(record)).not.toEqual({ fail: reason });
+    await expectFailed(w, name, reason, await w.restore(sessions).run({ dryRun: false }));
+  });
+
   it("reports the owner's additions that are not valid with the error's message", async () => {
     const configDir = await tempDir();
     const w = await world({}, { roles: { configDir, bin: "/opt/klyro/dist/bin.js" } });
@@ -549,6 +579,20 @@ describe("restore: reported reasons", () => {
   });
 });
 
+describe("resume of a runtime the config no longer has", () => {
+  it("returns tmux-failed naming the runtime and what to do, and starts nothing", async () => {
+    const w = await world();
+    const { name, record } = await w.gone("worker");
+    const start = { runtime: "gone", argv: ["claude", "--resume", "1"], cwd: record.cwd, env: {}, prompt: "Klyro: restarted" };
+    expect(await w.svc.resume(name, record.startedAt, start)).toEqual({
+      kind: "tmux-failed",
+      message: "its runtime gone is no longer in the config; add runtimes.gone back, or start the session again",
+    });
+    expect(w.tmux.started).toEqual([]);
+    expect(await w.registry.get(name)).toEqual(record);
+  });
+});
+
 describe("resume: never two copies", () => {
   it("starts a session once when two runs start together", async () => {
     const w = await world();
@@ -565,6 +609,7 @@ describe("resume: never two copies", () => {
     const sessions: RestoreDeps["sessions"] = {
       list: (o) => w.svc.list(o),
       launchCurrent: (r) => w.svc.launchCurrent(r),
+      runtimeOf: (id) => w.svc.runtimeOf(id),
       sandboxSupport: () => w.svc.sandboxSupport(),
       projectsDir: () => w.svc.projectsDir(),
       stateDir: w.stateDir,
@@ -614,7 +659,7 @@ describe("resume: never two copies", () => {
 
 describe("SessionService.restart: a running session stalled on an API error", () => {
   const RUN = Date.UTC(2026, 11, 10, 11, 0, 0);
-  const START = { argv: ["claude", "--resume", "11111111-1111-4111-8111-111111111111"], cwd: "/w", env: { A: "1" }, prompt: "Klyro: restarted" };
+  const START = { runtime: "claude-code", argv: ["claude", "--resume", "11111111-1111-4111-8111-111111111111"], cwd: "/w", env: { A: "1" }, prompt: "Klyro: restarted" };
 
   /** A running worker whose last record is a stop-failure in the run of failures that began at RUN, with a failures.json. */
   async function stalled() {
@@ -752,6 +797,7 @@ describe("SessionRestore and the restart outcomes", () => {
     const sessions: RestoreDeps["sessions"] = {
       list: (o) => w.svc.list(o),
       launchCurrent: (r) => w.svc.launchCurrent(r),
+      runtimeOf: (id) => w.svc.runtimeOf(id),
       sandboxSupport: () => w.svc.sandboxSupport(),
       projectsDir: () => w.svc.projectsDir(),
       stateDir: w.stateDir,
