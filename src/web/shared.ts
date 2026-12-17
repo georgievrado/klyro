@@ -1,16 +1,17 @@
 /**
  * Types and helpers shared by the server and the web app. This file imports
- * only the import-free shared-actions.ts, so the browser bundle can use it as it is.
+ * only the import-free shared-actions.ts and src/runtimes/choices.ts, so the
+ * browser bundle can use it as it is.
  */
 
+import type { RoleChoices } from "../runtimes/choices.js";
 import type { OwnerAction } from "./shared-actions.js";
+
+export type { RoleChoices };
 
 export type CheckStatus = "ok" | "warn" | "fail";
 export const TICKET_STATUSES = ["new", "ready", "working", "review", "held", "done"] as const;
 export type TicketStatusName = (typeof TICKET_STATUSES)[number];
-export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
-/** Models a helper agent can be switched to; "default" keeps its file's. */
-export const AGENT_MODEL_CHOICES = ["haiku", "sonnet", "opus", "fable"] as const;
 /** A session role's `remoteControl`: "owner" leaves Claude Code's Remote Control to the owner's own setting. */
 export const REMOTE_CONTROL = ["off", "owner"] as const;
 export type RemoteControl = (typeof REMOTE_CONTROL)[number];
@@ -198,6 +199,8 @@ export interface RoleValues {
   readonly autoCompactPercent: number | null;
   /** Claude Code's Remote Control at start; "owner" follows the owner's own setting. */
   readonly remoteControl: RemoteControl;
+  /** What the page offers this role, from its runtime; `worker.small` uses the worker's. */
+  readonly choices: RoleChoices;
 }
 
 /** The model and effort of a worker started on a `size: small` brief; null uses the worker's. */
@@ -240,6 +243,8 @@ export interface RoleView {
   readonly shippedModel?: string;
   /** Agents: the tools its file allows, shown and never editable. */
   readonly tools?: string;
+  /** What the page offers this role, from its runtime. */
+  readonly choices: RoleChoices;
   readonly shipped: string;
   readonly additions: string;
 }

@@ -5163,6 +5163,46 @@
         ],
         "additionalProperties": false
       },
+      "RoleChoices": {
+        "type": "object",
+        "properties": {
+          "runtime": {
+            "type": "string"
+          },
+          "models": {
+            "readOnly": true,
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "acceptsOtherModels": {
+            "type": "boolean"
+          },
+          "effortLevels": {
+            "readOnly": true,
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "autoCompact": {
+            "type": "boolean"
+          },
+          "remoteControl": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "runtime",
+          "models",
+          "acceptsOtherModels",
+          "effortLevels",
+          "autoCompact",
+          "remoteControl"
+        ],
+        "additionalProperties": false
+      },
       "RoleSetRequest": {
         "type": "object",
         "properties": {
@@ -5245,13 +5285,17 @@
               "off",
               "owner"
             ]
+          },
+          "choices": {
+            "$ref": "#/components/schemas/RoleChoices"
           }
         },
         "required": [
           "model",
           "effort",
           "autoCompactPercent",
-          "remoteControl"
+          "remoteControl",
+          "choices"
         ],
         "additionalProperties": false
       },
@@ -5305,6 +5349,9 @@
           "tools": {
             "type": "string"
           },
+          "choices": {
+            "$ref": "#/components/schemas/RoleChoices"
+          },
           "shipped": {
             "type": "string"
           },
@@ -5316,6 +5363,7 @@
           "name",
           "kind",
           "model",
+          "choices",
           "shipped",
           "additions"
         ],
@@ -6697,6 +6745,9 @@
               "owner"
             ]
           },
+          "choices": {
+            "$ref": "#/components/schemas/RoleChoices"
+          },
           "small": {
             "$ref": "#/components/schemas/SmallWorkerValues"
           }
@@ -6706,6 +6757,7 @@
           "effort",
           "autoCompactPercent",
           "remoteControl",
+          "choices",
           "small"
         ],
         "additionalProperties": false
