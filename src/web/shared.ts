@@ -294,6 +294,8 @@ export interface SettingsView {
   readonly settings: WebSettings;
   readonly tracks: ReadonlyArray<{ readonly ref: string; readonly switches: SwitchValues }>;
   readonly log: readonly SettingsLogEntry[];
+  /** Each setting's default, in the form the page sends it: config values as `klyro config set` takes them, and the track switches. */
+  readonly defaults: { readonly config: Readonly<Record<WebConfigKey, string>>; readonly switches: SwitchValues };
 }
 
 /** The config keys the page may change; the CLI can change any. */
@@ -512,4 +514,9 @@ export interface SessionScreen {
   readonly screen: string;
   readonly ansi: boolean;
   readonly at: string;
+}
+
+/** A setting's value as the Settings page sends it: null as "null", text as it is, anything else as JSON. */
+export function sentValue(value: unknown): string {
+  return value === null ? "null" : typeof value === "string" ? value : JSON.stringify(value);
 }

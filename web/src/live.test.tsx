@@ -6,6 +6,7 @@ import type { SettingsView } from "../../src/web/shared";
 import { App } from "./App";
 import { topicOf } from "./live";
 import { released } from "./usePoll";
+import { SETTINGS_DEFAULTS } from "./views/settings/test-defaults";
 
 /** The paths the page fetched, in order. */
 let calls: string[] = [];
@@ -22,6 +23,7 @@ const settingsView: SettingsView = {
   settings: { maxWorkingSessions: 3, timeZone: "UTC", awayHours: null, manager: ROLE, worker: { ...ROLE, small: { model: null, effort: null } }, triage: ROLE },
   tracks: [],
   log: [],
+  defaults: SETTINGS_DEFAULTS,
 };
 
 beforeEach(() => {
