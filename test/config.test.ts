@@ -12,10 +12,26 @@ import {
 } from "../src/config.js";
 import { buildProgram } from "../src/cli.js";
 import { configChangeSigned } from "../src/web/shared-admin.js";
+import { SETTINGS_HELP } from "../src/web/shared-settings-help.js";
+import { DEFAULT_GUARD_PERCENT, MAX_GUARD_PERCENT } from "../src/github/budget-guard.js";
 import { explainSetting, levenshtein, suggestSettings } from "../src/settings-explain.js";
 import { FakeClock, tempPaths } from "./helpers.js";
 
 describe("config", () => {
+  it("defaults github.budgetGuardPercent to 20, takes 0 to 50, and refuses -1, 51 and 20.5", () => {
+    expect(parseConfig({}).github.budgetGuardPercent).toBe(20);
+    for (const value of [0, 50]) expect(parseConfig({ github: { budgetGuardPercent: value } }).github.budgetGuardPercent).toBe(value);
+    for (const value of [-1, 51, 20.5]) expect(() => parseConfig({ github: { budgetGuardPercent: value } }), String(value)).toThrow(ConfigError);
+  });
+
+  it("shows the budget guard's default and range in its help as the schema and the hook's fallback hold them", () => {
+    const help = SETTINGS_HELP["github.budgetGuardPercent"];
+    expect(help?.range).toEqual({ min: 0, max: MAX_GUARD_PERCENT });
+    expect(help?.default).toBe(`${DEFAULT_GUARD_PERCENT} percent.`);
+    expect(parseConfig({}).github.budgetGuardPercent).toBe(DEFAULT_GUARD_PERCENT);
+    expect(() => parseConfig({ github: { budgetGuardPercent: MAX_GUARD_PERCENT + 1 } })).toThrow(ConfigError);
+  });
+
   it("uses defaults when no file exists", async () => {
     const paths = await tempPaths();
     const loaded = await loadConfig(paths.configFile);
@@ -224,6 +240,12 @@ describe("config", () => {
     expect(most).toContain("Default: 3 workers.");
     expect(most).toContain("Range: 1 to 20");
     expect(most).toContain("Takes effect: now");
+
+    const guard = await explain("github.budgetGuardPercent");
+    expect(failed).toBe(0);
+    expect(guard).toContain("github.budgetGuardPercent: Budget guard");
+    expect(guard).toContain("Default: 20 percent.");
+    expect(guard).toContain("Range: 0 to 50");
 
     const merge = await explain("track.autoMerge");
     expect(failed).toBe(0);

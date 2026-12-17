@@ -24,6 +24,8 @@ import { QUIET_MS } from "../src/sessions/activity.js";
 import { readWait, recordWait, updateWait, type Wait, waitFile } from "../src/sessions/wait.js";
 import { EMPTY_SCREEN, GREY_SCREEN, TYPED_SCREEN } from "./screen-fixtures.js";
 import { PipelineRunner, type RunnerDeps } from "../src/pipeline/runner.js";
+import { outcomeLines } from "../src/pipeline/actions.js";
+import { appendBudget, BUDGET_DIR, GUARD_LOG } from "../src/github/budget.js";
 import { RunnerWaitsStore, waitsFile } from "../src/pipeline/waits.js";
 import { MACOS_JOB } from "../src/pipeline/macos-rerun.js";
 import type { CiJob, CiRun } from "../src/codehost/codehost.js";
@@ -158,7 +160,7 @@ async function world(
   /** The owner's config the clerk reads each run: `sensitivePaths`. */
   const clerkConfig = { sensitivePaths: [] as string[] };
   /** Failures the clerk's own brief and PR body reads hit, so a test can break one without the runner's reads. */
-  const clerkFail = { merge: undefined as Error | undefined, readBrief: undefined as Error | undefined, body: undefined as Error | undefined, readResult: undefined as Error | undefined, done: undefined as Error | undefined, held: undefined as Error | undefined, close: undefined as Error | undefined };
+  const clerkFail = { merge: undefined as Error | undefined, readBrief: undefined as Error | undefined, body: undefined as Error | undefined, readResult: undefined as Error | undefined, done: undefined as Error | undefined, held: undefined as Error | undefined, close: undefined as Error | undefined, linked: undefined as Error | undefined };
   const clerkTracks = {
     read: (ref: TicketRef) => tracks.read(ref),
     setStatus: async (...args: Parameters<TrackService["setStatus"]>) => {
@@ -182,7 +184,10 @@ async function world(
       sessions: sessionHost,
       events,
       pulls: {
-        linked: (t) => fetchLinkedPulls(client, t, options.checksApp !== undefined ? { checksApp: options.checksApp } : {}),
+        linked: async (t) => {
+          if (clerkFail.linked !== undefined) throw clerkFail.linked;
+          return fetchLinkedPulls(client, t, options.checksApp !== undefined ? { checksApp: options.checksApp } : {});
+        },
         merge: async (p, sha) => {
           if (clerkFail.merge !== undefined) throw clerkFail.merge;
           return squashMerge(client, p, sha);
@@ -212,6 +217,7 @@ async function world(
       ...(options.checksApp !== undefined ? { checksApp: options.checksApp } : {}),
       // These suites test the session watch; test/watchdog.test.ts covers the stall watchdog, kept out of the way here.
       watchdog: parseConfig({ watchdog: { thresholdMinutes: 240 } }).watchdog,
+      budgetGuardPercent: 20,
     });
   /** Event log reads the runner made, per track. */
   let eventReads = 0;
@@ -292,7 +298,7 @@ async function world(
         if (stalls.error !== undefined) throw stalls.error;
         return stalls.list;
       },
-      config: { maxWorkingSessions: max, ...(extra.watchdog !== undefined ? { watchdog: extra.watchdog } : {}) },
+      config: { maxWorkingSessions: max, budgetGuardPercent: 20, ...(extra.watchdog !== undefined ? { watchdog: extra.watchdog } : {}) },
       stateDir: dir,
       clock,
       ...(extra.waits !== undefined ? { waits: extra.waits } : {}),
@@ -4940,5 +4946,156 @@ describe("clerk: carry-on lines and the nudge", () => {
     expect(w.typing.sent).toEqual([]);
     expect(await readFile(waitFile(w.dir, "w-3"), "utf8")).toBe(before);
     expect(Object.keys((await saved(w)).sent).filter((k) => k.startsWith("nudge:"))).toEqual([]);
+  });
+});
+
+describe("the budget guard", () => {
+  /** Writes a client line that says graphql is at 999/5000 until 30 minutes from now. */
+  const lowBudget = (w: { dir: string; clock: FakeClock }): number => {
+    const reset = Math.floor(w.clock.now() / 1000) + 1800;
+    appendBudget(w.dir, { src: "client", cmd: "klyro", resource: "graphql", used: 4001, remaining: 999, limit: 5000, reset }, w.clock.now());
+    return reset;
+  };
+  const marks = async (dir: string): Promise<string[]> => (await readdir(join(dir, BUDGET_DIR))).filter((n) => n.startsWith("guard-"));
+  const guardLog = async (dir: string): Promise<string[]> => (await readFile(join(dir, BUDGET_DIR, GUARD_LOG), "utf8")).split("\n").filter((l) => l !== "");
+
+  describe("runner", () => {
+    it("reads nothing below 20% of the budget, says so, and logs once per window", async () => {
+      const w = await world({ "o/r#3": ["klyro:ready"] });
+      const reset = lowBudget(w);
+      const outcome = await w.runner().run();
+      expect(outcome).toEqual({ kind: "budget", resource: "graphql", reset, percent: 20 });
+      expect(w.gh.requests).toEqual([]);
+      expect(w.labels("o/r#3")).toEqual(["klyro:ready"]);
+      expect(outcomeLines(outcome)).toEqual([`GitHub's graphql budget is below 20% until ${new Date(reset * 1000).toISOString().slice(11, 16)} UTC; the runner reads nothing until then.`]);
+      await w.runner().run();
+      expect(await marks(w.dir)).toEqual([`guard-runner-graphql-${reset}`]);
+      expect(await guardLog(w.dir)).toHaveLength(1);
+    });
+
+    it("still claims a ticket the owner names", async () => {
+      const w = await world({ "o/r#3": ["klyro:ready"] });
+      lowBudget(w);
+      expect((await w.runner().claimTicket(parseTicketRef("o/r#3"))).ticket).toEqual(parseTicketRef("o/r#3"));
+      expect(w.labels("o/r#3")).toEqual(["klyro:working"]);
+    });
+
+    it("still answers a peek, which reads the track", async () => {
+      const w = await world({ "o/r#3": ["klyro:ready"] });
+      lowBudget(w);
+      const peek = await w.runner().peek({ overlaps: false });
+      expect(w.gh.requests.length).toBeGreaterThan(0);
+      expect(peek).toMatchObject({ held: [] });
+      expect(await marks(w.dir)).toEqual([]);
+    });
+
+    it("runs as before when the budget record cannot be read", async () => {
+      const w = await world({ "o/r#3": ["klyro:ready"] });
+      await writeFile(join(w.dir, BUDGET_DIR), "not a folder");
+      expect(await w.runner().run()).toMatchObject({ kind: "ran", claimed: [parseTicketRef("o/r#3")] });
+    });
+
+    it("runs as before above the threshold", async () => {
+      const w = await world({ "o/r#3": ["klyro:ready"] });
+      appendBudget(w.dir, { src: "client", cmd: "klyro", resource: "graphql", used: 4000, remaining: 1000, limit: 5000, reset: Math.floor(w.clock.now() / 1000) + 1800 }, w.clock.now());
+      expect(await w.runner().run()).toMatchObject({ kind: "ran", claimed: [parseTicketRef("o/r#3")] });
+    });
+  });
+
+  describe("clerk", () => {
+    it("reads only tickets that had an open PR, keeps review waits, and still merges", async () => {
+      const w = await world({ "o/r#2": ["klyro:review"], "o/r#3": ["klyro:working"] }, { autoMerge: "true", readyFloor: "0" });
+      w.gh.addPull("o/r#10", { closes: ["o/r#2"] });
+      await w.clerk().run();
+      expect((await w.state.read()).tickets["o/r#2"]?.pull).toBeDefined();
+      expect((await w.state.read()).tickets["o/r#3"]?.pull).toBeUndefined();
+      // A review wait of a PR this run will not read.
+      const seeded = await w.state.read();
+      seeded.gateMissingSince["o/r#11#review"] = { head: HEAD, since: w.clock.now() };
+      await w.state.write(seeded, w.clock.now());
+
+      w.clock.advance(SETTLE_MS);
+      const reset = lowBudget(w);
+      w.gh.requests.length = 0;
+      const report = await w.clerk().run();
+      const linked = w.gh.requests.filter((r) => r.operation === "KlyroLinkedPulls");
+      expect(linked.map((r) => r.variables?.number)).toEqual([2]);
+      expect(report.notes).toContain(`GitHub's graphql budget is below 20% until ${new Date(reset * 1000).toISOString().slice(11, 16)} UTC: read only tickets with an open PR`);
+      expect((await w.state.read()).gateMissingSince["o/r#11#review"]).toEqual({ head: HEAD, since: expect.any(Number) });
+      expect(w.gh.merges).toEqual([{ pull: "o/r#10", merge_method: "squash", sha: HEAD }]);
+
+      await w.clerk().run();
+      expect(await marks(w.dir)).toEqual([`guard-clerk-graphql-${reset}`]);
+      expect(await guardLog(w.dir)).toHaveLength(1);
+    });
+
+    it("keeps a ticket's open PR on record when its read fails or the owner holds it, so a later low run still reads it", async () => {
+      const w = await world({ "o/r#2": ["klyro:review"] }, { readyFloor: "0" });
+      w.gh.addPull("o/r#10", { closes: ["o/r#2"], checks: "PENDING" });
+      await w.clerk().run();
+      expect((await w.state.read()).tickets["o/r#2"]?.pull?.pr).toBe("o/r#10");
+      lowBudget(w);
+
+      w.clerkFail.linked = new Error("rate limited");
+      const failed = await w.clerk().run();
+      expect(failed.notes).toContain("o/r#2: rate limited");
+      expect((await w.state.read()).tickets["o/r#2"]?.pull?.pr).toBe("o/r#10");
+
+      w.clerkFail.linked = undefined;
+      w.gh.issue("o/r#2").labels = ["klyro:held"];
+      await w.clerk().run();
+      expect((await w.state.read()).tickets["o/r#2"]?.pull?.pr).toBe("o/r#10");
+
+      w.gh.issue("o/r#2").labels = ["klyro:review"];
+      w.gh.requests.length = 0;
+      await w.clerk().run();
+      expect(w.gh.requests.filter((r) => r.operation === "KlyroLinkedPulls").map((r) => r.variables?.number)).toEqual([2]);
+    });
+
+    it("drops the PR of a ticket it read in full, a clerk hold included, once that PR is closed", async () => {
+      const w = await world({ "o/r#2": ["klyro:review"] }, { readyFloor: "0" });
+      const pull = w.gh.addPull("o/r#10", { closes: ["o/r#2"], checks: "PENDING" });
+      await w.clerk().run();
+      expect((await w.state.read()).tickets["o/r#2"]?.pull?.pr).toBe("o/r#10");
+      const held = await w.state.read();
+      held.heldForMerge["o/r#2"] = w.clock.now();
+      await w.state.write(held, w.clock.now());
+      w.gh.issue("o/r#2").labels = ["klyro:held"];
+      pull.state = "CLOSED";
+      lowBudget(w);
+      w.gh.requests.length = 0;
+      await w.clerk().run();
+      expect(w.gh.requests.filter((r) => r.operation === "KlyroLinkedPulls").map((r) => r.variables?.number)).toEqual([2]);
+      expect((await w.state.read()).tickets["o/r#2"]?.pull).toBeUndefined();
+    });
+
+    it("keeps an open PR on record when a step after the read fails", async () => {
+      const w = await world({ "o/r#2": ["klyro:review"] }, { readyFloor: "0" }, { inbox: true });
+      w.gh.addPull("o/r#10", { closes: ["o/r#2"], checks: "PENDING" });
+      await w.clerk().run();
+      expect((await w.state.read()).tickets["o/r#2"]?.pull?.pr).toBe("o/r#10");
+      lowBudget(w);
+      vi.spyOn(w.inbox.store, "list").mockRejectedValue(new Error("decisions locked"));
+      const report = await w.clerk().run();
+      expect(report.notes).toContain("o/r#2: decisions locked");
+      expect((await w.state.read()).tickets["o/r#2"]?.pull?.pr).toBe("o/r#10");
+    });
+
+    it("reads every ticket when the budget record cannot be read", async () => {
+      const w = await world({ "o/r#2": ["klyro:working"] }, { readyFloor: "0" });
+      await writeFile(join(w.dir, BUDGET_DIR), "not a folder");
+      w.gh.addPull("o/r#10", { closes: ["o/r#2"], checks: "PENDING" });
+      const report = await w.clerk().run();
+      expect(report.notes.some((n) => n.includes("budget"))).toBe(false);
+      expect(w.labels("o/r#2")).toEqual(["klyro:review"]);
+    });
+
+    it("writes no mark in a dry run", async () => {
+      const w = await world({ "o/r#2": ["klyro:review"] }, { readyFloor: "0" });
+      lowBudget(w);
+      const report = await w.clerk(true).run();
+      expect(report.notes.some((n) => n.includes("read only tickets with an open PR"))).toBe(true);
+      expect(await marks(w.dir)).toEqual([]);
+    });
   });
 });

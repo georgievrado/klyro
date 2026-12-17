@@ -28,6 +28,8 @@ import type { KlyroConfig } from "../config.js";
 import { Acceptance } from "./acceptance.js";
 import { MACOS_JOB, runnerLess } from "./macos-rerun.js";
 import { marksFor } from "../tracker/marks.js";
+import { readBudget } from "../github/budget.js";
+import { budgetLow, guardLogLine, noteOnce, resetTime } from "../github/budget-guard.js";
 
 export { acceptQuestionId, isClerkAcceptQuestion } from "./acceptance.js";
 
@@ -189,6 +191,8 @@ export interface ClerkDeps {
   readonly checksApp?: number | null;
   /** The owner's own sensitive-path globs (config `sensitivePaths`), added to the built-in list in src/pipeline/sensitive-paths.ts. */
   readonly sensitivePaths?: readonly string[];
+  /** `github.budgetGuardPercent`: below this share of the owner's GitHub budget, a run reads only tickets with an open PR. */
+  readonly budgetGuardPercent: number;
 }
 
 /** What the clerk read from a PR's files on its head: the files that make it ask the owner. */
@@ -282,6 +286,14 @@ export class Clerk {
       // PRs wait for the next run; the session watch below needs no GitHub.
       report.notes.push(`GitHub could not be reached (${(error as Error).message}); PRs are followed next run`);
     }
+    // The budget guard: below its share, a run reads only tickets that had an open PR; merges and the watches go on.
+    const budgetNow = this.deps.clock.now();
+    const percent = this.deps.budgetGuardPercent;
+    const low = viewer === undefined || percent === 0 ? undefined : budgetLow(await readBudget(this.deps.stateDir, budgetNow), budgetNow, percent);
+    if (low !== undefined) {
+      report.notes.push(`GitHub's ${low.resource} budget is below ${percent}% until ${resetTime(low.reset)} UTC: read only tickets with an open PR`);
+      if (this.deps.dryRun !== true) noteOnce(this.deps.stateDir, "clerk", low.resource, low.reset, guardLogLine(budgetNow, "clerk", low, percent, "the clerk reads only tickets with an open PR"));
+    }
     // The review waits this run kept; only a run that read every track and ticket drops the rest.
     const reviewWaits = new Set<string>();
     let readAll = viewer !== undefined;
@@ -303,6 +315,11 @@ export class Clerk {
         readAll = false;
         continue;
       }
+      // Under the budget guard, the tickets this run still reads: those whose last read had an open PR, with that PR.
+      const withPull = new Map<string, NonNullable<ClerkState["tickets"][string]["pull"]>>();
+      if (low !== undefined) {
+        for (const [key, info] of Object.entries(state.tickets)) if (info.track.toLowerCase() === name.toLowerCase() && info.pull !== undefined) withPull.set(key.toLowerCase(), info.pull);
+      }
       // What the session watch reads: each ticket as GitHub shows it now.
       for (const [key, info] of Object.entries(state.tickets)) if (info.track.toLowerCase() === name.toLowerCase()) delete state.tickets[key];
       for (const ticket of view.track.tickets) {
@@ -312,6 +329,11 @@ export class Clerk {
       const run = new TrackRun(this.deps, state, report, entry.ref, entry.switches, viewer, save);
       for (const ticket of view.track.tickets) {
         if (!needsClerk(ticket)) continue;
+        if (low !== undefined && !withPull.has(formatTicketRef(ticket.ref).toLowerCase())) {
+          // Not read until the budget resets; its review wait is kept, since this run did not read everything.
+          readAll = false;
+          continue;
+        }
         try {
           const worker = workers.find((w) => sameTicket(parseTicketRef(w.record.ref), ticket.ref));
           await run.ticket(ticket, worker !== undefined, worker?.activity?.state);
@@ -319,6 +341,9 @@ export class Clerk {
           report.notes.push(`${formatTicketRef(ticket.ref)}: ${(error as Error).message}`);
           readAll = false;
         }
+        // Under the guard, a ticket whose linked PRs this run did not read (the read failed, or the owner holds it) keeps its PR on record,
+        // so a later low run still reads it. A ticket read in full keeps only what that read found.
+        if (!run.pullsRead.has(formatTicketRef(ticket.ref).toLowerCase())) keepPull(state, ticket, withPull);
       }
       for (const key of run.reviewWaits) reviewWaits.add(key);
       for (const worker of workers) {
@@ -580,6 +605,17 @@ export function needsClerk(ticket: Ticket): boolean {
 }
 
 /**
+ * Under the budget guard, puts back the open PR a ticket's last read found when this run did not read its linked PRs
+ * (the read failed, or the owner holds it), so the next low run still reads the ticket. A no-op without the guard.
+ */
+function keepPull(state: ClerkState, ticket: Ticket, withPull: ReadonlyMap<string, NonNullable<ClerkState["tickets"][string]["pull"]>>): void {
+  const key = formatTicketRef(ticket.ref).toLowerCase();
+  const pull = withPull.get(key);
+  const entry = state.tickets[key];
+  if (pull !== undefined && entry !== undefined && entry.pull === undefined) entry.pull = pull;
+}
+
+/**
  * The clerk's work on one track in one run; events are written together at the end.
  * Exported for tests; only `Clerk` runs it.
  */
@@ -588,6 +624,8 @@ export class TrackRun {
   readonly finished = new Set<string>();
   /** The `<pr>#review` waits this run kept; the clerk drops every other one after a run that read everything. */
   readonly reviewWaits = new Set<string>();
+  /** The tickets, lowercased, whose linked PRs this run read and put on record (an open PR, or none). */
+  readonly pullsRead = new Set<string>();
   private readonly pending: Array<{ key: string; event: NewEvent }> = [];
   /** Each ticket's brief, read at most once per run and shared by the ships, scenario, risk and acceptance checks; a failed read fails them all. */
   private readonly briefs = new Map<string, ReturnType<TrackService["readBrief"]>>();
@@ -698,7 +736,10 @@ export class TrackRun {
     const merged = pulls.find((p) => p.state === "merged");
     // This run read the ticket's PRs and none is open: a closed PR's head and review must not outlive it.
     // Clerk.run already rebuilds a read track's tickets without a pull; this keeps TrackRun right on its own.
-    if (open === undefined) delete this.state.tickets[t.toLowerCase()]?.pull;
+    if (open === undefined) {
+      delete this.state.tickets[t.toLowerCase()]?.pull;
+      this.pullsRead.add(t.toLowerCase());
+    }
 
     // A merged PR finishes the ticket, unless the ticket was reopened and set
     // back to working for more work (the old PR is history), or the PR was
@@ -754,6 +795,7 @@ export class TrackRun {
         );
       known.pull = { pr: formatChangeRef(open.ref), head: open.headSha, approved: open.approvedAtHead, changesRequested: open.reviewDecision === "changes_requested" || reviewFailed };
     }
+    this.pullsRead.add(t.toLowerCase());
     // A worker's ci wait on this head is due once its checks are done: passed, or, on a ready PR, failed with
     // ci-failed sent (assess), so a macOS loss the clerk holds and re-runs does not count as done.
     if (open.checks === "success" || (open.checks === "failure" && open.draft)) this.state.sent[checksDoneKey(formatChangeRef(open.ref), open.headSha)] ??= this.now;
