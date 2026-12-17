@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { Clock } from "../clock.js";
 import type { EventBus, NewEvent } from "../events/bus.js";
-import type { CheckRunSummary, CiRun, LinkedPull, ReviewDecision } from "../codehost/codehost.js";
+import type { CheckRunSummary, CiRun, FindingThreadsRead, LinkedPull, ReviewDecision } from "../codehost/codehost.js";
 import { LockTimeoutError, withLock } from "../lock.js";
 import { activityJson, type SessionActivity } from "../sessions/activity.js";
 import { DEFAULT_SCREEN_READER } from "../runtimes/index.js";
@@ -17,6 +17,7 @@ import type { TrackService } from "../tracks/service.js";
 import type { Inbox } from "../decisions/inbox.js";
 import { type Decision, MAX_EVIDENCE, MAX_FACT } from "../decisions/model.js";
 import { safeText } from "../text.js";
+import { errorReason } from "./errors.js";
 import { approvalKey, type ClerkState, type ClerkStateStore, mergeQuestionKey } from "./state.js";
 import { dependencyChanges, dependencyCount, markedFirst, markerTail, moreLine, type PullFile, splitChanges } from "./dependencies.js";
 import { hasRollbackSection } from "../quality/pr-body.js";
@@ -26,6 +27,7 @@ import { fileNames, MAX_PULL_FILES, sensitiveFiles } from "./sensitive-paths.js"
 import { type TrackFacts, type WatchdogDeps, watchStalls } from "./watchdog.js";
 import type { KlyroConfig } from "../config.js";
 import { Acceptance } from "./acceptance.js";
+import { HeldFindings } from "./held-findings.js";
 import { MACOS_JOB, runnerLess } from "./macos-rerun.js";
 import { ciRunHref, type CiRunFound, CiRunStore } from "./ci-runs.js";
 import { marksFor } from "../tracker/marks.js";
@@ -61,9 +63,6 @@ export const ESCALATE_MS = 20 * 60_000;
 
 /** The session name on an escalation the clerk raises itself; worker names start with `klyro-`. */
 export const CLERK_SESSION = "clerk";
-
-/** The longest error reason the clerk shows the owner, in UTF-16 units. */
-const MAX_REASON = 300;
 
 /**
  * The text of the clerk's escalation for a merge question the inbox refused.
@@ -115,11 +114,7 @@ const REVIEW_WORDS: Readonly<Record<ReviewDecision, string>> = {
   none: "no review decision",
 };
 
-/** An error's message on one line, escaped and cut to MAX_REASON. */
-export function errorReason(error: unknown): string {
-  const line = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim();
-  return safeText(line.length > MAX_REASON ? `${line.slice(0, MAX_REASON - 1)}…` : line);
-}
+export { errorReason } from "./errors.js";
 
 /**
  * Activity states in which a manager will act on events. A quiet one may be in
@@ -155,6 +150,12 @@ export interface PullHost {
   ciJobs?(pull: ChangeRef, headSha: string): Promise<CiRun | undefined>;
   /** Re-runs a CI run's failed jobs: the clerk does it once per head, for a macOS job that got no runner. */
   rerunFailedJobs?(pull: ChangeRef, runId: number): Promise<void>;
+  /** The PR's review threads with their text, for held findings (src/pipeline/held-findings.ts). Without it and the two below, that flow is off. */
+  findingThreads?(pull: ChangeRef): Promise<FindingThreadsRead>;
+  /** Posts a top-level comment on the PR from the owner's login: only the accept of a held finding the owner signed. */
+  comment?(pull: ChangeRef, body: string): Promise<void>;
+  /** Replaces the PR's body: only to record an accepted held finding. */
+  writeBody?(pull: ChangeRef, body: string): Promise<void>;
 }
 
 /**
@@ -341,7 +342,7 @@ export class Clerk {
         }
         try {
           const worker = workers.find((w) => sameTicket(parseTicketRef(w.record.ref), ticket.ref));
-          await run.ticket(ticket, worker !== undefined, worker?.activity?.state);
+          await run.ticket(ticket, worker !== undefined, worker?.activity?.state, worker?.record.name);
         } catch (error) {
           report.notes.push(`${formatTicketRef(ticket.ref)}: ${(error as Error).message}`);
           readAll = false;
@@ -648,6 +649,8 @@ export class TrackRun {
   private readonly briefs = new Map<string, ReturnType<TrackService["readBrief"]>>();
   /** The `ships: none` acceptance flow, sharing this run's brief reads, events and report. */
   private readonly accepts: Acceptance;
+  /** The held review finding flow: asks the owner and acts on their signed answer. */
+  private readonly held: HeldFindings;
 
   constructor(
     private readonly deps: ClerkDeps,
@@ -672,6 +675,15 @@ export class TrackRun {
         }
         this.finished.add(t);
       },
+    });
+    this.held = new HeldFindings(deps, {
+      track,
+      state,
+      clerkSession: CLERK_SESSION,
+      now: () => this.now,
+      act: (line) => this.act(line),
+      note: (line) => this.report.notes.push(line),
+      save,
     });
   }
 
@@ -727,8 +739,8 @@ export class TrackRun {
     }
   }
 
-  /** `workerActivity` is the live worker's activity state, when its hooks recorded one. */
-  async ticket(ticket: Ticket, workerLive: boolean, workerActivity?: string): Promise<void> {
+  /** `workerActivity` is the live worker's activity state, when its hooks recorded one; `workerName` its session name. */
+  async ticket(ticket: Ticket, workerLive: boolean, workerActivity?: string, workerName?: string): Promise<void> {
     const t = formatTicketRef(ticket.ref);
     // An acceptance question counts only while its ticket is in review.
     if (!ticket.closed && ticket.status !== "review") await this.accepts.withdraw(ticket, undefined, `${t} left review`);
@@ -774,13 +786,19 @@ export class TrackRun {
       await this.accepts.withdraw(ticket, undefined, `${t} was closed`, true);
       // A ships: none ticket closed after its result was accepted, with its status not yet written.
       if (linked.length === 0 && !isFinished(ticket) && (await this.accepts.hasAcceptAnswer(ticket))) await this.accepts.check(ticket, linked, true);
-      for (const p of pulls) await this.withdrawStaleMergeQuestions(p, `${t} was closed`, true);
+      for (const p of pulls) {
+        await this.withdrawStaleMergeQuestions(p, `${t} was closed`, true);
+        await this.held.withdraw(p.ref, `${t} was closed`);
+      }
       return;
     }
 
     if (open === undefined) {
       const closed = pulls.find((p) => p.state === "closed");
-      if (closed !== undefined) await this.withdrawStaleMergeQuestions(closed, `${formatChangeRef(closed.ref)} was closed without merging`, true);
+      if (closed !== undefined) {
+        await this.withdrawStaleMergeQuestions(closed, `${formatChangeRef(closed.ref)} was closed without merging`, true);
+        await this.held.withdraw(closed.ref, `${formatChangeRef(closed.ref)} was closed without merging`);
+      }
       if (closed !== undefined && ticket.status !== "working") {
         const pr = formatChangeRef(closed.ref);
         this.emit(`pr-closed:${pr.toLowerCase()}`, {
@@ -826,7 +844,7 @@ export class TrackRun {
     }
     // Keyed by PR, so a run that failed to write it tries again.
     this.emit(`pr-opened:${pr.toLowerCase()}`, { type: "pr-opened", ticket: t, pr, detail: `${pr} is open for ${t}` });
-    await this.assess(ticket, open, workerLive && workerActivity !== "idle" && workerActivity !== "stalled");
+    await this.assess(ticket, open, workerLive && workerActivity !== "idle" && workerActivity !== "stalled", workerName);
   }
 
   /**
@@ -887,8 +905,8 @@ export class TrackRun {
     return WAIT;
   }
 
-  /** `workerBusy`: a live worker that has not ended its turn, so it may still be running the quality gate. */
-  private async assess(ticket: Ticket, pull: LinkedPull, workerBusy: boolean): Promise<void> {
+  /** `workerBusy`: a live worker that has not ended its turn, so it may still be running the quality gate. `workerName`: its session. */
+  private async assess(ticket: Ticket, pull: LinkedPull, workerBusy: boolean, workerName?: string): Promise<void> {
     const t = formatTicketRef(ticket.ref);
     const pr = formatChangeRef(pull.ref);
     const key = pr.toLowerCase();
@@ -959,6 +977,14 @@ export class TrackRun {
         pr,
         detail: `${pr}: review threads need the worker on ${pull.headSha.slice(0, 7)}: ${parts.join("; ")}; fix each or contest it in its thread`,
       });
+    }
+    // Held review findings: act on the owner's signed answers first, then ask about any new one on this head.
+    // A failure here is noted and never keeps this run from the PR's merge and gate checks below.
+    try {
+      await this.held.act(t, pull, workerName);
+      await this.held.check(t, pull);
+    } catch (error) {
+      this.report.notes.push(`${pr}: held review findings were not handled (${errorReason(error)}); tried next run`);
     }
 
     const approved =
@@ -1587,6 +1613,7 @@ export class TrackRun {
     const t = formatTicketRef(ticket.ref);
     const pr = formatChangeRef(pull.ref);
     await this.withdrawStaleMergeQuestions(pull, `${pr} merged`, true);
+    await this.held.withdraw(pull.ref, `${pr} merged`);
     if (!ticket.closed) {
       this.act(`close ${t} (${pr} merged)`);
       if (!this.dry) await this.deps.pulls.closeIssue(ticket.ref);
