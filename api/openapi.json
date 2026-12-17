@@ -2716,6 +2716,13 @@
           "settled": {
             "type": "boolean"
           },
+          "related": {
+            "description": "What this decision links to. GET /decisions always sets it; the answer routes leave it out.",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelatedLink"
+            }
+          },
           "told": {
             "type": "boolean"
           }
@@ -3582,6 +3589,13 @@
           },
           "settled": {
             "type": "boolean"
+          },
+          "related": {
+            "description": "What this decision links to. GET /decisions always sets it; the answer routes leave it out.",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelatedLink"
+            }
           }
         },
         "required": [
@@ -5001,7 +5015,8 @@
               "ticket",
               "worker-session",
               "manager-session",
-              "change"
+              "change",
+              "decision"
             ]
           },
           "label": {
