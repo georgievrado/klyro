@@ -1,7 +1,7 @@
 import { type KlyroConfig, runtimeEntries } from "../config.js";
 import { CLAUDE_CODE_INHERITED_ENV_PREFIXES, type ClaudeCodeRuntime, type ClaudeCodeSettings, claudeCodeRuntime } from "./claude-code/index.js";
 import { inboxBlindPickRuntime, sessionRoleRuntime } from "./catalog.js";
-import type { RuntimeKind } from "./types.js";
+import type { RuntimeKind, RuntimeScreen, ScreenReader } from "./types.js";
 
 export {
   DEFAULT_RUNTIME_ID,
@@ -14,6 +14,11 @@ export {
   type ParsedLaunch,
   type RuntimeCapability,
   type RuntimeKind,
+  type RuntimeScreen,
+  type ScreenReader,
+  type ScreenState,
+  type TrustProblem,
+  type TrustPromptReader,
 } from "./types.js";
 export type { HookAdapter, HookEvent, HookReply, NotificationNeed, ToolCall } from "./types.js";
 
@@ -63,3 +68,16 @@ export function roleRuntime(config: KlyroConfig, role: "manager" | "worker" | "t
 export function blindPickRuntime(config: KlyroConfig): string {
   return inboxBlindPickRuntime(config);
 }
+
+/** The screen reader of the runtime a session role uses (`roleRuntime`). */
+export function screenReaderFor(config: KlyroConfig, role: "manager" | "worker" | "triage"): ScreenReader {
+  return runtimeScreenFor(config, role).reader;
+}
+
+/** The screen reader and display name of the runtime a session role uses, resolved once: the one place both are picked. */
+export function runtimeScreenFor(config: KlyroConfig, role: "manager" | "worker" | "triage"): RuntimeScreen {
+  const runtime = resolveRuntime(config, roleRuntime(config, role));
+  return { reader: runtime.screen, runtimeName: runtime.displayName };
+}
+
+export { DEFAULT_SCREEN_READER } from "./default-screen.js";

@@ -17,7 +17,7 @@ import { budgetTarget } from "./github/budget.js";
 import { type GitHubClient, type GitHubConnection, obtainCredentials } from "./github/codehost.js";
 import { putLinked } from "./github/linked-cache.js";
 import { fetchReviewDetail } from "./github/review-panel.js";
-import { Clerk } from "./pipeline/clerk.js";
+import { Clerk, type ClerkDeps } from "./pipeline/clerk.js";
 import { PipelineRunner } from "./pipeline/runner.js";
 import { pluginDir } from "./plugin/hooks.js";
 import { ClerkStateStore, healthStalls } from "./pipeline/state.js";
@@ -40,7 +40,7 @@ import { AwayMode, awayFile } from "./away.js";
 import { detectPlatform, type Platform } from "./platform/index.js";
 import { SettingsService } from "./settings.js";
 import { promptsDir, rolesView } from "./roles.js";
-import { blindPickRuntime, resolveRuntime, roleRuntime } from "./runtimes/index.js";
+import { blindPickRuntime, resolveRuntime, roleRuntime, runtimeScreenFor } from "./runtimes/index.js";
 import type { FeedChange, RolesView } from "./web/shared.js";
 import { WebViews } from "./web/views.js";
 import { SessionTerminals } from "./web/terminal.js";
@@ -523,11 +523,18 @@ export async function createClerk(deps: ContextDeps, options: { dryRun?: boolean
     stateDir: deps.paths.stateDir,
     clock,
     watchdog: config.watchdog,
+    // Each role's runtime reads its sessions' screens and names itself in owner texts.
+    screens: clerkScreens(config),
     checksApp: config.github.checksApp.id,
     sensitivePaths: config.sensitivePaths,
     budgetGuardPercent: config.github.budgetGuardPercent,
     ...(options.dryRun ? { dryRun: true } : {}),
   });
+}
+
+/** Each role's runtime's screen reader and display name, as the clerk and its stall watchdog read sessions with them. */
+export function clerkScreens(config: KlyroConfig): NonNullable<ClerkDeps["screens"]> {
+  return (role) => runtimeScreenFor(config, role);
 }
 
 /** The janitor, with the sessions and the clerk's last read of the tickets; it needs no GitHub sign-in. */

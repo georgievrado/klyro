@@ -52,6 +52,94 @@ async function sources(dir: string): Promise<string[]> {
   return nested.flat();
 }
 
+/**
+ * Claude Code's own screen text (SPEC "AI runtime": read a session's state
+ * from its screen, and answer the folder-trust prompt): its prompts, menus,
+ * busy line, usage-limit and compaction texts, and its box glyphs, as a
+ * case-sensitive substring of a non-comment line. The last four are the
+ * glyphs U+276F and U+2500 and their escape texts as they appear in source.
+ */
+const SCREEN_STRINGS = [
+  "esc to interrupt", "Do you want to", "Enter to confirm", "I trust this folder", "Do you trust the files",
+  "Accessing workspace", "No, exit", "usage limit reached", "you've hit your", "limit will reset at",
+  "until auto-compact", "context low", "run /compact", "needs your permission", 'Try "',
+  "❯", "─", "\\u276f", "\\u2500",
+];
+
+/**
+ * The only exemption: src/pipeline/trust.ts's action and decision texts name
+ * Claude Code's trust option until klyro-sh/klyro#265, so its lines may
+ * contain "I trust this folder" and no other entry.
+ */
+const SCREEN_EXEMPT: Readonly<Record<string, readonly string[]>> = {
+  "src/pipeline/trust.ts": ["I trust this folder"],
+};
+
+/** The non-comment lines of `text` that hold Claude Code's screen text, as `<path>:<line> <entry>`, unless the file may. */
+function screenHits(path: string, text: string): string[] {
+  if (path.startsWith(OWN_FOLDER)) return [];
+  const exempt = SCREEN_EXEMPT[path] ?? [];
+  return text.split("\n").flatMap((line, i) =>
+    isComment(line) ? [] : SCREEN_STRINGS.filter((s) => !exempt.includes(s) && line.includes(s)).map((s) => `${path}:${i + 1} ${s}`),
+  );
+}
+
+/**
+ * Claude Code's screen and folder-trust modules: outside src/runtimes/, code
+ * reads a screen only through the role's runtime's `ScreenReader`
+ * (`screenReaderFor`, `DEFAULT_SCREEN_READER`). The hook adapter
+ * (`claude-code/hooks.ts`, klyro-sh/klyro#258) has its own rules below.
+ */
+const SCREEN_MODULE = /from\s+["'][^"']*runtimes\/claude-code\/(screen|trust-prompt)\.js["']/;
+
+/** The lines of `text` that import Claude Code's screen or trust-prompt module, as `<path>:<line>`, outside src/runtimes/. */
+function importHits(path: string, text: string): string[] {
+  if (path.startsWith("src/runtimes/")) return [];
+  return text.split("\n").flatMap((line, i) => (!isComment(line) && SCREEN_MODULE.test(line) ? [`${path}:${i + 1}`] : []));
+}
+
+describe("Claude Code's screen modules stay behind the runtime seam", () => {
+  it("are imported only under src/runtimes/", async () => {
+    const hits: string[] = [];
+    for (const file of await sources(join(ROOT, "src"))) hits.push(...importHits(relative(ROOT, file).split(sep).join("/"), await readFile(file, "utf8")));
+    expect(hits).toEqual([]);
+  });
+
+  it("fails on an import of the screen or trust-prompt module from outside, and passes the registry and other claude-code modules", () => {
+    expect(importHits("src/pipeline/trust.ts", 'import { NO_OPTION } from "../runtimes/claude-code/trust-prompt.js";')).toEqual(["src/pipeline/trust.ts:1"]);
+    expect(importHits("src/commands/sessions.ts", 'import { peekText } from "../runtimes/claude-code/screen.js";')).toEqual(["src/commands/sessions.ts:1"]);
+    expect(importHits("src/runtimes/index.ts", 'import { CLAUDE_CODE_SCREEN } from "./claude-code/screen.js";')).toEqual([]);
+    expect(importHits("src/config.ts", 'import { CLAUDE_CODE_DEFAULTS } from "./runtimes/claude-code/index.js";')).toEqual([]);
+    expect(importHits("src/plugin/guard-hook.ts", 'import { CLAUDE_CODE_HOOKS } from "../runtimes/claude-code/hooks.js";')).toEqual([]);
+  });
+});
+
+describe("Claude Code's screen text stays behind the runtime seam", () => {
+  it("is named in src/ only under src/runtimes/claude-code/, and in src/pipeline/trust.ts only as the trust option", async () => {
+    const hits: string[] = [];
+    for (const file of await sources(join(ROOT, "src"))) {
+      hits.push(...screenHits(relative(ROOT, file).split(sep).join("/"), await readFile(file, "utf8")));
+    }
+    expect(hits).toEqual([]);
+  });
+
+  it("fails on another entry in src/pipeline/trust.ts", () => {
+    expect(screenHits("src/pipeline/trust.ts", "const X = /esc to interrupt/;")).toEqual(["src/pipeline/trust.ts:1 esc to interrupt"]);
+  });
+
+  it("passes the same text in a comment, and the trust option in src/pipeline/trust.ts", () => {
+    expect(screenHits("src/pipeline/trust.ts", "// const X = /esc to interrupt/;\n * esc to interrupt")).toEqual([]);
+    expect(screenHits("src/pipeline/trust.ts", 'this.act(`press "Yes, I trust this folder"`);')).toEqual([]);
+    expect(screenHits("src/runtimes/claude-code/screen.ts", "const X = /esc to interrupt/;")).toEqual([]);
+  });
+
+  it("fails on the prompt glyph, and on its escape text, outside the runtime's folder", () => {
+    expect(screenHits("src/sessions/service.ts", "const mark = '❯';")).toEqual(["src/sessions/service.ts:1 ❯"]);
+    expect(screenHits("src/sessions/service.ts", "const RULE = /^\\u2500{10,}$/;")).toEqual(["src/sessions/service.ts:1 \\u2500"]);
+    expect(screenHits("src/pipeline/trust.ts", 'cursor: \'the cursor is not on "No, exit"\',')).toEqual(["src/pipeline/trust.ts:1 No, exit"]);
+  });
+});
+
 describe("the claude command stays behind the runtime seam", () => {
   it("is named in src/ only under src/runtimes/claude-code/ and the allowlist", async () => {
     const hits: string[] = [];
