@@ -39,6 +39,7 @@ import { AwayMode, awayFile } from "./away.js";
 import { detectPlatform, type Platform } from "./platform/index.js";
 import { SettingsService } from "./settings.js";
 import { promptsDir, rolesView } from "./roles.js";
+import { blindPickRuntime, resolveRuntime, roleRuntime } from "./runtimes/index.js";
 import type { FeedChange, RolesView } from "./web/shared.js";
 import { WebViews } from "./web/views.js";
 import { SessionTerminals } from "./web/terminal.js";
@@ -359,7 +360,7 @@ export async function createSessionService(deps: ContextDeps): Promise<SessionSe
     sandbox: {
       configDir: deps.paths.configDir,
       // Probed once, when the first worker starts: the OS sandbox and Claude Code's version.
-      support: () => (support ??= sandboxReadiness(process.platform, deps.run, config.sessions.claude)),
+      support: () => (support ??= sandboxReadiness(process.platform, deps.run, resolveRuntime(config, roleRuntime(config, "worker")).command)),
     },
   });
 }
@@ -411,7 +412,7 @@ export async function createInbox(deps: ContextDeps): Promise<{ inbox: Inbox; pa
     registry: trackRegistry(deps.paths),
     events: eventBus(deps),
     blindPick: (decision) =>
-      runBlindPick(decision, { run: deps.run, env: deps.env, claude: config.sessions.claude, model: config.inbox.blindPickModel }),
+      runBlindPick(decision, { run: deps.run, env: deps.env, claude: resolveRuntime(config, blindPickRuntime(config)).command, model: config.inbox.blindPickModel }),
     url: inboxUrl(config),
     now: () => clock.now(),
   });
