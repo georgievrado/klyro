@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 
 export interface RunResult {
   /** Exit code; 127 when the program was not found, 124 when it timed out. */
@@ -8,6 +8,8 @@ export interface RunResult {
 }
 
 export interface RunOptions {
+  /** For JSON line protocols with large progress streams. Ignore stderr and keep selected lines only. */
+  readonly keepLine?: (line: string) => boolean;
   readonly timeoutMs?: number;
   readonly env?: NodeJS.ProcessEnv;
   /** Written to the program's standard input, which is then closed; without it stdin stays open. */
@@ -19,8 +21,9 @@ export interface RunOptions {
 /** Runs a program without a shell. Never throws for a non-zero exit. */
 export type Runner = (program: string, args: readonly string[], options?: RunOptions) => Promise<RunResult>;
 
-export const runProcess: Runner = (program, args, options = {}) =>
-  new Promise((resolve) => {
+export const runProcess: Runner = (program, args, options = {}) => options.keepLine
+  ? runLines(program, args, options, options.keepLine)
+  : new Promise<RunResult>((resolve) => {
     const child = execFile(
       program,
       [...args],
@@ -45,3 +48,57 @@ export const runProcess: Runner = (program, args, options = {}) =>
     );
     if (options.input !== undefined) child.stdin?.end(options.input);
   });
+
+/** Cap both the current line and retained output. A failed parse never yields a partial answer. */
+function runLines(program: string, args: readonly string[], options: RunOptions, keep: (line: string) => boolean): Promise<RunResult> {
+  return new Promise(resolve => {
+    const limit = 16 * 1024 * 1024;
+    const child = spawn(program, args, {
+      cwd: options.cwd, env: options.env, stdio: ["pipe", "pipe", "ignore"],
+      detached: true,
+    });
+    let tail = "", stdout = "", bytes = 0, failed = false;
+    // A harness may leave a descendant holding its stdout open after it exits.
+    const timer = setTimeout(() => abort(124), options.timeoutMs ?? 30000);
+    function abort(code: number) {
+      if (failed) return;
+      failed = true;
+      clearTimeout(timer);
+      if (child.pid !== undefined) {
+        try { process.kill(-child.pid, "SIGKILL"); } catch { /* The group already exited. */ }
+      }
+      child.stdin.destroy();
+      child.stdout.destroy();
+      resolve({ code, stdout: "", stderr: "Process failed" });
+    }
+    const fail = () => abort(1);
+    const consume = (line: string) => {
+      if (failed || !line.trim()) return;
+      try {
+        const size = Buffer.byteLength(line) + 1;
+        if (size > limit) return fail();
+        if (!keep(line)) return;
+        bytes += size;
+        if (bytes > limit) return fail();
+        stdout += line + "\n";
+      } catch { fail(); }
+    };
+    child.on("error", (err: NodeJS.ErrnoException) => abort(err.code === "ENOENT" ? 127 : 1));
+    child.stdin.on("error", fail);
+    child.stdout.on("error", fail);
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      if (failed) return;
+      const lines = (tail + chunk).split("\n");
+      tail = lines.pop()!;
+      if (tail.length > limit) return fail();
+      for (const line of lines) consume(line);
+    });
+    child.on("close", code => {
+      clearTimeout(timer);
+      consume(tail);
+      if (failed || code !== 0) resolve({ code: failed ? 1 : code ?? 1, stdout: "", stderr: "Process failed" });
+      else resolve({ code, stdout, stderr: "" });
+    });
+    child.stdin.end(options.input);
+  });
+}

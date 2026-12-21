@@ -31,6 +31,8 @@ it("checks Rec before launching a tool-free Pi in a disposable directory", async
     if (args[0] === "status") return ok(status);
     expect(args).toEqual(expect.arrayContaining(["launch", "pi", "--offline", "--no-tools", "--no-extensions", "--no-context-files", "--no-session"]));
     expect(options?.input).toBe(input.prompt);
+    expect(options?.keepLine?.('{"type":"message_update"}')).toBe(false);
+    expect(options?.keepLine?.('{"type":"tool_execution_start"}')).toBe(true);
     expect(options?.env?.GH_TOKEN).toBeUndefined();
     directory = options!.cwd!;
     expect((await stat(directory)).isDirectory()).toBe(true);

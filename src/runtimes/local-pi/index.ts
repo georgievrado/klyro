@@ -87,7 +87,7 @@ export async function askLocal(run: Runner, config: LocalSettings, input: AskInp
       flags.push("--provider", "local", "--model", local.model);
     }
     const result = await run(local.server === "rec" ? "rec" : "pi", flags,
-      { cwd, env, input: input.prompt, timeoutMs: remaining() });
+      { cwd, env, input: input.prompt, timeoutMs: remaining(), keepLine: line => JSON.parse(line).type !== "message_update" });
     if (result.code !== 0) throw new Error("Pi exited " + result.code);
     return readReply(result.stdout, local);
   } finally { await rm(cwd, { force: true, recursive: true }); }

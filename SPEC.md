@@ -903,6 +903,10 @@ Each phase ends with something that works end to end on a real repo.
 
 ### Local Pi one-shot runtime
 
+Pi emits repeated progress snapshots. The runner discards those updates as they arrive, limits both individual lines and retained output to 16 MiB and validates the remaining events before returning an answer.
+
+`local-worker <runtime> --file <path>` accepts a task on stdin in a verified Klyro ticket worktree and takes up to eight named regular text files from one local Git commit. It returns a proposal with the commit ID, validated literal replacements and usage. Each replacement must match once in its original file and replacements cannot overlap. The model has no repository tools. Klyro never applies the proposal, runs its contents, or advances a ticket from this command.
+
 Server readiness checks and inference share a single timeout. When readiness consumes the available time, Klyro skips inference. A failed request removes its temporary directory and returns a generic error without including model output or process diagnostics.
 
 The optional local-pi kind accepts either an existing Rec Flint server or a configured model at a loopback OpenAI-compatible /v1 endpoint. It takes no interactive roles and grants no tool capabilities. It may answer an existing blind pick, or one explicit local-ask request on standard input. Each local-ask invocation reports token usage and zero billed model cost. It stops on the first completed response, invalid stream, failure or five-minute timeout. No timer invokes inference and no unavailable model falls back to a hosted model.

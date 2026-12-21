@@ -1,0 +1,59 @@
+import { expect, it, vi } from "vitest";
+import { proposeLocalEdits } from "../src/runtimes/local-pi/worker.js";
+import type { Runner } from "../src/exec.js";
+import type { WorktreeGit } from "../src/sessions/safe-git.js";
+
+const local = { server: "rec", model: "flint" } as const;
+const head = "a".repeat(40);
+const file = "src/math.ts";
+const edit = { file, before: "a-b", after: "a+b" };
+const ok = (stdout: string) => ({ code: 0, stdout, stderr: "" });
+const usage = { input: 50, output: 10, totalTokens: 60, cacheRead: 0, cacheWrite: 0 };
+
+function fixture(mode = "100644", text = "return a-b;", last = head) {
+  let first = true;
+  const git: WorktreeGit = async args => {
+    expect(args[0]).toBe("--literal-pathspecs");
+    if (args[1] === "rev-parse") {
+      const current = first ? head : last;
+      first = false;
+      return ok(current);
+    }
+    if (args[1] === "ls-tree") {
+      expect(args.slice(2)).toEqual(["-z", head, "--", file]);
+      return ok(mode + " blob " + "b".repeat(40) + "\t" + file + "\0");
+    }
+    expect(args.slice(1)).toEqual(["cat-file", "blob", "b".repeat(40)]);
+    return ok(text);
+  };
+  return git;
+}
+
+const run: Runner = async (_, args, options) => {
+  if (args[0] === "status") return ok(JSON.stringify({ ready: true, model: "flint", endpoint: "http://127.0.0.1:11500/v1", context: 262144 }));
+  expect(args).toContain("--no-tools");
+  expect(options?.input).toContain("return a-b;");
+  const message = { role: "assistant", provider: "rec", model: "flint", stopReason: "stop", usage,
+    content: [{ type: "text", text: JSON.stringify({ edits: [edit] }) }] };
+  return ok([{ type: "session" }, { type: "message_end", message }, { type: "agent_end" }].map(e => JSON.stringify(e)).join("\n"));
+};
+
+it("returns a proposal bound to the committed files with local usage", async () => {
+  expect(await proposeLocalEdits(run, fixture(), local, "fix add", [file], {}))
+    .toEqual({ head, edits: [edit], usage, model: "flint", costUsd: 0 });
+});
+
+it("discards a stale proposal", async () => {
+  await expect(proposeLocalEdits(run, fixture(undefined, undefined, "c".repeat(40)), local, "fix", [file], {})).rejects.toThrow("HEAD changed");
+});
+
+it("refuses unsafe selections and nonregular or oversized sources before inference", async () => {
+  const never = vi.fn(run);
+  for (const files of [[], [file, file], ["../key"], ["/a"], [".env"], ["src/.git/config"], ["x.pem"], ["x.key"], ["-a"], Array.from({ length: 9 }, (_, i) => String(i))]) {
+    await expect(proposeLocalEdits(never, fixture(), local, "fix", files, {})).rejects.toThrow("Provide a task");
+  }
+  for (const git of [fixture("120000"), fixture("160000"), fixture(undefined, "a\0b"), fixture(undefined, "x".repeat(64000))]) {
+    await expect(proposeLocalEdits(never, git, local, "fix", [file], {})).rejects.toThrow(/regular tracked|UTF-8/);
+  }
+  expect(never).not.toHaveBeenCalled();
+});

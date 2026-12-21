@@ -331,3 +331,13 @@ With Rec, provision Pi once through Rec and start Flint before use. Rec manages 
 Run `klyro doctor`, then `printf '%s\n' 'Summarize this test failure ...' | klyro local-ask flint`. Each prompt goes to a fresh Pi process with tools, extensions, context-file discovery and session persistence disabled. The JSON answer includes input, output and cache tokens and zero billed model cost. The server may keep logs. Only use a server you control that performs inference locally.
 
 Use this for bounded questions or an optional blind pick through `inbox.blindPickRuntime`. Verify answers against the source. Session roles, helper execution and autonomous edits remain unavailable pending sandbox and guard coverage. No minimum model size for those roles has been established.
+
+#### Delegate a small edit
+
+From a Klyro ticket worktree, give the local worker a narrow task and name the files it may read. For example, in a repository with a tracked `src/math.ts`, run
+
+```sh
+printf '%s\n' 'Correct the addition operator in add.' | klyro local-worker flint --file src/math.ts
+```
+
+Paths are relative to the repository root. Klyro sends only the task and selected text from HEAD, ignoring uncommitted changes. Select up to eight regular files with a combined task and source size of 64 KB. Keep secrets out of the selected files. The response includes the commit ID, exact replacements, model and token counts. Review each replacement against that commit and run the project's checks. The command leaves the worktree and ticket untouched. Start with small, independently testable changes. A valid proposal can still be wrong.
