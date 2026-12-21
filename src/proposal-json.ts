@@ -33,6 +33,7 @@ export function piTrace() {
   let malformed = false;
   let lastProgress = performance.now();
   let updates = 0;
+  let queueFull = false;
   let retries = 0;
   let errors = 0;
   let completed = false;
@@ -41,7 +42,11 @@ export function piTrace() {
       const event = JSON.parse(line);
       events++;
       if (event.type === "auto_retry_start") retries++;
-      if (event.type === "error" || (event.type === "message_end" && event.message?.stopReason === "error")) errors++;
+      if (event.type === "error" || (event.type === "message_end" && event.message?.stopReason === "error")) {
+        errors++;
+        const message = event.message?.errorMessage ?? event.errorMessage;
+        queueFull = typeof message === "string" && /^429\b.*request queue is full/i.test(message);
+      }
       if (events === 1 && event.type === "session" && typeof event.id === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(event.id))
         session = event.id;
       // Observe Pi's native hooks without retaining reasoning or resetting on heartbeats.
@@ -62,10 +67,11 @@ export function piTrace() {
     }
   }
   function failed(code: number, metadata: Record<string, unknown> = {}) {
-    const reason = code === 124 ? "timeout" : malformed ? "invalid_event" : code === 0 ? "invalid_response" : "process_exit";
+    const reason = code === 124 ? "timeout" : malformed ? "invalid_event" : queueFull && !updates ? "queue_full" : code === 0 ? "invalid_response" : "process_exit";
     return new ProposalFailure({ ...metadata, ok: false, applied: false, reason, exitCode: code, session, events, updates, retries, errors,
       ...(code === 124 ? { timeoutPhase: updates ? "during_generation" : "before_first_update" } : {}),
       idleMs: Math.round(performance.now() - lastProgress) },
+      reason === "queue_full" ? "Local inference queue full. Wait for capacity. No changes applied." :
       code === 124 ? "Local Pi timed out. No changes applied." : "Local Pi failed. No changes applied.");
   }
   return { keepLine, failed };

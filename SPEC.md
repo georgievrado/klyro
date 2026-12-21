@@ -917,6 +917,8 @@ One-shot local worker commands report skill selection (when needed) and generati
 
 ### Supervised Pi implementation sessions
 
+An explicit Rec HTTP 429 queue-full response with no model updates reports `queue_full`. Supervised workers pause without consuming an edit attempt or escalating. The owner can resume the same manifest after capacity returns.
+
 For Rec file previews, each model call waits up to 30 minutes for its first nonempty thinking or text update, then allows 10 minutes of inactivity. Process startup, status checks, and periodic notices do not refresh this timer.
 
 On invalid edit blocks the CLI reports a one-based block index and a structural error code without source text. Timeouts distinguish waiting for the first model update from inactivity after output starts.

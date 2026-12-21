@@ -43,7 +43,7 @@ export async function turn(run: Runner, cwd: string, model: string, input: strin
     const final = result.stdout.trim().split("\n").map(line => JSON.parse(line))
       .find(e => e.type === "message_end" && e.message?.role === "assistant");
     meter?.(usage(final?.message.usage, true));
-    return readReply(result.stdout, local).reply;
+    try { return readReply(result.stdout, local).reply; } catch { throw trace.failed(0); }
   }
   const result = await run("codex", ["exec", "--ephemeral", "--ignore-user-config", "--sandbox", "read-only",
     "--skip-git-repo-check", "--json", "--model", model, "-c", 'model_reasoning_effort="' +

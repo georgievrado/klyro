@@ -236,7 +236,7 @@ export async function work(run: Runner, stateDir: string, job: Job, escalate: bo
         })).join("\n");
         // Rec replays the transcript. Only send observations after the first complete turn.
         // Codex fallback calls are ephemeral and need their own complete context.
-        const continuing = model === "flint" && s.history.length > 0 && await stat(join(root, "pi.jsonl"))
+        const continuing = model === "flint" && s.history.some(event => event !== "flint queue_full") && await stat(join(root, "pi.jsonl"))
           .then(info => info.isFile() && info.size > 0, err => {
             if (!isNotFound(err)) throw err;
             return false;
@@ -258,6 +258,11 @@ export async function work(run: Runner, stateDir: string, job: Job, escalate: bo
         else s.feedback = feedback;
         s.history.push(model + (edited ? " edit" : " inspect"));
       } catch (error) {
+        if (model === "flint" && error instanceof ProposalFailure && error.diagnostic.reason === "queue_full") {
+          s.history.push("flint queue_full");
+          await save("paused");
+          return summary(s);
+        }
         s.history.push(model + " failed " + stage);
         s.failures++;
         s.feedback = correction(stage, error) + " " + s.feedback.slice(-8000);
