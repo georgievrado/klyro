@@ -57,3 +57,14 @@ it("bounds capacity retries and refuses to retry other failures", async () => {
   await expect(recoverCapacity(async () => {throw Error("broken");}, wait)).rejects.toThrow("broken");
   expect(delays).toHaveLength(8);
 });
+
+it.each([
+  ["missing","search_not_found"], ["old","ambiguous_search"], ["","empty_search"],
+])("reports the exact failing streamed block without its content: %s", (anchor,detail) => {
+  const trace = piTrace({...scope,sources:new Map([["src/main.ts","private old old"]])});
+  trace.keepLine(event("<<<<<<< SEARCH src/main.ts\nprivate\n=======\nupdated\n>>>>>>> REPLACE\n"));
+  expect(() => trace.keepLine(event("<<<<<<< SEARCH src/main.ts\n"+anchor+"\n=======\n"))).toThrow();
+  const result = trace.failed(1).diagnostic;
+  expect(result).toMatchObject({reason:"invalid_edit_stream",block:2,detail});
+  expect(JSON.stringify(result)).not.toMatch(/private|updated|main.ts/);
+});

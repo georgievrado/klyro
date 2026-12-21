@@ -23,13 +23,17 @@ export function repetitionGuard() {
 
 // Reject impossible edits while Pi is still streaming. The complete response
 // also passes the normal atomic validator, including exact source matching.
-export function editStream(scope: EditScope) {
+export function editStream(scope: EditScope, report: (block: number, detail: string) => void) {
   const headers = new Set(scope.targets.map(path => "<<<<<<< SEARCH " + path));
   let state: "header" | "before" | "after" | "inspection" = "header";
   let pending = "";
   let count = 0;
   let source = "";
   let before = "";
+  function reject(detail: string) {
+    report(state === "header" ? count + 1 : Math.max(1, count), detail);
+    return false;
+  }
   function line(text: string) {
     if (state === "header") {
       if (!text.trim()) return true;
@@ -37,24 +41,28 @@ export function editStream(scope: EditScope) {
         state = "inspection";
         return true;
       }
-      if (!headers.has(text) || ++count > 32) return false;
+      if (!headers.has(text)) return reject("expected_target_header");
+      if (count >= 32) return reject("too_many_blocks");
+      count++;
       source = scope.sources.get(text.slice("<<<<<<< SEARCH ".length)) ?? "";
       before = "";
       state = "before";
     } else if (state === "inspection") {
-      return !text.trim();
+      return !text.trim() || reject("multiple_actions");
     } else if (state === "before" && text === "=======") {
       const anchor = before.slice(0,-1);
       const start = source.indexOf(anchor);
-      if (!anchor.trim() || start < 0 || source.indexOf(anchor, start + 1) !== -1) return false;
+      if (!anchor.trim()) return reject("empty_search");
+      if (start < 0) return reject("search_not_found");
+      if (source.indexOf(anchor, start + 1) !== -1) return reject("ambiguous_search");
       state = "after";
     } else if (state === "after" && text === ">>>>>>> REPLACE") {
       state = "header";
     } else if (/^(?:<<<<<<<|=======|>>>>>>>)/.test(text)) {
-      return false;
+      return reject(state === "before" ? "missing_separator" : "missing_terminator");
     } else if (state === "before") {
       before += text + "\n";
-      if (before.length > source.length + 1) return false;
+      if (before.length > source.length + 1) return reject("search_not_found");
     }
     return true;
   }
@@ -62,11 +70,11 @@ export function editStream(scope: EditScope) {
     const lines = (pending + delta).split("\n");
     pending = lines.pop()!;
     for (const full of lines) if (!line(full.replace(/\r$/, ""))) return false;
-    if (pending.length > 200000) return false;
-    if (state === "inspection") return !pending.trim();
+    if (pending.length > 200000) return reject("line_too_long");
+    if (state === "inspection") return !pending.trim() || reject("multiple_actions");
     if (state !== "header" || !pending.trim()) return true;
     const prefix = pending.replace(/\r$/, "");
     if (scope.inspect && !count && ["READ ", "SEARCH "].some(p => p.startsWith(prefix) || prefix.startsWith(p))) return true;
-    return Array.from(headers).some(header => header.startsWith(prefix));
+    return Array.from(headers).some(header => header.startsWith(prefix)) || reject("expected_target_header");
   };
 }

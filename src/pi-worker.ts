@@ -34,7 +34,7 @@ function correction(stage: string, error: unknown) {
   if (error instanceof ProposalFailure && error.diagnostic.reason === "repetitive_output")
     return "Repeated output stopped. Give a smaller concrete edit without repetition.";
   if (error instanceof ProposalFailure && error.diagnostic.reason === "invalid_edit_stream")
-    return "Invalid stream. Begin with <<<<<<< SEARCH and the exact allowed file path. Copy a unique exact source span. Send only complete blocks.";
+    return "Block " + error.diagnostic.block + " failed (" + error.diagnostic.detail + "). Begin with <<<<<<< SEARCH and the exact allowed file path. Copy a unique exact source span. Send only complete blocks.";
   if (stage === "action") {
     if (error instanceof Error && error.message === "Expected an edit")
       return "Inspection budget used. Submit edits using the evidence already collected.";

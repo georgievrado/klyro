@@ -923,7 +923,7 @@ Klyro stops Pi when an 8,192-character window of thinking or text repeats exactl
 
 For Rec file previews, each model call waits up to 30 minutes for its first nonempty thinking or text update, then allows 10 minutes of inactivity. Process startup, status checks, and periodic notices do not refresh this timer.
 
-On invalid edit blocks the CLI reports a one-based block index and a structural error code without source text. Timeouts distinguish waiting for the first model update from inactivity after output starts.
+On invalid edit blocks, including interrupted streamed proposals, the CLI reports a one-based block index and a structural error code without source text. Timeouts distinguish waiting for the first model update from inactivity after output starts.
 
 Pi generates literal SEARCH/REPLACE blocks with a target path and exact source text. Both local previews and supervised edits validate the complete response before use. The final parser accepts legacy JSON for non-streamed proposals. Streamed Pi edits require literal blocks. Single-line READ and SEARCH requests use the same scoped access checks. Each model gets at most two inspection actions per attempt. After an edit or a malformed action, the worker prompts for edits only.
 

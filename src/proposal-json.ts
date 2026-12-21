@@ -31,7 +31,8 @@ export function proposalFailure(error: unknown, reply: string, metadata: Record<
 /** Capture only the session identifier and counters, even if the runner discards stdout. */
 export function piTrace(scope?: EditScope) {
   const repeats = repetitionGuard();
-  const valid = scope && editStream(scope);
+  let rejection: {block: number; detail: string} | undefined;
+  const valid = scope && editStream(scope, (block, detail) => { rejection = {block, detail}; });
   let interrupted: "repetitive_output" | "invalid_edit_stream" | undefined;
   let session: string | undefined;
   let events = 0;
@@ -76,7 +77,7 @@ export function piTrace(scope?: EditScope) {
   }
   function failed(code: number, metadata: Record<string, unknown> = {}) {
     const reason = interrupted ?? (code === 124 ? "timeout" : malformed ? "invalid_event" : queueFull && !updates ? "queue_full" : code === 0 ? "invalid_response" : "process_exit");
-    return new ProposalFailure({ ...metadata, ok: false, applied: false, reason, exitCode: code, session, events, updates, retries, errors,
+    return new ProposalFailure({ ...metadata, ...rejection, ok: false, applied: false, reason, exitCode: code, session, events, updates, retries, errors,
       ...(code === 124 ? { timeoutPhase: updates ? "during_generation" : "before_first_update" } : {}),
       idleMs: Math.round(performance.now() - lastProgress) },
       interrupted ? "Stopped Pi stream (" + interrupted + "). No changes applied." :
