@@ -36,6 +36,8 @@ function correction(stage: string, error: unknown) {
   if (error instanceof ProposalFailure && error.diagnostic.reason === "invalid_edit_stream")
     return "Block " + error.diagnostic.block + " failed (" + error.diagnostic.detail + "). Begin with <<<<<<< SEARCH and the exact allowed file path. Copy a unique exact source span. Send only complete blocks.";
   if (stage === "action") {
+    if (error instanceof ProposalFailure && error.diagnostic.reason === "placeholder_edit")
+      return "No edits applied. Block " + error.diagnostic.block + " contains a placeholder. Replace it with complete code using verified names and signatures.";
     if (error instanceof Error && error.message === "Expected an edit")
       return "Inspection budget used. Submit edits using the evidence already collected.";
     if (error instanceof ProposalFailure && error.diagnostic.reason === "invalid_block")
