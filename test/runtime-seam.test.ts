@@ -67,13 +67,13 @@ const SCREEN_STRINGS = [
 ];
 
 /**
- * The only exemption: src/pipeline/trust.ts's action and decision texts name
+ * Codex shares the busy indicator. The action and decision texts in src/pipeline/trust.ts name
  * Claude Code's trust option until klyro-sh/klyro#265, so its lines may
  * contain "I trust this folder" and no other entry.
  */
 const SCREEN_EXEMPT: Readonly<Record<string, readonly string[]>> = {
   "src/pipeline/trust.ts": ["I trust this folder"],
-  "src/runtimes/codex/index.ts": ["esc to interrupt"],
+  "src/runtimes/codex/screen.ts": ["esc to interrupt"],
 };
 
 /** The non-comment lines of `text` that hold Claude Code's screen text, as `<path>:<line> <entry>`, unless the file may. */

@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { CLONE_ROOT } from "../../root.js";
-import type { AgentRuntime, RuntimeCapability, ScreenReader } from "../types.js";
+import type { AgentRuntime, RuntimeCapability } from "../types.js";
+import { codexScreen as screen } from "./screen.js";
 import { launch } from "./cli.js";
 import { codexTranscripts, UUID } from "./transcripts.js";
 
@@ -16,26 +17,6 @@ const metadata = z.strictObject({
   name: z.string().min(1), settingsFile: z.string().min(1), pluginDir: z.literal(join(CLONE_ROOT, "plugin")),
   model: z.string().nullable(), effort: z.string().nullable(), appendSystemPrompt: z.string().nullable(),
 });
-
-const permission = (s: string) => /would you like to (run|make)|approve (this|command)|allow (once|this)/i.test(s);
-const screen: ScreenReader = {
-  state(s) {
-    if (/do you trust|trust (the files|this folder)/i.test(s)) return "needs-trust";
-    return permission(s) || this.menuOptions(s).length ? "menu" : "running";
-  },
-  menuOptions: s => [...s.matchAll(/^\s*[›]?\s*(\d+)\.\s+/gm)].map(m => Number(m[1])),
-  typedText: s => /^›\s*$/m.test(s.trimEnd().split("\n").at(-1) ?? "") ? undefined : "unknown",
-  boxShowsMenu: s => permission(s),
-  peek: s => s.replace(/^›.*$/gms, "").trimEnd(),
-  permissionPrompt: permission,
-  usageLimit: s => /usage limit|rate limit reached/i.test(s),
-  compactAsk: s => /compact (this )?conversation/i.test(s),
-  statusLine: s => /esc to interrupt/i.test(s),
-  trust: {
-    read: () => [{ check: "d", text: "Review Codex folder trust manually" }],
-    option: "Trust", noOption: "Exit", keys: { toTrust: "Down", confirm: "Enter" },
-  },
-};
 
 export function codexRuntime(id: string, { command }: { command: string }): CodexRuntime {
   return {

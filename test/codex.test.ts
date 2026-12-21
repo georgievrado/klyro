@@ -85,3 +85,28 @@ it("recognizes trust and permission prompts without granting trust", () => {
   expect(rt.hooks.event("guard-bash", JSON.stringify({ tool_input: { command: "pwd" } }))).toMatchObject({ command: "pwd", tool: "shell" });
   expect(JSON.parse(rt.hooks.reply("guard-bash", { kind: "deny", reason: "held" })).hookSpecificOutput.permissionDecision).toBe("deny");
 });
+
+it("distinguishes the styled Codex 0.177.4 placeholder from unsent text", () => {
+  const { screen } = resolveRuntime(parseConfig({ runtimes: { cx: { kind: "codex" } } }), "cx");
+  const prefix = "Answer\n\x1b[1m›\x1b[0m ";
+  const footer = "\n\x1b[0m\n  GPT-6.3-Astra low · ~/project\n  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts";
+  const placeholder = "Ask Codex to do anything";
+  expect(screen.typedText(prefix + "\x1b[2m" + placeholder + footer)).toBeUndefined();
+  for (const draft of [placeholder, "private\ncontinuation", "\x1b[2m" + placeholder + "\nmore"]) {
+    expect(screen.typedText(prefix + draft + footer)).toBeTruthy();
+    expect(screen.peek(prefix + draft + footer)).toBe("Answer");
+  }
+  expect(screen.typedText("›")).toBeTruthy();
+  expect(screen.peek("clipped draft" + footer)).toBe("");
+});
+
+it("keeps Codex menus manual and ignores answered prompts and numbered prose", () => {
+  const { screen } = resolveRuntime(parseConfig({ runtimes: { cx: { kind: "codex" } } }), "cx");
+  const question = "Would you like to run this command?\n› 1. Yes\n  2. No";
+  expect(screen.permissionPrompt(question)).toBe(true);
+  expect(screen.menuOptions(question)).toEqual([]);
+  expect(screen.state(question + "\n› Ask Codex to do anything")).toBe("running");
+  expect(screen.state("1. build\n2. test")).toBe("running");
+  expect(screen.state("Do you trust this folder?\n› 1. Yes, trust this folder\n  2. Exit")).toBe("needs-trust");
+  expect(screen.boxShowsMenu("› /model   choose model\n  /exit   exit\n› /")).toBe(true);
+});
