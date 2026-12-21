@@ -120,15 +120,16 @@ it("pauses between actions, restores the private edit, and receives manager guid
   } finally { await rm(root,{recursive:true,force:true}); }
 });
 
-it("reserves the last three turns for edits and repair even after productive searches", async () => {
+it("caps inspection at two and returns test failures directly to edit mode", async () => {
   const root = await mkdtemp(join(tmpdir(),"pi-budget-"));
   try {
-    const f = fixture([1,1,0],[...Array(10).fill('{"search":"broken"}'),fix("broken","wrong"),fix("wrong","fixed")]);
+    const f = fixture([1,1,0],[...Array(3).fill('{"search":"broken"}'),fix("broken","wrong"),fix("wrong","fixed")]);
     const result = await work(f.run,root,job,true,false,()=>{});
-    expect(f.prompts[9]).toContain("Only edits are accepted");
+    expect(f.prompts[2]).toContain("Only edits are accepted");
     expect(f.prompts[0]).toContain("search the scoped source");
     expect(f.prompts[0]).toContain("imports with their uses");
-    expect(f.prompts[9]).not.toContain("search the scoped source");
+    expect(f.prompts[2]).not.toContain("search the scoped source");
+    expect(result.history.filter(x => x.endsWith(" inspect"))).toHaveLength(2);
     expect(result.history.slice(-3)).toEqual(["flint failed action","flint edit","flint edit"]);
     expect(result.tests).toEqual([1,1,0]);
     expect(result.status).toBe("review");
@@ -189,7 +190,7 @@ it("explains trailing JSON without copying private model output into feedback", 
   try {
     const f = fixture([1,0],['{"search":"private-query"}]]',fix("broken","fixed")]);
     const result = await work(f.run,root,job,true,false,()=>{});
-    expect(f.prompts[1]).toContain("End at the closing brace");
+    expect(f.prompts[1]).toContain("Send complete literal");
     expect(f.prompts[1]).not.toContain("private-query");
     expect(result.status).toBe("review");
     expect(result.model).toBe("flint");
@@ -204,4 +205,42 @@ it("recovers a stray closing bracket only on a single scoped read or search", ()
       '{"edits":[{"file":"a","before":"hello","after":"bad"}]}]'])
     expect(() => act(invalid, files, ["a"])).toThrow();
   expect(files.get("a")).toBe("hello");
+});
+
+const block = (before: string, after: string) =>
+  ["<<<<<<< SEARCH src/main.ts", before, "=======", after, ">>>>>>> REPLACE"].join("\n");
+
+it("rejects malformed, truncated and out-of-scope blocks atomically, retaining raw code", () => {
+  const files = new Map([["src/main.ts","broken\n"]]);
+  const raw = 'if (x) {\n\tlog("a\\b", "$&");\n}';
+  const valid = block("broken",raw);
+  for (const bad of [valid.slice(0,-1),valid + "\nextra",valid.replace("src/main.ts","other"),
+    valid + "\n" + block("missing","oops"),valid.replace("=======","<<<<<<< SEARCH other"),
+    '{"edits":[{"file":"src/main.ts","before":"broken","after":"missing']) {
+    expect(() => act(bad,files,job.files)).toThrow();
+    expect(files.get(job.files[0]!)).toBe("broken\n");
+  }
+  expect(act(valid,files,job.files)).toBeNull();
+  expect(files.get(job.files[0]!)).toBe(raw+"\n");
+});
+
+it("recovers from malformed code without spending another inspection and tests the replacement", async () => {
+  const root = await mkdtemp(join(tmpdir(),"pi-literal-"));
+  try {
+    const f = fixture([1,0],['{"edits":[{',block("broken","fixed")]);
+    const result = await work(f.run,root,job,false,false,()=>{});
+    expect(f.prompts[1]).toContain("Only edits are accepted");
+    expect(f.prompts[1]).not.toContain('{"read":');
+    expect(result.history).toEqual(["flint failed action","flint edit"]);
+    expect(result.status).toBe("review");
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+
+it("accepts single-line inspections only in scope and before the edit boundary", () => {
+  const files = new Map([["src/main.ts","broken"]]);
+  expect(act("READ src/main.ts 1",files,job.files)).toContain("broken");
+  expect(act("SEARCH broken",files,job.files)).toContain("src/main.ts:1");
+  for (const bad of ["READ other 1","READ src/main.ts 0","SEARCH broken\nREAD other 1",'{"read":"path":"src/main.ts","line":359}'])
+    expect(() => act(bad,files,job.files)).toThrow();
+  expect(() => act("READ src/main.ts 1",files,job.files,{},true)).toThrow("Expected an edit");
 });

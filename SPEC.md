@@ -917,6 +917,8 @@ One-shot local worker commands report skill selection (when needed) and generati
 
 ### Supervised Pi implementation sessions
 
+Pi generates literal SEARCH/REPLACE blocks with a target path and exact source text. Both local previews and supervised edits validate the complete response before use. Legacy JSON edits remain accepted. Single-line READ and SEARCH requests use the same scoped access checks. Each model gets at most two inspection actions per attempt. After an edit or a malformed action, the worker prompts for edits only.
+
 A single extra closing bracket after a valid read or search is tolerated. Edits always require a well-formed proposal.
 
 Pi owns implementation, local testing and revisions exclusively through the review handoff. Managers coordinate and independent reviewers report findings without parallel implementation. A paused or interrupted worker retains its claim until resumed or explicitly released. After review and handoff or cancellation the owner runs `klyro pi-release <session>` to relinquish the claim. A released worker can only resume after reacquiring the slot. The checkpoint records per-call model usage including failed actions and retries, marking unavailable counts unknown. Local input includes cache reads and writes. Codex input includes cached reads.

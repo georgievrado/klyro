@@ -105,3 +105,12 @@ it("provides committed references as data and rejects edits to them", async () =
   await expect(propose(responder({ file: ref, before: "number", after: "string" }))).rejects.toThrow("Invalid edit proposal");
   await expect(proposeLocalEdits(run, git, local, "fix", [file], {}, { contextFiles: [file] })).rejects.toThrow("distinct");
 });
+
+it("validates literal Pi blocks before returning a preview", async () => {
+  const { validatedEdits } = await import("../src/runtimes/local-pi/edits.js");
+  const sources = new Map([[file,"return a-b;"]]);
+  const block = ["<<<<<<< SEARCH "+file,edit.before,"=======",edit.after,">>>>>>> REPLACE"].join("\n");
+  expect(validatedEdits(sources,block)).toEqual([edit]);
+  for (const bad of [block.slice(0,-1),block+"\n"+block,block.replace(file,"other.ts")])
+    expect(() => validatedEdits(sources,bad)).toThrow();
+});
