@@ -1,3 +1,4 @@
+import type { EditScope } from "./pi-guard.js";
 import { join } from "node:path";
 import type { Runner } from "./exec.js";
 import { piTrace } from "./proposal-json.js";
@@ -19,14 +20,14 @@ export function usage(raw: unknown, local: boolean): Usage | null {
   return {input: local ? input + cached + write : input, cached, output};
 }
 
-export async function turn(run: Runner, cwd: string, model: string, input: string, persist: boolean, onFirstDelta?: () => void, meter?: (tokens: Usage | null) => void) {
+export async function turn(run: Runner, cwd: string, model: string, input: string, persist: boolean, onFirstDelta?: () => void, meter?: (tokens: Usage | null) => void, scope?: EditScope) {
   if (Buffer.byteLength(input) > 200000) throw new Error("Narrow the context");
   const env = { HOME: process.env.HOME, PATH: process.env.PATH, TMPDIR: cwd };
   const timeoutMs = 600000;
   if (model === "flint") {
     const local = { server: "rec", model: "flint" } as const;
     await checkLocal(run, local);
-    const trace = piTrace();
+    const trace = piTrace(scope);
     let started = false;
     const result = await run("rec", ["launch", "pi", "--", "--offline", "--no-tools", "--no-extensions",
       "--no-skills", "--no-context-files", "--no-prompt-templates",

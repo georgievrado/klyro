@@ -1,3 +1,5 @@
+import { randomInt } from "node:crypto";
+import { editStream, repetitionGuard, type EditScope } from "./pi-guard.js";
 /** Never forward a native parse exception: it may quote private model output. */
 export class ProposalFailure extends Error {
   constructor(readonly diagnostic: Record<string, unknown>, message = "Invalid edit proposal.") {
@@ -27,7 +29,10 @@ export function proposalFailure(error: unknown, reply: string, metadata: Record<
 }
 
 /** Capture only the session identifier and counters, even if the runner discards stdout. */
-export function piTrace() {
+export function piTrace(scope?: EditScope) {
+  const repeats = repetitionGuard();
+  const valid = scope && editStream(scope);
+  let interrupted: "repetitive_output" | "invalid_edit_stream" | undefined;
   let session: string | undefined;
   let events = 0;
   let malformed = false;
@@ -56,6 +61,9 @@ export function piTrace() {
         if ((part?.type === "thinking_delta" || part?.type === "text_delta") &&
             typeof part.delta === "string" && part.delta.length > 0) {
           updates++;
+          if (repeats(part.type, part.delta)) interrupted = "repetitive_output";
+          else if (part.type === "text_delta" && valid && !valid(part.delta)) interrupted = "invalid_edit_stream";
+          if (interrupted) throw new Error("Stopped Pi stream");
           lastProgress = performance.now();
           progress?.();
         }
@@ -67,12 +75,32 @@ export function piTrace() {
     }
   }
   function failed(code: number, metadata: Record<string, unknown> = {}) {
-    const reason = code === 124 ? "timeout" : malformed ? "invalid_event" : queueFull && !updates ? "queue_full" : code === 0 ? "invalid_response" : "process_exit";
+    const reason = interrupted ?? (code === 124 ? "timeout" : malformed ? "invalid_event" : queueFull && !updates ? "queue_full" : code === 0 ? "invalid_response" : "process_exit");
     return new ProposalFailure({ ...metadata, ok: false, applied: false, reason, exitCode: code, session, events, updates, retries, errors,
       ...(code === 124 ? { timeoutPhase: updates ? "during_generation" : "before_first_update" } : {}),
       idleMs: Math.round(performance.now() - lastProgress) },
+      interrupted ? "Stopped Pi stream (" + interrupted + "). No changes applied." :
       reason === "queue_full" ? "Local inference queue full. Wait for capacity. No changes applied." :
       code === 124 ? "Local Pi timed out. No changes applied." : "Local Pi failed. No changes applied.");
   }
   return { keepLine, failed };
+}
+
+export async function recoverCapacity<T>(run: () => Promise<T>, wait: (ms: number) => Promise<boolean>): Promise<T> {
+  for (let attempt = 0;; attempt++) {
+    try { return await run(); }
+    catch (error) {
+      if (!(error instanceof ProposalFailure) || error.diagnostic.reason !== "queue_full" || attempt >= 8) throw error;
+      const delay = Math.min(300000, 15000 * 2 ** attempt);
+      if (!await wait(delay + randomInt(5000))) throw error;
+    }
+  }
+}
+
+export function previewWait(report?: (line: string) => void) {
+  return async (ms: number) => {
+    report?.("Pi queue full. Retrying in " + Math.ceil(ms / 1000) + " seconds.\n");
+    await new Promise(resolve => setTimeout(resolve, ms));
+    return true;
+  };
 }

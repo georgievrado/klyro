@@ -245,10 +245,10 @@ it("accepts single-line inspections only in scope and before the edit boundary",
   expect(() => act("READ src/main.ts 1",files,job.files,{},true)).toThrow("Expected an edit");
 });
 
-it("pauses on a full Rec queue even when Pi exits zero and fallback is authorized", async () => {
+it("recovers from a full Rec queue even when Pi exits zero and fallback is authorized", async () => {
   const root = await mkdtemp(join(tmpdir(),"pi-capacity-"));
   try {
-    const f = fixture([1,1,0],[block("broken","fixed")]);
+    const f = fixture([1,0],[block("broken","fixed")]);
     let attempts = 0;
     const run: Runner = async (command,args,opts) => {
       if (command === "rec" && args[0] === "launch" && attempts++ === 0) {
@@ -259,10 +259,37 @@ it("pauses on a full Rec queue even when Pi exits zero and fallback is authorize
       }
       return f.run(command,args,opts);
     };
-    const first = await work(run,root,job,true,false,()=>{});
-    expect(first).toMatchObject({status:"paused",steps:0,history:["flint queue_full"]});
+    const first = await work(run,root,job,true,false,()=>{},undefined,async()=>{});
+    expect(first).toMatchObject({status:"review",steps:1,tests:[1,0],history:["flint edit"]});
+    expect(f.prompts[0]).toContain("<<<<<<< SEARCH src/main.ts");
+    expect(attempts).toBe(2);
     const next = await work(run,root,job,true,false,()=>{});
     expect(next.status).toBe("review");
     expect(f.calls).toEqual(["flint"]);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+
+it("honors a pause during capacity backoff and keeps the repair budget", async () => {
+  const root = await mkdtemp(join(tmpdir(),"pi-capacity-stop-"));
+  try {
+    const f = fixture([1],[]);
+    let attempts = 0;
+    const run: Runner = async (command,args,opts) => {
+      if (command === "rec" && args[0] === "launch") {
+        attempts++;
+        const error = JSON.stringify({type:"message_end",message:{role:"assistant",stopReason:"error",
+          errorMessage:'429 "The request queue is full; retry after a generation finishes"'}});
+        opts!.keepLine!(error);
+        return ok(error);
+      }
+      return f.run(command,args,opts);
+    };
+    const result = await work(run,root,job,true,false,()=>{},undefined,async()=>{
+      const [view] = await listPi(root);
+      expect(view?.phase).toBe("waiting-for-capacity");
+      await controlPi(root,view!.record.name);
+    });
+    expect(result).toMatchObject({status:"paused",steps:0,history:["flint queue_full"]});
+    expect(attempts).toBe(1);
   } finally { await rm(root,{recursive:true,force:true}); }
 });

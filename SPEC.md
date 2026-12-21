@@ -917,13 +917,15 @@ One-shot local worker commands report skill selection (when needed) and generati
 
 ### Supervised Pi implementation sessions
 
-An explicit Rec HTTP 429 queue-full response with no model updates reports `queue_full`. Supervised workers pause without consuming an edit attempt or escalating. The owner can resume the same manifest after capacity returns.
+When Rec reports a full queue (HTTP 429) before any model updates, Klyro retries the same preview or supervised call up to eight times with exponential backoff and jitter (15 seconds to five minutes plus up to five seconds). A supervised worker retains its claim, honors pause requests and pauses on exhaustion without escalating. Other errors do not trigger queue retries.
+
+Klyro stops Pi when an 8,192-character window of thinking or text repeats exactly with a period up to 1,024 characters. It checks every 1,024 characters and discards partial results. The edit stream accepts only allowed target headers, ordered delimiters and permitted inspections. Completed proposals still undergo scope, exact-match and atomic validation.
 
 For Rec file previews, each model call waits up to 30 minutes for its first nonempty thinking or text update, then allows 10 minutes of inactivity. Process startup, status checks, and periodic notices do not refresh this timer.
 
 On invalid edit blocks the CLI reports a one-based block index and a structural error code without source text. Timeouts distinguish waiting for the first model update from inactivity after output starts.
 
-Pi generates literal SEARCH/REPLACE blocks with a target path and exact source text. Both local previews and supervised edits validate the complete response before use. Legacy JSON edits remain accepted. Single-line READ and SEARCH requests use the same scoped access checks. Each model gets at most two inspection actions per attempt. After an edit or a malformed action, the worker prompts for edits only.
+Pi generates literal SEARCH/REPLACE blocks with a target path and exact source text. Both local previews and supervised edits validate the complete response before use. The final parser accepts legacy JSON for non-streamed proposals. Streamed Pi edits require literal blocks. Single-line READ and SEARCH requests use the same scoped access checks. Each model gets at most two inspection actions per attempt. After an edit or a malformed action, the worker prompts for edits only.
 
 A single extra closing bracket after a valid read or search is tolerated. Edits always require a well-formed proposal.
 

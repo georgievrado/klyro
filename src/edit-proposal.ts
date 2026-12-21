@@ -1,9 +1,10 @@
 import { proposalJSON, ProposalFailure } from "./proposal-json.js";
 
-export const editFormat = [
+export const editFormat = (paths: readonly string[]) => [
   "Output only literal SEARCH/REPLACE blocks. Repeat the entire block including its path for each change. Omit unchanged blocks. Every marker must be on its own line. No JSON, escapes, fences or commentary.",
   "Copy a unique exact span from the target with original indentation. Use actual newlines and tabs. Keep blocks disjoint.",
-  "<<<<<<< SEARCH relative/path",
+  "Allowed headers: " + paths.map(path => "<<<<<<< SEARCH " + path).join(" or "),
+  "<<<<<<< SEARCH " + paths[0],
   "exact old source",
   "=======",
   "new source",

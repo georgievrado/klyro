@@ -89,6 +89,7 @@ export const CRYPTO_INVENTORY = [
       "src/fsutil.ts",
       "src/identity/store.ts",
       "src/memory.ts",
+      "src/proposal-json.ts",
       "src/runtimes/claude-code/plugin.ts",
       "src/sessions/tmux.ts",
     ],
