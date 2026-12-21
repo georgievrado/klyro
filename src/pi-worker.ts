@@ -34,6 +34,8 @@ function correction(stage: string, error: unknown) {
   if (stage === "action") {
     if (error instanceof Error && error.message === "Expected an edit")
       return "Inspection budget used. Submit edits using the evidence already collected.";
+    if (error instanceof ProposalFailure && error.diagnostic.reason === "invalid_block")
+      return "No edits applied. Block " + error.diagnostic.block + " failed (" + error.diagnostic.detail + "). Resend the complete change using the exact marker lines.";
     if (error instanceof ProposalFailure)
       return "Malformed action. Send complete literal SEARCH/REPLACE blocks, ending with >>>>>>> REPLACE. Do not JSON-encode code.";
     if (error instanceof Error && error.message === "Outside scope")

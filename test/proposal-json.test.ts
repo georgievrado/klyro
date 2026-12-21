@@ -16,3 +16,23 @@ it("retains safe progress on timeout and distinguishes malformed events", () => 
   expect(trace.failed(1).diagnostic.reason).toBe("invalid_event");
   expect(JSON.stringify(trace.failed(1))).not.toContain("private");
 });
+
+it("identifies malformed block boundaries without echoing source", async () => {
+  const {editProposal} = await import("../src/edit-proposal.js");
+  const prefix = "<<<<<<< SEARCH private.ts\nsecret\n";
+  const valid = prefix+"=======\nchanged\n>>>>>>> REPLACE\n";
+  for (const [bad,detail] of [[prefix,"missing_separator"],[prefix+"=======\nchanged","missing_terminator"],
+    ["comment","expected_search_header"],[prefix+"=======\nsecret\n>>>>>>> REPLACE","unchanged_replacement"]]) {
+    expect(() => editProposal(valid+bad)).toThrow(expect.objectContaining({
+      diagnostic: {reason:"invalid_block",block:2,detail}
+    }));
+  }
+});
+
+it("distinguishes no model updates from a stalled generation", () => {
+  const trace = piTrace();
+  trace.keepLine('{"type":"turn_start"}');
+  expect(trace.failed(124).diagnostic.timeoutPhase).toBe("before_first_update");
+  trace.keepLine('{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"x"}}');
+  expect(trace.failed(124).diagnostic.timeoutPhase).toBe("during_generation");
+});

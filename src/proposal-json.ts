@@ -60,6 +60,7 @@ export function piTrace() {
   function failed(code: number, metadata: Record<string, unknown> = {}) {
     const reason = code === 124 ? "timeout" : malformed ? "invalid_event" : code === 0 ? "invalid_response" : "process_exit";
     return new ProposalFailure({ ...metadata, ok: false, applied: false, reason, exitCode: code, session, events, updates,
+      ...(code === 124 ? { timeoutPhase: updates ? "during_generation" : "before_first_update" } : {}),
       idleMs: Math.round(performance.now() - lastProgress) },
       code === 124 ? "Local Pi timed out. No changes applied." : "Local Pi failed. No changes applied.");
   }

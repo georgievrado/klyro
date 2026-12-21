@@ -917,6 +917,8 @@ One-shot local worker commands report skill selection (when needed) and generati
 
 ### Supervised Pi implementation sessions
 
+On invalid edit blocks the CLI reports a one-based block index and a structural error code without source text. Timeouts distinguish waiting for the first model update from inactivity after output starts.
+
 Pi generates literal SEARCH/REPLACE blocks with a target path and exact source text. Both local previews and supervised edits validate the complete response before use. Legacy JSON edits remain accepted. Single-line READ and SEARCH requests use the same scoped access checks. Each model gets at most two inspection actions per attempt. After an edit or a malformed action, the worker prompts for edits only.
 
 A single extra closing bracket after a valid read or search is tolerated. Edits always require a well-formed proposal.
