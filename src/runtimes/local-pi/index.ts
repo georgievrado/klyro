@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { systemClock, type Clock } from "../../clock.js";
 import type { Runner } from "../../exec.js";
 import type { AgentRuntime, AskInput, RuntimeCapability } from "../types.js";
 import { DEFAULT_SCREEN_READER } from "../default-screen.js";
@@ -16,18 +17,18 @@ export type LocalSettings = z.infer<typeof settings>;
 export const catalog = { models: [], acceptsOtherModels: true, effortLevels: [] };
 export const capabilities: ReadonlySet<RuntimeCapability> = new Set();
 
-export async function checkLocal(run: Runner, config: LocalSettings, request = fetch) {
+export async function checkLocal(run: Runner, config: LocalSettings, request = fetch, readinessTimeout = () => 10000) {
   const local = settings.parse(config);
   if (local.server === "rec") {
-    const status = await run("rec", ["status"], { timeoutMs: 10000 });
+    const status = await run("rec", ["status"], { timeoutMs: readinessTimeout() });
     if (status.code !== 0) throw new Error("Rec is unavailable");
     const server = z.object({ ready: z.literal(true), model: z.literal("flint"), endpoint, context: z.number().int().positive() })
       .parse(JSON.parse(status.stdout));
     return server.context;
   }
-  const pi = await run("pi", ["--version"], { timeoutMs: 10000 });
+  const pi = await run("pi", ["--version"], { timeoutMs: readinessTimeout() });
   if (pi.code !== 0) throw new Error("Pi is unavailable");
-  const response = await request(local.baseUrl + "/models", { redirect: "error", signal: AbortSignal.timeout(10000) });
+  const response = await request(local.baseUrl + "/models", { redirect: "error", signal: AbortSignal.timeout(readinessTimeout()) });
   if (!response.ok) throw new Error("Local model list unavailable");
   const list = z.object({ data: z.array(z.object({ id: z.string() })) }).parse(await response.json());
   if (!list.data.some(m => m.id === local.model)) throw new Error("Local server does not list the configured model");
@@ -58,10 +59,16 @@ export function readReply(stdout: string, local: LocalSettings) {
   return { ok: true as const, model: result.model, reply, usage: result.usage, costUsd: 0 };
 }
 
-export async function askLocal(run: Runner, config: LocalSettings, input: AskInput) {
+export async function askLocal(run: Runner, config: LocalSettings, input: AskInput, clock: Pick<Clock, "now"> = systemClock) {
   const local = settings.parse(config);
   if ((input.model !== null && input.model !== local.model) || !input.prompt.trim()) throw new Error("Expected a prompt and the configured model");
-  const context = await checkLocal(run, local);
+  const deadline = clock.now() + input.timeoutMs;
+  const remaining = () => {
+    const ms = deadline - clock.now();
+    if (ms <= 0) throw new Error("Local Pi timed out");
+    return ms;
+  };
+  const context = await checkLocal(run, local, fetch, () => Math.min(10000, remaining()));
   if (Buffer.byteLength(input.prompt) > Math.min(160000, (context ?? 80000) * 2)) throw new Error("Local prompt too large");
   const cwd = await mkdtemp(join(tmpdir(), "klyro-pi-"));
   try {
@@ -80,7 +87,7 @@ export async function askLocal(run: Runner, config: LocalSettings, input: AskInp
       flags.push("--provider", "local", "--model", local.model);
     }
     const result = await run(local.server === "rec" ? "rec" : "pi", flags,
-      { cwd, env, input: input.prompt, timeoutMs: input.timeoutMs });
+      { cwd, env, input: input.prompt, timeoutMs: remaining() });
     if (result.code !== 0) throw new Error("Pi exited " + result.code);
     return readReply(result.stdout, local);
   } finally { await rm(cwd, { force: true, recursive: true }); }

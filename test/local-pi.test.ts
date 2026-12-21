@@ -60,3 +60,41 @@ it("checks the exact loopback model and forbids redirects", async () => {
   for (const baseUrl of ["https://example.com/v1", "http://127.0.0.1:99999/v1", "http://127.0.0.1:1234/v1?token=x"])
     expect(settings.safeParse({ ...config, baseUrl }).success).toBe(false);
 });
+
+it.each([
+  { failure: "nonzero exit despite valid output", code: 7, stdout: output },
+  { failure: "malformed JSON", code: 0, stdout: "private output" },
+  { failure: "incomplete response", code: 0, stdout: output.replace("agent_end", "error") },
+])("removes the directory and reports a safe error for $failure", async ({ code, stdout }) => {
+  const rt = resolveRuntime(parseConfig({ runtimes }), "offline");
+  let directory = "";
+  const run: Runner = async (_, args, options) => {
+    if (args[0] === "status") return ok(status);
+    directory = options!.cwd!;
+    return { code, stdout, stderr: "private diagnostics " + input.prompt };
+  };
+  expect(await rt.ask(run, input)).toEqual({
+    ok: false, error: "Local Pi unavailable or result invalid. Check the configured model with klyro doctor.",
+  });
+  expect(directory).toBeTruthy();
+  await expect(stat(directory)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("charges readiness against the Pi timeout and skips launch when time runs out", async () => {
+  let now = 0;
+  const clock = { now: () => now };
+  const budgets: (number | undefined)[] = [];
+  let elapsed = 750;
+  const run: Runner = async (_, args, options) => {
+    budgets.push(options?.timeoutMs);
+    if (args[0] !== "status") return ok(output);
+    now += elapsed;
+    return ok(status);
+  };
+  await askLocal(run, local, input, clock);
+  expect(budgets).toEqual([2000, 1250]);
+  budgets.length = 0;
+  elapsed = input.timeoutMs;
+  await expect(askLocal(run, local, input, clock)).rejects.toThrow("Local Pi timed out");
+  expect(budgets).toEqual([2000]);
+});
