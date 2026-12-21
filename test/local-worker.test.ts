@@ -81,3 +81,25 @@ it("reports the failing proposal phase without disclosing generated text", async
     session: "session-1", applied: false, head, model: "flint", skillSelection: { mode: "none" }, usage });
   expect(JSON.stringify(error)).not.toContain("private source");
 });
+
+it("provides committed references as data and rejects edits to them", async () => {
+  const ref = "src/types.ts";
+  const base = fixture();
+  const git: WorktreeGit = async (args, timeout) => {
+    if (args[1] === "ls-tree" && args.at(-1) === ref) return ok("100644 blob " + "c".repeat(40) + "\t" + ref + "\0");
+    if (args[1] === "cat-file" && args.at(-1) === "c".repeat(40)) return ok("type Amount = number;");
+    return base(args, timeout);
+  };
+  const propose = (runner: Runner) => proposeLocalEdits(runner, git, local, "fix", [file], {}, { contextFiles: [ref] });
+  const result = await propose(async (command, args, options) => {
+    if (args[0] !== "status") {
+      const payload = JSON.parse(options!.input!.split("\n").at(-1)!);
+      expect(payload.readOnlyContext).toEqual({ [ref]: "type Amount = number;" });
+      expect(payload.files).toEqual({ [file]: "return a-b;" });
+    }
+    return run(command, args, options);
+  });
+  expect(result.contextFiles).toEqual([ref]);
+  await expect(propose(responder({ file: ref, before: "number", after: "string" }))).rejects.toThrow("Invalid edit proposal");
+  await expect(proposeLocalEdits(run, git, local, "fix", [file], {}, { contextFiles: [file] })).rejects.toThrow("distinct");
+});
