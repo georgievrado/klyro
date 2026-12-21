@@ -6,11 +6,12 @@ import { parseConfig } from "../src/config.js";
 import { SessionRegistry, type SessionRecord } from "../src/sessions/registry.js";
 import { SessionService, type TmuxHost } from "../src/sessions/service.js";
 import type { NewSessionOptions, TmuxSession } from "../src/sessions/tmux.js";
-import { parseIssueRef } from "../src/tickets/ref.js";
+import { githubParts } from "../src/github/refs.js";
+import { parseTicketRef } from "../src/refs.js";
 import { FakeClock, tempDir } from "./helpers.js";
 
 /** The real prompt of Claude Code 2.1.346, captured with `tmux capture-pane -p -J` at 200x50; only the folder line was replaced. */
-const TRUST_FIXTURE = join(import.meta.dirname, "fixtures", "trust-prompt-2.1.346.txt");
+const TRUST_FIXTURE = join(import.meta.dirname, "fixtures", "claude-code", "trust-prompt-2.1.346.txt");
 
 class FakeTmux implements TmuxHost {
   readonly sessions = new Map<string, TmuxSession>();
@@ -38,8 +39,8 @@ class FakeTmux implements TmuxHost {
 }
 
 class FakeWorkspaces {
-  async ensureWorktree(ref: ReturnType<typeof parseIssueRef>) {
-    return { repoDir: `/repos/${ref.repo}`, path: `/wt/${ref.repo}/${ref.number}`, branch: `klyro/${ref.number}` };
+  async ensureWorktree(ref: ReturnType<typeof parseTicketRef>) {
+    return { repoDir: `/repos/${githubParts(ref).repo}`, path: `/wt/${githubParts(ref).repo}/${githubParts(ref).number}`, branch: `klyro/${githubParts(ref).number}` };
   }
   async removeWorktree() {}
 }
@@ -55,7 +56,7 @@ async function setup() {
   return { stateDir, clock, file, registry, tmux, svc, stored };
 }
 
-const ticket = parseIssueRef("o/r#2");
+const ticket = parseTicketRef("o/r#2");
 const W = SessionService.nameFor("worker", ticket);
 
 /** Writes the session's activity record, as its hooks do: "prompt" is a turn, "start" is not. */
@@ -108,7 +109,7 @@ describe("leftTrustAt", () => {
     tmux.screens.set(W, " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n");
     await svc.list();
     expect(await stored(W)).toBeDefined();
-    const other = parseIssueRef("o/r#3");
+    const other = parseTicketRef("o/r#3");
     const O = SessionService.nameFor("worker", other);
     await svc.startWorker(other);
     await turn(stateDir, O);
@@ -132,6 +133,18 @@ describe("leftTrustAt", () => {
     tmux.capture = async () => "working\n";
     await svc.capture(W);
     expect(await stored(W)).toBeDefined();
+  });
+
+  it("reads a styled whole-screen capture without its escape codes, so a styled prompt is still the prompt", async () => {
+    const { svc, tmux, stored, stateDir } = await setup();
+    await svc.startWorker(ticket);
+    await turn(stateDir, W);
+    const styled = (await readFile(TRUST_FIXTURE, "utf8")).replace("Yes, I trust this folder", "Yes, I\x1b[1m trust\x1b[0m this folder").replace("Do you trust", "Do you\x1b[2m trust\x1b[0m");
+    const prompt = await readFile(TRUST_FIXTURE, "utf8");
+    // Listing reads the plain screen; only the peek-style read asks for styles.
+    tmux.capture = async (_name: string, _lines?: number, options?: { readonly styles?: boolean }) => (options?.styles === true ? styled : prompt);
+    expect(await svc.capture(W, undefined, { styles: true })).toBe(styled);
+    expect(await stored(W)).toBeUndefined();
   });
 
   it("does not wait long for a held registry lock, and is set on a later list", async () => {
@@ -165,7 +178,7 @@ describe("leftTrustAt", () => {
     await svc.startWorker(ticket);
     tmux.screens.set(W, "\n");
     // The second start lists the first worker right after its launch, before Claude Code drew anything.
-    await svc.startWorker(parseIssueRef("o/r#3"));
+    await svc.startWorker(parseTicketRef("o/r#3"));
     expect(await stored(W)).toBeUndefined();
     await turn(stateDir, W, "start");
     await svc.list();
@@ -178,7 +191,7 @@ describe("leftTrustAt", () => {
     expect(await stored(W)).toBeUndefined();
     // Once its hooks record a turn, the list a start runs under the sessions lock sets it.
     await turn(stateDir, W);
-    await svc.startWorker(parseIssueRef("o/r#4"));
+    await svc.startWorker(parseTicketRef("o/r#4"));
     expect(await stored(W)).toBeDefined();
   });
 });

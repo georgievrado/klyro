@@ -299,6 +299,40 @@ describe("the repository's workflows", () => {
     expect([...(permissions?.entries ?? [])]).toEqual([["contents", scalar("read")]]);
   });
 
+  it("runs ci.yml's macOS full check after the Ubuntu one, under main's required check names", () => {
+    const root = readYamlSubset(readFileSync(new URL("ci.yml", WORKFLOWS), "utf8"));
+    const jobs = asMap(root.entries.get("jobs"));
+    const check = asMap(jobs?.entries.get("check"));
+    const macos = asMap(jobs?.entries.get("checkMacos"));
+    // main's ruleset requires both checks by these exact names.
+    expect(scalarValue(check?.entries.get("name"))).toBe("Full check (ubuntu-latest)");
+    expect(scalarValue(check?.entries.get("runs-on"))).toBe("ubuntu-latest");
+    expect(check?.entries.has("strategy")).toBe(false);
+    expect(scalarValue(check?.entries.get("timeout-minutes"))).toBe("20");
+    expect(scalarValue(macos?.entries.get("name"))).toBe("Full check (macos-latest)");
+    expect(scalarValue(macos?.entries.get("runs-on"))).toBe("macos-latest");
+    expect(scalarValue(macos?.entries.get("timeout-minutes"))).toBe("20");
+    const needs = macos?.entries.get("needs");
+    const needed =
+      needs?.kind === "seq" ? needs.items.map(scalarValue) : needs === undefined ? [] : [scalarValue(needs)];
+    expect(needed).toEqual(["check"]);
+    // An `if` could skip the macOS check, which the ruleset counts as passed.
+    expect(macos?.entries.has("if")).toBe(false);
+    for (const job of [check, macos]) {
+      const permissions = asMap(job?.entries.get("permissions"));
+      expect([...(permissions?.entries ?? [])]).toEqual([["contents", scalar("read")]]);
+    }
+  });
+
+  it("gives each main commit its own ci.yml concurrency group, so merges never cancel each other", () => {
+    const root = readYamlSubset(readFileSync(new URL("ci.yml", WORKFLOWS), "utf8"));
+    const concurrency = asMap(root.entries.get("concurrency"));
+    expect(scalarValue(concurrency?.entries.get("group"))).toBe(
+      "ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}",
+    );
+    expect(scalarValue(concurrency?.entries.get("cancel-in-progress"))).toBe("true");
+  });
+
   it("reads ci.yml's workflowLint job, which runs ./zuke lintWorkflows", () => {
     const root = readYamlSubset(readFileSync(new URL("ci.yml", WORKFLOWS), "utf8"));
     const lint = asMap(asMap(root.entries.get("jobs"))?.entries.get("workflowLint"));
@@ -318,6 +352,57 @@ describe("the repository's workflows", () => {
     const steps = stepsOf(web ?? { kind: "map", entries: new Map() });
     expect(scalarValue(steps[0]?.entries.get("uses"))?.startsWith("zuke-build/zuke@")).toBe(true);
     expect(steps.map((s) => scalarValue(s.entries.get("run")))).toContain("./zuke webcheck");
+  });
+
+  it("uploads ci.yml's web job screenshots last, on failure only, with a pinned upload-artifact and no write grant", () => {
+    const root = readYamlSubset(readFileSync(new URL("ci.yml", WORKFLOWS), "utf8"));
+    expect(triggersOf(root.entries.get("on"))).toEqual(["push", "pull_request"]);
+    const web = asMap(asMap(root.entries.get("jobs"))?.entries.get("web"));
+    const permissions = asMap(web?.entries.get("permissions"));
+    expect([...(permissions?.entries ?? [])]).toEqual([["contents", scalar("read")]]);
+    const steps = stepsOf(web ?? { kind: "map", entries: new Map() });
+    expect(steps).toHaveLength(3);
+    expect(scalarValue(steps[0]?.entries.get("uses"))?.startsWith("zuke-build/zuke@")).toBe(true);
+    expect(scalarValue(steps[1]?.entries.get("run"))).toBe("./zuke webcheck");
+    const upload = steps[2];
+    const uses = upload?.entries.get("uses");
+    expect(uses?.kind).toBe("scalar");
+    const ref = scalarValue(uses) ?? "";
+    expect(ref.startsWith("actions/upload-artifact@")).toBe(true);
+    expect(ref).toMatch(PINNED_USES);
+    expect(uses?.kind === "scalar" ? uses.comment : undefined).toMatch(/^v/);
+    expect(scalarValue(upload?.entries.get("if"))).toBe("failure()");
+    const inputs = asMap(upload?.entries.get("with"));
+    expect([...(inputs?.entries ?? [])].map(([k, v]) => [k, scalarValue(v)])).toEqual([
+      ["name", "webshots"],
+      ["path", "dist/webshots/"],
+      ["if-no-files-found", "ignore"],
+      ["retention-days", "7"],
+      ["overwrite", "true"],
+    ]);
+    expect(inputs?.entries.has("ref")).toBe(false);
+  });
+
+  it("has no workflow that consumes a pull request's artifact with privilege", () => {
+    for (const file of workflowFiles) {
+      const root = readYamlSubset(readFileSync(new URL(file, WORKFLOWS), "utf8"));
+      const triggers = triggersOf(root.entries.get("on"));
+      expect(triggers, file).not.toContain("workflow_run");
+      // workflow_run is refused outright above, so pull_request_target is the privileged trigger left.
+      const privileged = triggers.includes("pull_request_target");
+      const jobs = asMap(root.entries.get("jobs"));
+      for (const [name, node] of jobs?.entries ?? []) {
+        for (const step of stepsOf(asMap(node) ?? { kind: "map", entries: new Map() })) {
+          const where = `${file} job ${name}`;
+          const uses = scalarValue(step.entries.get("uses")) ?? "";
+          const run = scalarValue(step.entries.get("run")) ?? "";
+          expect(uses.startsWith("actions/download-artifact@"), where).toBe(false);
+          expect(run, where).not.toContain("gh run download");
+          expect(run, where).not.toContain("/actions/artifacts");
+          if (privileged) expect(uses.startsWith("actions/github-script@"), where).toBe(false);
+        }
+      }
+    }
   });
 
   it("reads scorecard.yml's analysis job: two pinned steps, contents: read and id-token: write", () => {

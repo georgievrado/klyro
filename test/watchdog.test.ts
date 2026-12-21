@@ -1,11 +1,12 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseConfig } from "../src/config.js";
 import { parseChangeRef, parseTicketRef } from "../src/refs.js";
 import { githubParts } from "../src/github/refs.js";
 import { Inbox } from "../src/decisions/inbox.js";
-import { postSchema } from "../src/decisions/model.js";
+import { type Decision, postSchema } from "../src/decisions/model.js";
+import { findingQuestion, type HeldFinding } from "../src/pipeline/held-findings.js";
 import { PasskeyStore } from "../src/decisions/passkey.js";
 import { DecisionStore } from "../src/decisions/store.js";
 import { runDoctor } from "../src/doctor.js";
@@ -15,21 +16,26 @@ import { Clerk, type ClerkDeps, type ClerkReport, TrackRun } from "../src/pipeli
 import { ClerkStateStore, emptyState, healthStalls, type StallFix } from "../src/pipeline/state.js";
 import {
   classifyStall,
+  isCompaction,
   MANAGER_EVENT_GRACE_MS,
+  needsYouText,
   readyShortBase,
   stallLine,
   STALL_CAUSES,
   type StallInput,
-  typedPromptText,
   watchStalls,
 } from "../src/pipeline/watchdog.js";
+import { LockTimeoutError } from "../src/lock.js";
 import type { SessionActivity } from "../src/sessions/activity.js";
-import { promptBox } from "../src/sessions/screen-redact.js";
-import type { SessionView } from "../src/sessions/service.js";
+import { restartPrompt } from "../src/sessions/failures.js";
+import { CLAUDE_CODE_SCREEN, promptBox, typedPromptText } from "../src/runtimes/claude-code/screen.js";
+import type { ScreenReader } from "../src/runtimes/types.js";
+import type { SessionRecord } from "../src/sessions/registry.js";
+import type { ResumeOutcome, ResumeStart, SessionView } from "../src/sessions/service.js";
 import type { Ticket } from "../src/tickets/model.js";
 import { DEFAULT_SWITCHES, type TrackSwitches } from "../src/tracks/registry.js";
 import { FakeClock, fakeGraphQlFetch, fakeRunner, tempDir, tempPaths } from "./helpers.js";
-import { DIM_SCREEN, EMPTY_SCREEN, SUGGESTION, TYPED_SCREEN } from "./screen-fixtures.js";
+import { DIM_SCREEN, EMPTY_SCREEN, GREY_SCREEN, SUGGESTION, TYPED_SCREEN } from "./fixtures/claude-code/screens-2.1.346.js";
 
 /** Runs the doctor offline: a fake runner and a fake GitHub. */
 function doctorAt(paths: Awaited<ReturnType<typeof tempPaths>>, now: number) {
@@ -182,7 +188,7 @@ const WORKER = "klyro-worker-o-r-2";
 const MANAGER = "klyro-manager-o-r-1";
 
 /** A clerk over a fake track and sessions, with a real event bus, decision store and state file. */
-async function world(options: { inbox?: boolean; thresholdMinutes?: number; watchdog?: Record<string, unknown> } = {}) {
+async function world(options: { inbox?: boolean; thresholdMinutes?: number; watchdog?: Record<string, unknown>; restorer?: boolean } = {}) {
   const dir = await tempDir();
   const clock = new FakeClock();
   const t0 = clock.now();
@@ -203,16 +209,26 @@ async function world(options: { inbox?: boolean; thresholdMinutes?: number; watc
     url: "http://localhost:6767/inbox",
     now: () => clock.now(),
   });
-  const fail: { withdraw?: Error; post?: Error; cursor?: Error; send?: Error; append?: Error } = {};
+  const fail: { withdraw?: Error; post?: Error; cursor?: Error; send?: Error; append?: Error; compact?: Error; listCall?: number } = {};
+  /** How many times the store was listed; the call `fail.listCall` names fails. */
+  const lists = { count: 0 };
+  /** When set, what viewOf says of an answered decision's signature, in place of the real passkey check. */
+  const views: { signed?: boolean } = {};
+  const compacts: string[] = [];
   const inboxView = {
     post: (input: unknown, opts: { fresh?: boolean; clerk?: boolean } = {}) => {
       if (fail.post !== undefined) return Promise.reject(fail.post);
       return inbox.post(input, opts);
     },
-    viewOf: inbox.viewOf.bind(inbox),
+    viewOf: async (d: Decision) => {
+      const view = await inbox.viewOf(d);
+      if (views.signed === undefined) return view;
+      return { ...view, settled: d.status === "answered" && views.signed, signature: views.signed ? ({ state: "signed" } as const) : ({ state: "unsigned" } as const) };
+    },
     url: inbox.url,
     store: Object.assign(Object.create(store) as DecisionStore, {
       withdraw: (id: string, reason: string) => (fail.withdraw !== undefined ? Promise.reject(fail.withdraw) : store.withdraw(id, reason)),
+      list: (filter?: Parameters<DecisionStore["list"]>[0]) => (++lists.count === fail.listCall ? Promise.reject(new Error("disk\n  gone")) : store.list(filter)),
     }),
   };
   const appended: string[] = [];
@@ -221,7 +237,15 @@ async function world(options: { inbox?: boolean; thresholdMinutes?: number; watc
   const sent: Array<{ name: string; text: string }> = [];
   /** Screens returned by the next readScreen calls, before `screens`: the recheck before a send reads one. */
   const nextScreens: Array<string | undefined> = [];
+  /** The restarts asked of the sessions service, and what the next ones answer. */
+  const restarts: Array<{ name: string; startedAt: string; expectRunAt: number; start: ResumeStart }> = [];
+  const restartWith: { outcome: ResumeOutcome | Error } = { outcome: { kind: "started", startedAt: "2026-12-10T12:00:00.000Z" } };
+  const resumeStarts: string[] = [];
+  const resumeStartWith: { result: { fail: string } | { start: ResumeStart } } = {
+    result: { start: { runtime: "claude-code", argv: ["claude", "--resume", "11111111-1111-4111-8111-111111111111"], cwd: "/w", env: { A: "1" }, prompt: "restore prompt" } },
+  };
   const deps = (dryRun = false): ClerkDeps => ({
+      budgetGuardPercent: 20,
       tracks: {
         read: async (ref) => {
           if (track.fail) throw new Error("GitHub is down");
@@ -254,7 +278,27 @@ async function world(options: { inbox?: boolean; thresholdMinutes?: number; watc
           sent.push({ name, text });
           return {} as never;
         },
+        compact: async (name: string) => {
+          if (fail.compact !== undefined) throw fail.compact;
+          compacts.push(name);
+          return {} as never;
+        },
+        restart: async (name: string, startedAt: string, expectRunAt: number, start: ResumeStart) => {
+          restarts.push({ name, startedAt, expectRunAt, start });
+          if (restartWith.outcome instanceof Error) throw restartWith.outcome;
+          return restartWith.outcome;
+        },
       },
+      ...(options.restorer === false
+        ? {}
+        : {
+            restorer: {
+              resumeStart: async (record: SessionRecord) => {
+                resumeStarts.push(record.name);
+                return resumeStartWith.result;
+              },
+            },
+          }),
       events: {
         append: async (ref, list) => {
           if (fail.append !== undefined) throw fail.append;
@@ -300,13 +344,20 @@ async function world(options: { inbox?: boolean; thresholdMinutes?: number; watc
     screens,
     linked,
     fail,
+    views,
+    lists,
     store,
     inbox,
     events,
     appended,
     screenReads,
     sent,
+    compacts,
     nextScreens,
+    restarts,
+    restartWith,
+    resumeStarts,
+    resumeStartWith,
     dir,
     setSwitches: (next: Partial<TrackSwitches>) => {
       switches = { ...switches, ...next };
@@ -356,7 +407,7 @@ describe("stall watchdog in the clerk run", () => {
       state: "idle",
       since: w.t0 - 5 * MIN,
       at: w.t0 + M,
-      text: `${WORKER} stopped at the Claude usage limit, first seen 15 min ago; once it resets, open its terminal and tell it to carry on`,
+      text: `${WORKER} stopped at the Claude Code usage limit, first seen 15 min ago; once it resets, open its terminal and tell it to carry on`,
     });
     expect(report.actions).toContain(`raise ${WORKER} (usage-limit) to Needs you`);
     // The session watch's own item for that worker is replaced.
@@ -436,6 +487,7 @@ describe("stall watchdog in the clerk run", () => {
     w.linked.set(2, [pull(9)]);
     w.worker({ state: "idle", since: w.t0 - MIN }, "all done");
     await w.run();
+    await nudged(w, w.t0 - MIN);
     w.at(2 * M + MIN);
     await w.run();
     const s = await w.state();
@@ -698,7 +750,16 @@ async function reviewWorld(options: Parameters<typeof world>[0] = {}) {
   w.linked.set(2, [pull(9)]);
   w.worker({ state: "idle", since: w.t0 - MIN }, "all done");
   await w.run();
+  // These tests are about the watchdog's own message: the clerk's one nudge for this idle spell is taken as sent (test/pipeline.test.ts, "clerk: carry-on lines and the nudge", covers it).
+  await nudged(w, w.t0 - MIN);
   return w;
+}
+
+/** Marks the clerk's nudge for the worker's idle spell from `since` as sent, so the watchdog's own fixes show alone. */
+async function nudged(w: World, since: number) {
+  const s = await w.state();
+  s.sent[`nudge:${WORKER}:${since}`] = w.clock.now();
+  await new ClerkStateStore(join(w.dir, "clerk.json")).write(s, w.clock.now());
 }
 
 const stallEvents = async (w: World) => (await w.events.read(parseTicketRef(TRACK))).filter((e) => e.type === "stall");
@@ -728,6 +789,22 @@ async function seedFixes(w: World, fixes: Array<Partial<StallFix>>) {
 }
 
 describe("stall watchdog automatic fixes", () => {
+  it("sends no review-finding message in a run where the clerk nudged the worker, and sends it on the next", async () => {
+    const w = await world();
+    w.track.tickets = [ticket(2, "review")];
+    w.linked.set(2, [pull(9)]);
+    w.worker({ state: "idle", since: w.t0 - MIN }, "all done");
+    await w.run();
+    w.at(M);
+    await w.run();
+    expect(w.sent.map((m) => m.text.slice(0, 40))).toEqual(["Klyro: you have been idle for 16 minutes"]);
+    expect(await stallEvents(w)).toEqual([]);
+    expect((await w.state()).stallFixes).toEqual([]);
+    w.at(M + MIN);
+    await w.run();
+    expect(w.sent.map((m) => m.text)).toEqual([expect.stringContaining("Klyro: you have been idle"), fixMessage(16)]);
+  });
+
   it("messages a worker idle on changes requested at the threshold, not a minute before, tells the manager and logs both", async () => {
     const w = await reviewWorld();
     w.at(M - MIN);
@@ -790,7 +867,8 @@ describe("stall watchdog automatic fixes", () => {
     await w.run();
     w.at(3 * M + 2 * MIN);
     await w.run();
-    expect(w.sent).toHaveLength(1);
+    // The new idle spell gets the clerk's one nudge; the watchdog sends no second message on this head.
+    expect(w.sent.map((m) => m.text.slice(0, 40))).toEqual([fixMessage(15).slice(0, 40), "Klyro: you have been idle for 15 minutes"]);
     expect(await stallEvents(w)).toHaveLength(1);
   });
 
@@ -1147,6 +1225,434 @@ describe("stall watchdog automatic fixes", () => {
   });
 });
 
+const OVERLOAD = "a server error or overload";
+const RUN_AT = Date.UTC(2026, 11, 10, 11, 0, 0);
+
+/** A worker stalled on `error` after `retries` retries, in the run of failures that began at `runAt`. */
+const stalledOn = (since: number, runAt = RUN_AT, failure: Partial<NonNullable<SessionActivity["failure"]>> = {}): SessionActivity => ({
+  state: "stalled",
+  since,
+  failure: { retries: 3, runAt, ownerOnly: false, error: "overloaded", ...failure },
+});
+
+const restartedEscalation = (n: number) =>
+  `${WORKER} stalled on ${OVERLOAD} after its automatic retries, and Klyro has restarted it ${n} time(s) in the last 7 days; open its terminal to look, then tell it what to do next`;
+const couldNotEscalation = `${WORKER} stalled on ${OVERLOAD} after its automatic retries, and Klyro could not restart it; open its terminal to look, then tell it what to do next`;
+
+/** A clerk with a worker stalled on `overloaded` after its 3 retries, first seen at t0. */
+async function apiWorld(options: Parameters<typeof world>[0] = {}, failure: Partial<NonNullable<SessionActivity["failure"]>> = {}) {
+  const w = await world(options);
+  w.worker(stalledOn(w.t0 - MIN, RUN_AT, failure), "API Error: 529");
+  await w.run();
+  return w;
+}
+
+const restartFix = (w: { t0: number }, at: number, outcome: StallFix["outcome"], runAt = RUN_AT): StallFix => ({
+  at: w.t0 + at,
+  session: WORKER,
+  track: TRACK,
+  ticket: "o/r#2",
+  head: String(runAt),
+  cause: "api-error",
+  action: "restart",
+  what: `restarted ${WORKER} with its conversation after ${OVERLOAD}`,
+  outcome,
+  ...(outcome === "not-cleared" ? { outcomeAt: w.t0 + at } : {}),
+});
+
+describe("stall watchdog restart of a worker stalled on an API error", () => {
+  it("gives the restart prompt in fixed words", () => {
+    expect(restartPrompt("overloaded")).toBe(
+      "Klyro: your last turn ended on a server error or overload, and 3 automatic retries did not get past it, so Klyro restarted this session with its conversation. Processes you started before are gone. Check your branch, your pull request and its checks, then carry on where you stopped, and check what already ran before you repeat it.",
+    );
+  });
+
+  it("restarts at the threshold, not a minute before, with the record's startedAt and the restart prompt, and logs it", async () => {
+    const w = await apiWorld();
+    w.at(M - MIN);
+    await w.run();
+    expect(w.restarts).toEqual([]);
+    expect(w.resumeStarts).toEqual([]);
+    expect((await w.state()).stallFixes).toEqual([]);
+    w.at(M);
+    const report = await w.run();
+    expect(w.resumeStarts).toEqual([WORKER]);
+    expect(w.restarts).toEqual([
+      {
+        name: WORKER,
+        startedAt: new Date(w.t0 - 60 * MIN).toISOString(),
+        expectRunAt: RUN_AT,
+        start: { runtime: "claude-code", argv: ["claude", "--resume", "11111111-1111-4111-8111-111111111111"], cwd: "/w", env: { A: "1" }, prompt: restartPrompt("overloaded") },
+      },
+    ]);
+    const s = await w.state();
+    expect(s.stallFixes).toEqual([restartFix(w, M, "pending")]);
+    expect(s.stallFixes[0]?.pr).toBeUndefined();
+    expect(s.watchdog[`session:${WORKER}`]).toMatchObject({ cause: "api-error", head: String(RUN_AT), lastFixAt: w.t0 + M });
+    expect(report.actions).toContain(`restart ${WORKER} with its conversation (${OVERLOAD})`);
+  });
+
+  it.each([
+    ["2 retries", { state: "stalled", since: 0, failure: { retries: 2, runAt: RUN_AT, ownerOnly: false, error: "overloaded" } }],
+    ["a not-retried error", { state: "stalled", since: 0, failure: { retries: 3, runAt: RUN_AT, ownerOnly: false, error: "invalid_request" } }],
+    ["a missing error", { state: "stalled", since: 0, failure: { retries: 3, runAt: RUN_AT, ownerOnly: false } }],
+  ] as Array<[string, SessionActivity]>)("restarts nothing for %s", async (_name, activity) => {
+    const w = await world();
+    w.worker({ ...activity, since: w.t0 - MIN }, "API Error");
+    await w.run();
+    w.at(M + MIN);
+    await w.run();
+    expect(w.resumeStarts).toEqual([]);
+    expect(w.restarts).toEqual([]);
+    expect((await w.state()).stallFixes).toEqual([]);
+  });
+
+  it("restarts nothing for an owner-only error or a manager", async () => {
+    const owner = await world();
+    owner.worker(stalledOn(owner.t0 - MIN, RUN_AT, { error: "billing_error", ownerOnly: true }), "API Error");
+    await owner.run();
+    owner.at(M + MIN);
+    await owner.run();
+    expect(owner.restarts).toEqual([]);
+    const manager = await world();
+    await manager.events.append(parseTicketRef(TRACK), [{ type: "pr-opened", ticket: "o/r#2", detail: "x" }]);
+    manager.manager(stalledOn(manager.t0 - MIN), "API Error");
+    await manager.run();
+    manager.at(M + MIN);
+    await manager.run();
+    expect(manager.resumeStarts).toEqual([]);
+    expect(manager.restarts).toEqual([]);
+  });
+
+  it("raises instead of a second restart in the same run of failures, once, and keeps the item", async () => {
+    const w = await apiWorld();
+    w.at(M);
+    await w.run();
+    w.setActivity(WORKER, { state: "working", since: w.t0 + M + MIN });
+    w.at(M + MIN);
+    await w.run();
+    expect((await w.state()).stallFixes).toEqual([{ ...restartFix(w, M, "pending"), outcome: "cleared", outcomeAt: w.t0 + M + MIN }]);
+    w.setActivity(WORKER, stalledOn(w.t0 + M + 2 * MIN));
+    w.at(M + 2 * MIN);
+    await w.run();
+    w.at(2 * M + 2 * MIN);
+    const report = await w.run();
+    expect(w.restarts).toHaveLength(1);
+    const s = await w.state();
+    expect(s.stallFixes).toEqual([
+      { ...restartFix(w, M, "pending"), outcome: "not-cleared", outcomeAt: w.t0 + 2 * M + 2 * MIN },
+      {
+        at: w.t0 + 2 * M + 2 * MIN,
+        session: WORKER,
+        track: TRACK,
+        ticket: "o/r#2",
+        head: String(RUN_AT),
+        cause: "api-error",
+        action: "raise",
+        what: `raised ${WORKER} to Needs you after 1 restart(s)`,
+        outcome: "raised",
+        count: 1,
+      },
+    ]);
+    expect(s.escalated[`stall:api-error:${WORKER}`]?.text).toBe(restartedEscalation(1));
+    expect(report.actions).toContain(`raise ${WORKER} (api-error) to Needs you after 1 restart(s)`);
+    w.at(2 * M + 3 * MIN);
+    const later = await w.run();
+    expect(w.restarts).toHaveLength(1);
+    expect(w.resumeStarts).toHaveLength(1);
+    expect((await w.state()).escalated[`stall:api-error:${WORKER}`]?.text).toBe(restartedEscalation(1));
+    expect(later.actions.filter((a) => a.startsWith(`raise ${WORKER}`))).toEqual([]);
+    expect((await w.state()).stallFixes).toHaveLength(2);
+  });
+
+  it("stops after stopAfter restarts on separate runs of failures", async () => {
+    const w = await apiWorld({ watchdog: { stopAfter: 2, capPerHour: 6 } });
+    w.at(M);
+    await w.run();
+    w.setActivity(WORKER, { state: "working", since: w.t0 + M + MIN });
+    w.at(M + MIN);
+    await w.run();
+    const second = RUN_AT + 40 * MIN;
+    w.setActivity(WORKER, stalledOn(w.t0 + M + 2 * MIN, second));
+    w.at(M + 2 * MIN);
+    await w.run();
+    w.at(2 * M + 2 * MIN);
+    await w.run();
+    expect(w.restarts.map((r) => r.expectRunAt)).toEqual([RUN_AT, second]);
+    w.setActivity(WORKER, { state: "working", since: w.t0 + 2 * M + 3 * MIN });
+    w.at(2 * M + 3 * MIN);
+    await w.run();
+    expect((await w.state()).stallFixes.map((f) => f.outcome)).toEqual(["cleared", "cleared"]);
+    const third = second + 40 * MIN;
+    w.setActivity(WORKER, stalledOn(w.t0 + 2 * M + 4 * MIN, third));
+    w.at(2 * M + 4 * MIN);
+    await w.run();
+    w.at(3 * M + 4 * MIN);
+    await w.run();
+    expect(w.restarts).toHaveLength(2);
+    const s = await w.state();
+    expect(s.stallFixes.at(-1)).toMatchObject({ action: "raise", count: 2, head: String(third) });
+    expect(s.escalated[`stall:api-error:${WORKER}`]?.text).toBe(restartedEscalation(2));
+  });
+
+  it.each([
+    [1, 1],
+    [2, 2],
+  ])("with capPerHour %i, a second run of failures 30 minutes after a restart gets %i restart(s) in all", async (capPerHour, expected) => {
+    const w = await apiWorld({ watchdog: { capPerHour } });
+    w.at(M);
+    await w.run();
+    w.setActivity(WORKER, { state: "working", since: w.t0 + M + MIN });
+    w.at(M + MIN);
+    await w.run();
+    w.setActivity(WORKER, stalledOn(w.t0 + 2 * M, RUN_AT + 45 * MIN));
+    w.at(2 * M);
+    await w.run();
+    w.at(3 * M);
+    await w.run();
+    expect(w.restarts).toHaveLength(expected);
+  });
+
+  it("counts a message to the same session within the hour toward the cap", async () => {
+    const w = await apiWorld();
+    const state = await w.state();
+    state.stallFixes.push({ ...restartFix(w, 0, "pending"), cause: "review-finding", action: "message", what: "sent", head: "c".repeat(40), outcome: "cleared" });
+    await new ClerkStateStore(join(w.dir, "clerk.json")).write(state, w.t0);
+    w.at(M);
+    await w.run();
+    expect(w.restarts).toEqual([]);
+  });
+
+  it("restarts nothing with autoFix off or with no restorer", async () => {
+    for (const w of [await apiWorld({ watchdog: { autoFix: false } }), await apiWorld({ restorer: false })]) {
+      w.at(M);
+      await w.run();
+      expect(w.resumeStarts).toEqual([]);
+      expect(w.restarts).toEqual([]);
+      expect((await w.state()).stallFixes).toEqual([]);
+    }
+  });
+
+  it("raises when the restart command cannot be built, and builds it no more", async () => {
+    const w = await apiWorld();
+    w.resumeStartWith.result = { fail: "its worktree is gone" };
+    w.at(M);
+    const report = await w.run();
+    expect(w.restarts).toEqual([]);
+    expect(report.notes).toContain(`${WORKER}: Klyro could not restart it (its worktree is gone)`);
+    const s = await w.state();
+    expect(s.stallFixes).toEqual([
+      {
+        at: w.t0 + M,
+        session: WORKER,
+        track: TRACK,
+        ticket: "o/r#2",
+        head: String(RUN_AT),
+        cause: "api-error",
+        action: "raise",
+        what: `raised ${WORKER} to Needs you: Klyro could not restart it`,
+        outcome: "raised",
+      },
+    ]);
+    expect(s.escalated[`stall:api-error:${WORKER}`]?.text).toBe(couldNotEscalation);
+    expect(report.actions).toContain(`raise ${WORKER} (api-error) to Needs you: Klyro could not restart it`);
+    w.at(M + MIN);
+    await w.run();
+    expect(w.resumeStarts).toHaveLength(1);
+    expect((await w.state()).escalated[`stall:api-error:${WORKER}`]?.text).toBe(couldNotEscalation);
+  });
+
+  it("notes a held sessions lock, logs nothing, and restarts on the next run", async () => {
+    const w = await apiWorld();
+    w.restartWith.outcome = new LockTimeoutError("sessions.lock", "pid 1");
+    w.at(M);
+    const report = await w.run();
+    expect(report.notes).toContain(`${WORKER}: the sessions lock is held; the restart is tried again next run`);
+    expect((await w.state()).stallFixes).toEqual([]);
+    w.restartWith.outcome = { kind: "started", startedAt: "2026-12-10T12:20:00.000Z" };
+    w.at(M + MIN);
+    await w.run();
+    expect(w.restarts).toHaveLength(2);
+    expect((await w.state()).stallFixes).toEqual([restartFix(w, M + MIN, "pending")]);
+  });
+
+  it.each([
+    [{ kind: "not-gone" } as ResumeOutcome, `${WORKER}: it was stopped or started again meanwhile; not restarted`],
+    [{ kind: "not-stalled" } as ResumeOutcome, `${WORKER}: it is no longer stalled on that run of failures; not restarted`],
+  ])("notes %o and logs and raises nothing", async (outcome, note) => {
+    const w = await apiWorld();
+    w.restartWith.outcome = outcome;
+    w.at(M);
+    const report = await w.run();
+    expect(report.notes).toContain(note);
+    const s = await w.state();
+    expect(s.stallFixes).toEqual([]);
+    expect(s.escalated[`stall:api-error:${WORKER}`]).toBeUndefined();
+  });
+
+  it("raises on kill-failed with no restart entry", async () => {
+    const w = await apiWorld();
+    w.restartWith.outcome = { kind: "kill-failed", message: "tmux still lists it 5 s after the kill" };
+    w.at(M);
+    const report = await w.run();
+    expect(report.notes).toContain(`${WORKER}: Klyro could not stop it to restart it (tmux still lists it 5 s after the kill)`);
+    const s = await w.state();
+    expect(s.stallFixes.map((f) => [f.action, f.outcome])).toEqual([["raise", "raised"]]);
+    expect(s.escalated[`stall:api-error:${WORKER}`]?.text).toBe(couldNotEscalation);
+  });
+
+  it.each([
+    ["tmux-failed", { kind: "tmux-failed", message: "no server" } as ResumeOutcome, `${WORKER}: tmux could not start it again (no server)`],
+    ["a thrown error", new Error("EPERM: sessions.lock"), `${WORKER}: Klyro could not restart it (EPERM: sessions.lock)`],
+  ])("logs a not-cleared restart and raises on %s", async (_name, outcome, note) => {
+    const w = await apiWorld();
+    w.restartWith.outcome = outcome;
+    w.at(M);
+    const report = await w.run();
+    expect(report.notes).toContain(note);
+    const s = await w.state();
+    expect(s.stallFixes[0]).toEqual(restartFix(w, M, "not-cleared"));
+    expect(s.stallFixes[1]).toMatchObject({ action: "raise", outcome: "raised" });
+    expect(s.stallFixes[1]?.count).toBeUndefined();
+    expect(s.escalated[`stall:api-error:${WORKER}`]?.text).toBe(couldNotEscalation);
+  });
+
+  it("after tmux-failed and a restore, raises with 1 restart when the same run of failures stalls again", async () => {
+    const w = await apiWorld();
+    w.restartWith.outcome = { kind: "tmux-failed", message: "no server" };
+    w.at(M);
+    await w.run();
+    // Gone: the raise ends. Then the restore brings it back and it works.
+    const view = w.sessions[0]!;
+    w.sessions.splice(0, 1);
+    w.at(M + MIN);
+    await w.run();
+    w.sessions.push({ ...view, activity: { state: "working", since: w.t0 + M + 2 * MIN } });
+    w.at(M + 2 * MIN);
+    await w.run();
+    expect((await w.state()).stallFixes.map((f) => f.outcome)).toEqual(["not-cleared", "ended"]);
+    w.setActivity(WORKER, stalledOn(w.t0 + M + 3 * MIN));
+    w.at(M + 3 * MIN);
+    await w.run();
+    w.restartWith.outcome = { kind: "started", startedAt: "2026-12-10T13:00:00.000Z" };
+    w.at(2 * M + 3 * MIN);
+    await w.run();
+    expect(w.restarts).toHaveLength(1);
+    expect((await w.state()).escalated[`stall:api-error:${WORKER}`]?.text).toBe(restartedEscalation(1));
+  });
+
+  it("goes on as started on record-failed, with a note", async () => {
+    const w = await apiWorld();
+    w.restartWith.outcome = { kind: "record-failed", message: "disk full" };
+    w.at(M);
+    const report = await w.run();
+    expect(report.notes).toContain(`${WORKER}: restarted, but its record was not updated (disk full)`);
+    expect((await w.state()).stallFixes).toEqual([restartFix(w, M, "pending")]);
+    expect(report.actions).toContain(`restart ${WORKER} with its conversation (${OVERLOAD})`);
+  });
+
+  it("restarts nothing when the screen read again shows a typed line, and raises the unsent-prompt text", async () => {
+    const w = await apiWorld();
+    // The classification reads it first, then the recheck before the restart.
+    w.nextScreens.push("API Error: 529", boxed(["> wait, do this"]));
+    w.at(M);
+    await w.run();
+    expect(w.resumeStarts).toEqual([]);
+    expect(w.restarts).toEqual([]);
+    const s = await w.state();
+    expect(s.escalated[`stall:api-error:${WORKER}`]?.text).toBe(
+      `${WORKER} has had a line typed in its prompt and not sent for 15 min; open its terminal and send or clear it`,
+    );
+    expect(s.stallFixes).toEqual([]);
+  });
+
+  it("reads the screen again with its styles, so a dim suggestion does not stop the restart", async () => {
+    const w = await apiWorld();
+    w.nextScreens.push("API Error: 529", DIM_SCREEN);
+    const calls: unknown[] = [];
+    const deps = w.deps();
+    const read = deps.sessions.readScreen.bind(deps.sessions);
+    w.at(M);
+    await new Clerk({ ...deps, sessions: { ...deps.sessions, readScreen: async (name, options) => (calls.push(options), read(name, options)) } }).run();
+    expect(calls).toEqual([{ styles: true }, { styles: true }]);
+    expect(w.restarts).toHaveLength(1);
+  });
+
+  it("restarts nothing and notes it when the screen read again is undefined", async () => {
+    const w = await apiWorld();
+    w.screens.delete(WORKER);
+    w.at(M);
+    const report = await w.run();
+    expect(w.restarts).toEqual([]);
+    expect(report.notes).toContain(`${WORKER}: its screen could not be read; not restarted`);
+  });
+
+  it("in a dry run, builds and restarts nothing and logs nothing", async () => {
+    const w = await apiWorld();
+    w.at(M);
+    const report = await w.run(true);
+    expect(w.resumeStarts).toEqual([]);
+    expect(w.restarts).toEqual([]);
+    expect((await w.state()).stallFixes).toEqual([]);
+    expect(report.actions).toContain(`would restart ${WORKER} with its conversation (${OVERLOAD})`);
+  });
+
+  it("settles a pending restart: ended when the session is gone, cleared with no failure or another run", async () => {
+    const gone = await apiWorld();
+    gone.at(M);
+    await gone.run();
+    gone.sessions.splice(0, 1);
+    gone.at(M + MIN);
+    await gone.run();
+    expect((await gone.state()).stallFixes[0]).toMatchObject({ outcome: "ended", outcomeAt: gone.t0 + M + MIN });
+    const idle = await apiWorld();
+    idle.at(M);
+    await idle.run();
+    idle.setActivity(WORKER, { state: "idle", since: idle.t0 + M });
+    idle.at(M + MIN);
+    await idle.run();
+    expect((await idle.state()).stallFixes[0]).toMatchObject({ outcome: "cleared" });
+    const other = await apiWorld();
+    other.at(M);
+    await other.run();
+    other.setActivity(WORKER, stalledOn(other.t0 + M, RUN_AT + 40 * MIN));
+    other.at(M + MIN);
+    await other.run();
+    expect((await other.state()).stallFixes[0]).toMatchObject({ outcome: "cleared" });
+    // A live session with no activity record this run leaves it as it is.
+    const unread = await apiWorld();
+    unread.at(M);
+    await unread.run();
+    const { activity: _a, ...bare } = unread.sessions[0]!;
+    unread.sessions[0] = bare;
+    unread.at(M + MIN);
+    await unread.run();
+    expect((await unread.state()).stallFixes).toEqual([restartFix(unread, M, "pending")]);
+    // A raise clears by the same rules.
+    const raised = await apiWorld();
+    raised.resumeStartWith.result = { fail: "its worktree is gone" };
+    raised.at(M);
+    await raised.run();
+    raised.setActivity(WORKER, { state: "working", since: raised.t0 + M });
+    raised.at(M + MIN);
+    await raised.run();
+    expect((await raised.state()).stallFixes[0]).toMatchObject({ action: "raise", outcome: "cleared" });
+  });
+
+  it("reads and writes back a clerk.json holding a restart entry", async () => {
+    const w = await apiWorld();
+    w.at(M);
+    await w.run();
+    const file = join(w.dir, "clerk.json");
+    const before = JSON.parse(await readFile(file, "utf8")) as { stallFixes: unknown[] };
+    const store = new ClerkStateStore(file);
+    const read = await store.read();
+    expect(read.stallFixes).toEqual(before.stallFixes);
+    await store.write(read, w.t0 + M);
+    expect((await store.read()).stallFixes).toEqual(before.stallFixes);
+  });
+});
+
 describe("ready-short decision", () => {
   /** A track with nothing startable and `o/r#3` new, and an idle manager with nothing waiting. */
   async function short(options: { inbox?: boolean } = {}) {
@@ -1361,7 +1867,7 @@ describe("watchdog settings, inbox guard and doctor check", () => {
     expect(section.length).toBeGreaterThan(100);
     for (const cause of STALL_CAUSES) expect(section).toContain(`\`${cause}\``);
     for (const key of ["stallFixes", "autoFix", "capPerHour", "stopAfter"]) expect(section).toContain(key);
-    for (const text of ["MANAGER_EVENT_GRACE_MS", "capture-pane -e", "dim suggestion text", "`<session>: <role> on <ticket or track>, stalled <m> min, no known cause`"]) {
+    for (const text of ["MANAGER_EVENT_GRACE_MS", "capture-pane -e", "suggestion text drawn dim (SGR 2) or in the prompt suggestion's grey (palette 240)", "`<session>: <role> on <ticket or track>, stalled <m> min, no known cause`"]) {
       expect(section).toContain(text);
     }
     expect(section).not.toContain("prompt line hidden");
@@ -1453,6 +1959,16 @@ describe("stall watchdog on a real Claude Code screen (#246)", () => {
     expect(classifyStall({ ...input, screen: TYPED_SCREEN })).toEqual({ cause: "unsent-prompt", ownerOnly: true });
   });
 
+  it("does not read Claude Code's suggestion in palette 240 as an unsent prompt, for an idle worker or manager", () => {
+    const idle = act("idle");
+    const worker = { role: "worker" as const, activity: idle, waiting: 0, ticket: { status: "working" as const, closed: false, ciPending: false } };
+    const manager = { role: "manager" as const, activity: idle, waiting: 1 };
+    for (const input of [worker, manager]) {
+      expect(classifyStall({ ...input, screen: GREY_SCREEN })?.cause, input.role).not.toBe("unsent-prompt");
+      expect(classifyStall({ ...input, screen: TYPED_SCREEN })?.cause, input.role).toBe("unsent-prompt");
+    }
+  });
+
   it("reads the screen with its styles", async () => {
     const w = await idleManager(DIM_SCREEN);
     await eventAgo(w, 6 * MIN);
@@ -1532,5 +2048,344 @@ describe("stallLine", () => {
     expect(stallLine({ ...entry, session: "s2", ticket: "o/r#2" }, now)).toBe("s2: worker on o/r#2, stalled 20 min, no known cause");
     expect(stallLine({ ...entry, session: "m" }, now)).toBe("m: manager on o/r#1, stalled 20 min, no known cause");
     expect(stallLine({ ...entry, cause: "api-error", session: "s1", role: "worker", ticket: "o/r#1" }, now)).toBe("s1: worker on o/r#1, stalled 20 min, api-error");
+  });
+});
+
+describe("stall watchdog compaction of an idle worker (#349)", () => {
+  const CONTEXT_LOW = "Context low (3% remaining) - Run /compact to compact & continue";
+  const ASKS = ["working on the ticket", CONTEXT_LOW].join("\n");
+  const compactFix = (w: { t0: number }, at: number, head: string): StallFix => ({
+    at: w.t0 + at,
+    session: WORKER,
+    track: TRACK,
+    ticket: "o/r#2",
+    head,
+    cause: "unclassified",
+    action: "message",
+    what: `typed /compact into ${WORKER}`,
+    outcome: "pending",
+  });
+  const seed = async (w: Awaited<ReturnType<typeof world>>, fix: StallFix) => {
+    const state = await w.state();
+    state.stallFixes.push(fix);
+    await new ClerkStateStore(join(w.dir, "clerk.json")).write(state, w.t0);
+  };
+
+  it("tells a compaction entry from a review message and an api-error restart", () => {
+    expect(isCompaction({ cause: "unclassified", action: "message" })).toBe(true);
+    expect(isCompaction({ cause: "review-finding", action: "message" })).toBe(false);
+    expect(isCompaction({ cause: "api-error", action: "restart" })).toBe(false);
+  });
+
+  it("has only the compaction write an unclassified message entry: one fix log writer, one unclassified entry in it", async () => {
+    const src = join(import.meta.dirname, "..", "src");
+    const files = (await readdir(src, { recursive: true })).filter((f) => f.endsWith(".ts"));
+    const pushes: string[] = [];
+    const unclassified: string[] = [];
+    for (const file of files) {
+      const text = await readFile(join(src, file), "utf8");
+      if (text.includes("stallFixes.push(")) pushes.push(file);
+      // Every fix entry literal names its cause; classifyStall's own return value carries ownerOnly instead of an action.
+      for (const m of text.matchAll(/cause: "unclassified",\s*\n\s*action: "(\w+)"/g)) unclassified.push(`${file}:${m[1]}`);
+    }
+    expect(pushes).toEqual([join("pipeline", "watchdog.ts")]);
+    expect(unclassified).toEqual([`${join("pipeline", "watchdog.ts")}:message`]);
+    const source = await readFile(join(src, "pipeline", "watchdog.ts"), "utf8");
+    const compact = source.slice(source.indexOf("private async compactWorker("), source.indexOf("/** The fix log entries of one session and cause. */"));
+    expect(compact).toMatch(/cause: "unclassified",\s*\n\s*action: "message"/);
+  });
+
+  it("compacts an idle worker whose screen asks, once per idle spell, and logs one fix entry", async () => {
+    const w = await world();
+    const activity = idleAt(w);
+    w.worker(activity, ASKS);
+    await w.run();
+    w.at(M);
+    const report = await w.run();
+    expect(w.compacts).toEqual([WORKER]);
+    expect(report.actions).toContain(`compact ${WORKER}`);
+    const s = await w.state();
+    expect(s.stallFixes).toEqual([{ ...compactFix(w, M, String(activity.since)) }]);
+    // A successful compaction skips the health mark on that run.
+    expect(s.watchdog[`session:${WORKER}`]?.health).toBeUndefined();
+    w.at(M + 20 * MIN);
+    await w.run();
+    expect(w.compacts).toEqual([WORKER]);
+  });
+
+  it("compacts again once the idle spell changed, and settles the first entry as cleared", async () => {
+    const w = await world();
+    w.worker(idleAt(w), ASKS);
+    await w.run();
+    w.at(M);
+    await w.run();
+    const next = { state: "idle" as const, since: w.t0 + M + 5 * MIN };
+    w.setActivity(WORKER, next);
+    w.at(M + 70 * MIN);
+    await w.run();
+    expect(w.compacts).toEqual([WORKER, WORKER]);
+    const fixes = (await w.state()).stallFixes;
+    expect(fixes.map((f) => [f.head, f.outcome])).toEqual([
+      [String(w.t0 - 5 * MIN), "cleared"],
+      [String(next.since), "pending"],
+    ]);
+  });
+
+  it("makes no compact call with autoFix off, and marks the health issue as today", async () => {
+    const w = await world({ watchdog: { autoFix: false } });
+    w.worker(idleAt(w), ASKS);
+    await w.run();
+    w.at(M);
+    await w.run();
+    expect(w.compacts).toEqual([]);
+    expect((await w.state()).watchdog[`session:${WORKER}`]?.health).toEqual({ at: w.t0 + M, state: "idle" });
+  });
+
+  it("with capPerHour 1, a compaction of another spell 10 minutes earlier stops it", async () => {
+    const w = await world({ watchdog: { capPerHour: 1 } });
+    w.worker(idleAt(w), ASKS);
+    await w.run();
+    await seed(w, compactFix(w, M - 10 * MIN, "123"));
+    w.at(M);
+    await w.run();
+    expect(w.compacts).toEqual([]);
+  });
+
+  it("with capPerHour 1, a restart of that session 10 minutes earlier stops it", async () => {
+    const w = await world({ watchdog: { capPerHour: 1 } });
+    w.worker(idleAt(w), ASKS);
+    await w.run();
+    await seed(w, restartFix(w, M - 10 * MIN, "cleared"));
+    w.at(M);
+    await w.run();
+    expect(w.compacts).toEqual([]);
+  });
+
+  it("with capPerHour 1, a compaction of that session 10 minutes earlier stops an api-error restart", async () => {
+    const w = await apiWorld({ watchdog: { capPerHour: 1 } });
+    await seed(w, { ...compactFix(w, M - 10 * MIN, "123"), outcome: "cleared" });
+    w.at(M);
+    await w.run();
+    expect(w.restarts).toEqual([]);
+  });
+
+  it("compacts a worker whose screen is GREY_SCREEN with the context-low line above the box", async () => {
+    const w = await world();
+    w.worker(idleAt(w), `${CONTEXT_LOW}\n${GREY_SCREEN}`);
+    await w.run();
+    w.at(M);
+    await w.run();
+    expect(w.compacts).toEqual([WORKER]);
+  });
+
+  it("compacts a worker already marked as a health issue once its idle spell changes", async () => {
+    const w = await world();
+    w.worker(idleAt(w), "plain output");
+    await w.run();
+    w.at(M);
+    await w.run();
+    expect((await w.state()).watchdog[`session:${WORKER}`]?.health).toBeDefined();
+    w.setActivity(WORKER, { state: "idle", since: w.t0 + M + MIN });
+    w.screens.set(WORKER, ASKS);
+    w.at(M + 2 * MIN);
+    await w.run();
+    expect(w.compacts).toEqual([WORKER]);
+  });
+
+  it("marks the health issue when compact is refused, and notes why", async () => {
+    const w = await world();
+    w.worker(idleAt(w), ASKS);
+    await w.run();
+    w.fail.compact = new Error(`${WORKER} has text typed in its input box; nothing was typed`);
+    w.at(M);
+    const report = await w.run();
+    expect(report.notes.some((n) => n.startsWith(`${WORKER}: not compacted`))).toBe(true);
+    const s = await w.state();
+    expect(s.stallFixes).toEqual([]);
+    expect(s.watchdog[`session:${WORKER}`]?.health).toEqual({ at: w.t0 + M, state: "idle" });
+  });
+
+  it("settles a pending compaction as ended once its session is gone", async () => {
+    const w = await world();
+    w.worker(idleAt(w), ASKS);
+    await w.run();
+    w.at(M);
+    await w.run();
+    w.sessions.splice(0, w.sessions.length);
+    w.at(M + MIN);
+    await w.run();
+    expect((await w.state()).stallFixes.map((f) => f.outcome)).toEqual(["ended"]);
+  });
+
+  it("does not compact a worker whose screen does not ask, and marks it as today", async () => {
+    const w = await world();
+    w.worker(idleAt(w), "plain output");
+    await w.run();
+    w.at(M);
+    await w.run();
+    expect(w.compacts).toEqual([]);
+    expect((await w.state()).watchdog[`session:${WORKER}`]?.health).toEqual({ at: w.t0 + M, state: "idle" });
+  });
+
+  it("does not compact a manager whose screen asks", async () => {
+    const w = await world();
+    w.manager({ state: "idle", since: w.t0 - 5 * MIN }, ASKS);
+    await w.events.append(parseTicketRef(TRACK), [{ type: "ready-low", detail: "x" }]);
+    w.at(10 * MIN);
+    await w.run();
+    w.at(10 * MIN + M);
+    await w.run();
+    expect(w.compacts).toEqual([]);
+  });
+
+  it("lists would compact in a dry run, and compacts and logs nothing", async () => {
+    const w = await world();
+    w.worker(idleAt(w), ASKS);
+    await w.run();
+    w.at(M);
+    const report = await w.run(true);
+    expect(report.actions).toContain(`would compact ${WORKER}`);
+    expect(w.compacts).toEqual([]);
+    expect((await w.state()).stallFixes).toEqual([]);
+  });
+});
+
+describe("stall watchdog with the role's runtime's screen reader", () => {
+  /** Claude Code's reader with some answers fixed, as another runtime's reader could give them. */
+  const stub = (over: Partial<ScreenReader>): ScreenReader => ({ ...CLAUDE_CODE_SCREEN, ...over });
+  const withScreens = (w: World, reader: ScreenReader, runtimeName = "Other AI") => new Clerk({ ...w.deps(), screens: () => ({ reader, runtimeName }) });
+
+  it("names a usage limit by the reader's answer, and the owner text by the runtime's name", async () => {
+    const reader = stub({ usageLimit: () => true });
+    const input: StallInput = { ...base, activity: act("stalled", { failure: { retries: 0, runAt: 1, ownerOnly: false } }), screen: "API Error: 529", reader };
+    expect(classifyStall(input)).toEqual({ cause: "usage-limit", ownerOnly: true });
+    expect(needsYouText("usage-limit", WORKER, 15, "Other AI")).toBe(
+      `${WORKER} stopped at the Other AI usage limit, first seen 15 min ago; once it resets, open its terminal and tell it to carry on`,
+    );
+    const w = await world();
+    w.worker(stalledOn(w.t0 - MIN, RUN_AT), "API Error: 529");
+    await withScreens(w, reader).run();
+    w.at(M);
+    await withScreens(w, reader).run();
+    expect((await w.state()).escalated[`stall:usage-limit:${WORKER}`]?.text).toContain("stopped at the Other AI usage limit");
+  });
+
+  it("sends no review-finding message when the reader sees a typed line on the recheck", async () => {
+    // The classification's screen has no typed line; the recheck's empty box reads as typed to this reader.
+    const reader = stub({ typedText: (screen) => (screen === EMPTY_SCREEN ? "x" : undefined) });
+    const w = await reviewWorld();
+    w.at(M);
+    w.nextScreens.push("all done", EMPTY_SCREEN);
+    const report = await withScreens(w, reader).run();
+    expect(w.sent).toEqual([]);
+    expect(report.notes).toContain(`${WORKER}: its screen could not be read or shows a typed line; no message sent`);
+  });
+
+  it("restarts nothing when the reader always sees a typed line", async () => {
+    const reader = stub({ typedText: () => "x" });
+    const w = await apiWorld();
+    w.nextScreens.push("API Error: 529", EMPTY_SCREEN);
+    w.at(M);
+    await withScreens(w, reader).run();
+    expect(w.resumeStarts).toEqual([]);
+    expect(w.restarts).toEqual([]);
+    expect((await w.state()).escalated[`stall:api-error:${WORKER}`]?.text).toBe(
+      `${WORKER} has had a line typed in its prompt and not sent for 15 min; open its terminal and send or clear it`,
+    );
+  });
+
+  it("does not compact a worker whose screen asks when the reader sees no compaction ask", async () => {
+    const reader = stub({ compactAsk: () => false });
+    const w = await world();
+    w.worker(idleAt(w), "Context low (3% remaining) - Run /compact to compact & continue\nuntil auto-compact");
+    await withScreens(w, reader).run();
+    w.at(M);
+    await withScreens(w, reader).run();
+    expect(w.compacts).toEqual([]);
+  });
+});
+
+describe("stall watchdog and held-finding questions (#247)", () => {
+  const FINDING: HeldFinding = {
+    id: "2t2aze85fi6kj",
+    threadId: "PRRT_1",
+    mention: "@klyro-worker-bee",
+    severity: "medium",
+    path: "src/a.ts",
+    line: 3,
+    title: "A title",
+    reason: "Out of scope: see ## Out of scope",
+    contestBy: "owner",
+    contestedAt: "2026-12-10T12:00:00Z",
+  };
+  /** Posts the clerk's held-finding question for the PR at `head`, straight to the store. */
+  const ask = async (w: World, head = HEAD) => {
+    const posted = await w.store.post(findingQuestion(TRACK, "o/r#2", { ref: parseChangeRef("o/r#9"), url: "https://github.com/o/r/pull/9", headSha: head }, FINDING));
+    return posted.decision.posted.id;
+  };
+
+  it("sends no review-finding message and no stall event while a question for the PR's head is open", async () => {
+    const w = await reviewWorld();
+    await ask(w);
+    w.at(M);
+    await w.run();
+    expect(w.sent).toEqual([]);
+    expect(await stallEvents(w)).toEqual([]);
+    expect((await w.state()).watchdog[`session:${WORKER}`]).toBeUndefined();
+  });
+
+  it("sends today's message when the question was acted on, or is tagged for an older head", async () => {
+    const acted = await reviewWorld();
+    const id = await ask(acted);
+    await acted.store.answer(id, { chosen: "fix", by: "page" });
+    await acted.store.acted(id, "fix");
+    acted.views.signed = true;
+    acted.at(M);
+    await acted.run();
+    expect(acted.sent).toEqual([{ name: WORKER, text: fixMessage(15) }]);
+    expect(await stallEvents(acted)).toHaveLength(1);
+
+    const old = await reviewWorld();
+    await ask(old, "d".repeat(40));
+    old.at(M);
+    await old.run();
+    expect(old.sent).toEqual([{ name: WORKER, text: fixMessage(15) }]);
+    expect(await stallEvents(old)).toHaveLength(1);
+  });
+
+  it("stays quiet on an answer signed and not acted on, and not on one that is not signed", async () => {
+    const signed = await reviewWorld();
+    const id = await ask(signed);
+    await signed.store.answer(id, { chosen: "accept", by: "page" });
+    signed.views.signed = true;
+    signed.at(M);
+    await signed.run();
+    expect(signed.sent).toEqual([]);
+    expect(await stallEvents(signed)).toEqual([]);
+    expect((await signed.state()).watchdog[`session:${WORKER}`]).toBeUndefined();
+
+    const unsigned = await reviewWorld();
+    const other = await ask(unsigned);
+    await unsigned.store.answer(other, { chosen: "accept", by: "page" });
+    unsigned.views.signed = false;
+    unsigned.at(M);
+    await unsigned.run();
+    expect(unsigned.sent).toEqual([{ name: WORKER, text: fixMessage(15) }]);
+    expect(await stallEvents(unsigned)).toHaveLength(1);
+  });
+
+  it("goes on as today, with a note, when the questions cannot be read", async () => {
+    const w = await reviewWorld();
+    // The watchdog lists the store last in a run: count one run's calls, then fail only the next run's last one.
+    w.at(M - MIN);
+    const before = w.lists.count;
+    await w.run();
+    w.fail.listCall = w.lists.count + (w.lists.count - before);
+    await ask(w);
+    w.at(M);
+    const report = await w.run();
+    expect(w.sent).toEqual([{ name: WORKER, text: fixMessage(15) }]);
+    expect(await stallEvents(w)).toHaveLength(1);
+    expect(report.notes).toContain(`${WORKER}: held-finding questions could not be read (disk gone)`); // one line, as errorReason gives it
   });
 });

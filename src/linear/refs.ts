@@ -1,47 +1,50 @@
 import type { RefCodec, TicketRef } from "../refs.js";
-import { parseRepoName } from "../github/refs.js";
+import { githubRefs, parseRepoName, TicketRefError } from "../github/refs.js";
 
 export interface Mapping { workspace: string; prefix: string; team: string; repo: string }
-export let mapping: Mapping | undefined;
-export function configureLinear(value: Mapping) {
-  if (!/^[a-z0-9-]+$/.test(value.workspace) || !/^[A-Z][A-Z0-9]*$/.test(value.prefix) ||
-      !/^[\da-f-]{36}$/i.test(value.team)) throw new Error("Invalid linear.json mapping");
-  mapping = { ...value, repo: parseRepoName(value.repo) };
-}
-export function binding() {
-  if (!mapping) throw new Error("Configure linear.json before using Linear");
-  return mapping;
-}
-function prefix() { return "https://linear.app/" + binding().workspace + "/issue/"; }
 
-export function linearRef(text: string): TicketRef {
-  const value = text.trim();
-  const id = (value.startsWith(prefix()) ? value.slice(prefix().length).split(/[/?#]/)[0] : value)?.toUpperCase();
-  if (!id || !/^[A-Z][A-Z0-9]*-[1-9]\d*$/.test(id) || !id.startsWith(binding().prefix + "-") ||
-      !Number.isSafeInteger(Number(id.split("-")[1]))) throw new Error("Expected an issue from the configured Linear team");
-  return { kind: "ticket", provider: "linear", key: id };
+// Persist the workspace and repository with the issue. Ref parsing is pure,
+// including in processes that have no Linear credentials or configuration.
+function parts(key: string) {
+  const match = /^linear:([a-z0-9-]+):([^:]+):([A-Z][A-Z0-9]*-([1-9]\d*))$/.exec(key);
+  if (!match || !Number.isSafeInteger(Number(match[4]))) throw new TicketRefError(key);
+  const repo = parseRepoName(match[2]!);
+  return { workspace: match[1]!, repo, id: match[3]!, number: Number(match[4]) };
 }
 
-export function isLinear(text: string): boolean {
-  return !!mapping && (text.trim().startsWith(prefix()) || (text.trim().toUpperCase().startsWith(mapping.prefix + "-") && !text.includes("/")));
+export function linearRef(mapping: Mapping, id: string): TicketRef {
+  if (!id.startsWith(mapping.prefix + "-")) throw new TicketRefError(id);
+  const key = linearRefs.parseTicket(`linear:${mapping.workspace}:${mapping.repo}:${id}`);
+  return { kind: "ticket", provider: "linear", key };
 }
 
 function noChange(): never { throw new Error("Linear does not host pull requests"); }
 
 export const linearRefs: RefCodec = {
-  parseTicket: text => linearRef(text).key,
+  parseTicket(key) {
+    const { workspace, repo, id } = parts(key);
+    return `linear:${workspace}:${repo}:${id}`;
+  },
   parseChange: noChange,
   identity: key => key.toLowerCase(),
-  repo: () => binding().repo,
-  repoKey: () => binding().repo,
-  shortId: key => key,
-  compare: (a, b) => Number(a.split("-")[1]) - Number(b.split("-")[1]),
-  pathSegments: key => [...binding().repo.split("/"), key],
-  fromPathSegments(parts) {
-    if (!mapping || parts.length !== 3 || parts.slice(0, 2).join("/") !== mapping.repo) return undefined;
-    try { return linearRef(parts[2] ?? "").key; } catch { return undefined; }
+  repo: key => parts(key).repo,
+  repoKey: key => parts(key).repo,
+  shortId: key => parts(key).id,
+  compare: (a, b) => parts(a).number - parts(b).number || a.localeCompare(b),
+  pathSegments(key) {
+    const { repo, workspace, id } = parts(key);
+    return [...repo.split("/"), workspace, id];
   },
-  ticketUrl: key => prefix() + key,
+  fromPathSegments(segments) {
+    if (segments.length !== 4 || segments.some(s => s.includes("/") || s.includes(":"))) return undefined;
+    const [owner, repo, workspace, id] = segments;
+    try { return linearRefs.parseTicket(`linear:${workspace}:${owner}/${repo}:${id}`); } catch { return undefined; }
+  },
+  ticketUrl(key) {
+    const { workspace, id } = parts(key);
+    return `https://linear.app/${workspace}/issue/${id}`;
+  },
   changeUrl: noChange,
-  changesUrl: (_, branch) => "https://github.com/" + binding().repo + "/pulls?q=" + encodeURIComponent("head:" + branch),
+  runUrl: () => undefined,
+  hostRunUrl: githubRefs.hostRunUrl,
 };

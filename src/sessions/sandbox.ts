@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { repoAccess } from "../codehost/access.js";
 import type { Runner } from "../exec.js";
 import type { RemoteControl } from "../web/shared.js";
 import { CREDENTIAL_PATHS, klyroSecretPaths } from "./protected-paths.js";
@@ -73,6 +74,14 @@ import type { Role } from "./registry.js";
  *   which move a running session into Claude Code's own daemon and end the
  *   process in its terminal.
  *   https://code.claude.com/docs/en/agent-view
+ * - `promptSuggestionEnabled: false` and the `env` variable
+ *   `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false` turn off Claude Code's
+ *   prompt suggestions: the guess at the next message drawn dim in the input
+ *   box, which a reader of the screen can take for typed text. The variable
+ *   (Claude Code v2.1.238 or later) overrides the setting, so both are set.
+ *   https://code.claude.com/docs/en/settings-reference#promptsuggestionenabled
+ *   https://code.claude.com/docs/en/env-vars
+ *   https://code.claude.com/docs/en/interactive-mode.md#prompt-suggestions
  *
  * The sandbox leaves `gh`'s and git-over-HTTPS credentials readable by
  * default, and the macOS Keychain is not covered at all. Klyro denies
@@ -126,12 +135,9 @@ export const CLONE_PROTECTED: readonly string[] = [
   "worktrees/*/commondir",
 ];
 
-/** Hosts a worker's sandboxed commands can reach: GitHub and the package registries. */
+/** Hosts a worker's sandboxed commands can reach: the code host's (RepoAccess.sandboxHosts) and the package registries. */
 export const DEFAULT_ALLOWED_DOMAINS: readonly string[] = [
-  "github.com",
-  "api.github.com",
-  "codeload.github.com",
-  "*.githubusercontent.com",
+  ...repoAccess.github.sandboxHosts,
   "registry.npmjs.org",
   "registry.yarnpkg.com",
   "pypi.org",
@@ -258,6 +264,10 @@ export const WORKER_DENY: readonly string[] = [
   "Bash(klyro mcp*)",
   "Bash(*dist/bin.js mcp*)",
   "Bash(env * klyro mcp*)",
+  // Sign-in codes and reset are the owner's, in their own terminal.
+  "Bash(klyro identity*)",
+  "Bash(*dist/bin.js identity*)",
+  "Bash(env * klyro identity*)",
   // Claude Code runs the plugin's hooks itself, not through Bash: only a worker writing another session's activity matches.
   "Bash(klyro hook*)",
 ];
@@ -272,14 +282,19 @@ export interface BaseSettingsInput {
 
 /**
  * The Claude Code settings every session gets, sandbox or not: what its role
- * sets, and `disableAgentView`, which keeps it in its tmux window. A session
+ * sets, prompt suggestions off, and `disableAgentView`, which keeps it in its
+ * tmux window. A session
  * moved to Claude Code's background daemon works on while Klyro sees it
  * exited, and a second one then starts for the same track or ticket.
  */
 export function buildBaseSettings({ autoCompactPercent, remoteControl }: BaseSettingsInput): Record<string, unknown> {
   return {
     disableAgentView: true,
-    ...(autoCompactPercent !== null ? { env: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: String(autoCompactPercent) } } : {}),
+    promptSuggestionEnabled: false,
+    env: {
+      CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false",
+      ...(autoCompactPercent !== null ? { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: String(autoCompactPercent) } : {}),
+    },
     ...(remoteControl === "off" ? { remoteControlAtStartup: false } : {}),
   };
 }
@@ -316,6 +331,8 @@ export function buildSessionSettings(input: SessionSettingsInput): Record<string
     ...PROTECTED_WRITES.map((p) => `Edit(${p})`),
     // Accepted overlaps change only through `klyro overlaps accept`, which a worker may not run.
     ...states.map((d) => `Edit(//${d}/overlaps.json)`),
+    // The runner's waits change only through a runner run.
+    ...states.map((d) => `Edit(//${d}/runner-waits.json)`),
     // Repo memory changes only through `klyro remember` and `klyro forget`, under their lock.
     ...states.map((d) => `Edit(//${d}/memory/**)`),
     // The generated plugin copies (src/roles.ts) hold the hooks every later session runs.

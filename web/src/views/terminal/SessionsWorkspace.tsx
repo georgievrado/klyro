@@ -2,11 +2,12 @@ import { useEffect, useState } from "react";
 import type { SessionRow, SessionsResponse } from "../../../../src/web/shared";
 import { activityText } from "../../../../src/web/shared";
 import { api } from "../../api";
+import { Button, EmptyState, ErrorState, LoadingState } from "../../components";
 import { usePoll } from "../../usePoll";
 import { SessionTable } from "../Sessions";
 import { LiveTerminal } from "./LiveTerminal";
 import { ScreenView } from "./ScreenView";
-import { chooseSession, groupByTrack, refLinks, STORED_SESSION } from "./protocol";
+import { chooseSession, groupByTrack, paneLinks, STORED_SESSION } from "./protocol";
 import "./terminal.css";
 
 function stored(): string | null {
@@ -53,21 +54,21 @@ export function SessionsWorkspace({ remote }: { remote: boolean }) {
         <div className="view-head">
           <h1>Sessions</h1>
         </div>
-        {polled.error !== undefined && <p className="status error">Could not load sessions: {polled.error}</p>}
-        {data === undefined && polled.error === undefined && <p className="muted">Loading…</p>}
-        {data?.error !== undefined && <p className="status error">Could not list sessions: {data.error}</p>}
-        {data !== undefined && data.sessions.length === 0 && <SessionTable sessions={[]} />}
+        {polled.error !== undefined && <ErrorState title="Could not load sessions" message={polled.error} onRetry={polled.reload} />}
+        {data === undefined && polled.error === undefined && <LoadingState />}
+        {data?.error !== undefined && <ErrorState title="Could not list sessions" message={data.error} />}
+        {data !== undefined && data.sessions.length === 0 && <SessionTable caption="Sessions" sessions={[]} />}
         {data !== undefined &&
           groupByTrack(data.sessions).map((group) => (
             <div key={group.track ?? ""} className="session-group">
               <h3>{group.track ?? "No track"}</h3>
-              <SessionTable sessions={group.sessions} selected={selected} onSelect={select} />
+              <SessionTable caption={`Sessions of ${group.track ?? "no track"}`} sessions={group.sessions} selected={selected} onSelect={select} />
             </div>
           ))}
       </div>
       <div className="session-pane">
         {selected === undefined ? (
-          <p className="empty">Pick a session to see its terminal.</p>
+          <EmptyState title="Pick a session to see its terminal." />
         ) : (
           <>
             <PaneBar name={selected} row={row} />
@@ -81,7 +82,7 @@ export function SessionsWorkspace({ remote }: { remote: boolean }) {
 
 function PaneBar({ name, row }: { name: string; row: SessionRow | undefined }) {
   const [copied, setCopied] = useState(false);
-  const links = row === undefined ? {} : refLinks(row.ref, row.role);
+  const links = row === undefined ? {} : paneLinks(row);
   const attach = row?.attach ?? `klyro session attach ${name}`;
   const copy = async () => {
     try {
@@ -108,9 +109,9 @@ function PaneBar({ name, row }: { name: string; row: SessionRow | undefined }) {
         </a>
       )}
       <span className="pane-state">{state}</span>
-      <button type="button" className="secondary" title={attach} onClick={() => void copy()}>
+      <Button variant="secondary" size="sm" title={attach} onClick={() => void copy()}>
         {copied ? "Copied" : "Copy attach command"}
-      </button>
+      </Button>
     </div>
   );
 }

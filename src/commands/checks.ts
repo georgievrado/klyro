@@ -5,8 +5,8 @@ import { loadConfig } from "../config.js";
 import type { CodeHost, LinkedPull } from "../codehost/codehost.js";
 import { codeHostFor } from "../codehost/registry.js";
 import { type ContextDeps, createTrackService, signInCodeHosts } from "../context.js";
-import { installationClient, postCheckRun, readAppKey, revokeInstallationToken } from "../github/app.js";
-import type { GitHubClient } from "../github/client.js";
+import { appKeyProblem, installationClient, postCheckRun, readAppKey, revokeInstallationToken } from "../github/app.js";
+import type { GitHubClient } from "../github/codehost.js";
 import { CHECK_CONTEXT, CHECK_KINDS, type CheckKind, type Finding, type FindingsFile, type FindingsKind, historyProblems, parseFindings, renderBlock, scanCoverage, settle, upsertQualitySection } from "../quality/report.js";
 import { hasRollbackSection } from "../quality/pr-body.js";
 import { parseProofResult, proofPlan, proofRefusal, prove, renderProofBlock, settleProof } from "../quality/proof.js";
@@ -18,11 +18,28 @@ import { Workspaces } from "../sessions/git.js";
 import { protectedReadPathsFor, readCheckFile } from "../sessions/protected-paths.js";
 import { hiddenFromStatus, NOT_A_WORKTREE, type OpenWorktree, openWorktree, SUBMODULE_COMMITS, type WorktreeGit } from "../sessions/safe-git.js";
 import { numberedSteps } from "../tickets/brief.js";
-import { formatIssueRef, type IssueRef, parseIssueRef, toTicketRef } from "../tickets/ref.js";
 import { safeText } from "../text.js";
 import type { CommandIo } from "./tracks.js";
 import { githubParts } from "../github/refs.js";
-import { formatChangeRef } from "../refs.js";
+import { changeRepoKey, formatChangeRef, formatTicketRef, parseTicketRef, type TicketRef, ticketRepoKey } from "../refs.js";
+import { type CachedPull, getLinked } from "../github/linked-cache.js";
+
+/** What a report needs of its PR: the clerk's cached read holds these. */
+type ReportedPull = Pick<LinkedPull, "ref" | "url" | "headSha" | "baseRef">;
+
+/** The PR a report is for, with the worktree at its head; `cached` when the clerk's read named it. */
+interface AtHead<P extends ReportedPull> {
+  readonly host: CodeHost;
+  readonly pull: P;
+  readonly head: string;
+  readonly git: WorktreeGit;
+  readonly cached: boolean;
+}
+
+interface SignedIn {
+  readonly host: CodeHost;
+  readonly viewer: string;
+}
 
 /** `klyro check scan` and `klyro check report`: the quality gate and the scenario result a worker records before its PR is ready. */
 export function registerCheckCommands(program: Command, deps: ContextDeps, io: CommandIo): void {
@@ -120,7 +137,7 @@ export function registerCheckCommands(program: Command, deps: ContextDeps, io: C
       const ticketText = options.ticket ?? deps.env.KLYRO_REF;
       const ticket = () => {
         if (ticketText === undefined || ticketText === "") throw new Error("name the ticket with --ticket owner/repo#n");
-        return parseIssueRef(ticketText);
+        return parseTicketRef(ticketText);
       };
       const dir = options.dir ?? process.cwd();
       if (kind === "scenario") return reportScenario(text, options.file, ticket, dir);
@@ -134,20 +151,50 @@ export function registerCheckCommands(program: Command, deps: ContextDeps, io: C
       await reportFindings(kind, parsed.file, ticket(), dir);
     });
 
-  /** The ticket's open PR by the owner, whose head this worktree must be at. */
-  const pullAtHead = async (ticket: IssueRef, dir: string): Promise<{ host: CodeHost; pull: LinkedPull; head: string; git: WorktreeGit }> => {
-    const host = codeHostFor(await signInCodeHosts(deps), toTicketRef(ticket));
-    const viewer = await host.owner();
-    const pull = (await host.changesClosing(toTicketRef(ticket))).find((p) => p.state === "open" && p.author.toLowerCase() === viewer.toLowerCase());
-    if (pull === undefined) throw new Error(`${formatIssueRef(ticket)} has no open pull request of yours that closes it`);
+  /** The ticket's open PR by the owner, read fresh from GitHub, whose head this worktree must be at. */
+  const freshPullAtHead = async (ticket: TicketRef, dir: string, signed?: SignedIn): Promise<AtHead<LinkedPull>> => {
+    const { host, viewer } = signed ?? (await signInFor(ticket));
+    const pull = (await host.changesClosing(ticket)).find((p) => p.state === "open" && p.author.toLowerCase() === viewer);
+    if (pull === undefined) throw new Error(`${formatTicketRef(ticket)} has no open pull request of yours that closes it`);
+    const at = await worktreeAt(pull, dir);
+    if (at.head !== pull.headSha) {
+      throw new Error(`this worktree is at ${at.head.slice(0, 7) || "an unknown commit"} but ${formatChangeRef(pull.ref)} is at ${pull.headSha.slice(0, 7)}; push or pull first, so the report covers the PR's head`);
+    }
+    return { host, pull, ...at, cached: false };
+  };
+
+  /**
+   * The same PR for a security, review or proof report, taken from the
+   * clerk's read of the last 2 minutes (src/github/linked-cache.ts) when that
+   * read holds the viewer's own open PR in the ticket's repo at the
+   * worktree's exact head; otherwise read fresh. `publish` reads the PR from
+   * GitHub again before it writes. A scenario report always reads fresh: it
+   * needs the head's statuses, which the cache does not keep.
+   */
+  const pullAtHead = async (ticket: TicketRef, dir: string): Promise<AtHead<ReportedPull>> => {
+    const signed = await signInFor(ticket);
+    const mine = (p: CachedPull) =>
+      p.state === "open" && p.author.toLowerCase() === signed.viewer && p.ref.provider === ticket.provider && changeRepoKey(p.ref) === ticketRepoKey(ticket);
+    const cached = (await getLinked(deps.paths.cacheDir, ticket, (deps.clock ?? systemClock).now()))?.find(mine);
+    if (cached !== undefined) {
+      const at = await worktreeAt(cached, dir);
+      if (at.head === cached.headSha) return { host: signed.host, pull: cached, ...at, cached: true };
+    }
+    return freshPullAtHead(ticket, dir, signed);
+  };
+
+  /** The code host of the ticket, signed in, and the viewer's login in lower case. */
+  const signInFor = async (ticket: TicketRef): Promise<SignedIn> => {
+    const host = codeHostFor(await signInCodeHosts(deps), ticket);
+    return { host, viewer: (await host.owner()).toLowerCase() };
+  };
+
+  /** The worktree of the PR's repo at `dir`, and its HEAD; an empty head when git cannot read it. */
+  const worktreeAt = async (pull: ReportedPull, dir: string): Promise<{ head: string; git: WorktreeGit }> => {
     const pullRef = githubParts(pull.ref);
     const { git } = await openAt(workspaces.repoDir(pullRef.owner, pullRef.repo), dir);
     const local = await git(["rev-parse", "HEAD"]);
-    const head = local.stdout.trim();
-    if (local.code !== 0 || head !== pull.headSha) {
-      throw new Error(`this worktree is at ${head.slice(0, 7) || "an unknown commit"} but ${formatChangeRef(pull.ref)} is at ${pull.headSha.slice(0, 7)}; push or pull first, so the report covers the PR's head`);
-    }
-    return { host, pull, head, git };
+    return { head: local.code === 0 ? local.stdout.trim() : "", git };
   };
 
   /** Klyro's copy of the repo with the PR's head and the branches fetched from GitHub. */
@@ -161,24 +208,25 @@ export function registerCheckCommands(program: Command, deps: ContextDeps, io: C
   /**
    * With `github.checksApp.id` set, signs in as the owner's Klyro GitHub App
    * for a security, review or proof report, before anything is written. Any
-   * failure throws: no PR body write, no run and no status, never a fallback
-   * to statuses. Undefined for a scenario report or with the id null.
+   * failure throws: no PR body write, no run and no status. Undefined for a
+   * scenario report, with the id null, or when the App is not installed on
+   * the PR's repo: the App is optional per repo, and the report then sets the
+   * owner's status as without it. The clerk reads that status for a head with
+   * no run from the App.
    */
-  const appClientFor = async (kind: CheckKind, pull: LinkedPull): Promise<GitHubClient | undefined> => {
-    if (kind === "scenario") return undefined;
+  const appClientFor = async (kind: CheckKind, pull: ReportedPull): Promise<{ readonly client?: GitHubClient; readonly notInstalledOn?: string }> => {
+    if (kind === "scenario") return {};
     const { config } = await loadConfig(deps.paths.configFile);
     const appId = config.github.checksApp.id;
-    if (appId === null) return undefined;
+    if (appId === null) return {};
     // The key is kept from sessions by their sandbox and deny rules: without them it is not.
-    if (!config.sessions.sandbox.enabled) {
-      throw new Error("sessions.sandbox.enabled is off, so sessions are not denied the App key; turn it on or set github.checksApp.id to null");
-    }
-    if (config.sessions.sandbox.whenUnavailable === "guard-only") {
-      throw new Error('sessions.sandbox.whenUnavailable is "guard-only", so workers may run without the Bash sandbox; set it to "refuse" or set github.checksApp.id to null');
-    }
+    const problem = appKeyProblem(config);
+    if (problem !== undefined) throw new Error(problem);
     const key = await readAppKey(deps.paths.configDir);
     const now = Math.floor((deps.clock ?? systemClock).now() / 1000);
-    return installationClient({ appId, key, repo: githubParts(pull.ref), now, github: deps.github });
+    const parts = githubParts(pull.ref);
+    const client = await installationClient({ appId, key, repo: parts, now, github: deps.github });
+    return client !== undefined ? { client } : { notInstalledOn: `${parts.owner}/${parts.repo}` };
   };
 
   /**
@@ -187,18 +235,22 @@ export function registerCheckCommands(program: Command, deps: ContextDeps, io: C
    * record written down.
    */
   const publish = async (
-    at: { host: CodeHost; pull: LinkedPull; head: string },
+    at: { host: CodeHost; pull: ReportedPull; head: string; cached: boolean },
     kind: CheckKind,
     block: string,
     outcome: { state: "success" | "failure"; description: string; problems: readonly string[] },
     findings?: readonly Finding[],
   ): Promise<void> => {
     const { host, pull, head } = at;
-    const app = await appClientFor(kind, pull);
+    const { client: app, notInstalledOn } = await appClientFor(kind, pull);
     const targetUrl = `${pull.url}#security-and-review`;
     try {
       const fresh = await host.readChange(pull.ref);
       if (fresh.headSha !== head) throw new Error(`${formatChangeRef(pull.ref)} got a new push meanwhile (${fresh.headSha.slice(0, 7)}); check and report that head`);
+      // The cached pull was open when the clerk read it; it may have been closed or merged since.
+      if (at.cached && fresh.state !== "open") throw new Error(`${formatChangeRef(pull.ref)} was ${fresh.state} meanwhile; nothing was reported`);
+      // The report measured its history against the cached base: a retarget since the clerk's read voids it.
+      if (at.cached && fresh.baseRef !== pull.baseRef) throw new Error(`${formatChangeRef(pull.ref)} was retargeted to ${safeText(fresh.baseRef)} meanwhile; report again`);
       await host.writeChangeBody(pull.ref, upsertQualitySection(fresh.body, kind, block));
       if (app !== undefined && kind !== "scenario") {
         await postCheckRun(app, githubParts(pull.ref), {
@@ -213,7 +265,9 @@ export function registerCheckCommands(program: Command, deps: ContextDeps, io: C
         await host.setStatus(pull.ref, head, { context: CHECK_CONTEXT[kind], state: outcome.state, description: outcome.description, targetUrl });
       }
       const recorded = app !== undefined && kind !== "scenario" ? `${CHECK_CONTEXT[kind]} check run` : CHECK_CONTEXT[kind];
-      print(`${recorded} is ${outcome.state} on ${formatChangeRef(pull.ref)} at ${head.slice(0, 7)}: ${safeText(outcome.description)}`);
+      // A repo without the checks App keeps the owner's status; the result line says why it is a status.
+      const why = notInstalledOn !== undefined ? ` (a status: the checks App is not installed on ${notInstalledOn})` : "";
+      print(`${recorded} is ${outcome.state} on ${formatChangeRef(pull.ref)} at ${head.slice(0, 7)}${why}: ${safeText(outcome.description)}`);
     } finally {
       // The token dies with the report, whatever happened after the sign-in.
       if (app !== undefined) await revokeInstallationToken(app);
@@ -232,11 +286,11 @@ export function registerCheckCommands(program: Command, deps: ContextDeps, io: C
    * no `## Rollback` section with text, or undefined. The problem is fixed
    * text and the level, never text from the brief or the body.
    */
-  const briefRiskProblem = async (ticket: IssueRef, at: { host: CodeHost; pull: LinkedPull }): Promise<string | undefined> => {
-    const { brief, problem, review, editedByOther } = await (await createTrackService(deps)).readBrief(toTicketRef(ticket));
-    if (problem !== undefined) throw new Error(`${formatIssueRef(ticket)} has a brief that cannot be read: ${problem}`);
+  const briefRiskProblem = async (ticket: TicketRef, at: { host: CodeHost; pull: ReportedPull }): Promise<string | undefined> => {
+    const { brief, problem, review, editedByOther } = await (await createTrackService(deps)).readBrief(ticket);
+    if (problem !== undefined) throw new Error(`${formatTicketRef(ticket)} has a brief that cannot be read: ${problem}`);
     if (review === "untrusted" || (brief === undefined && editedByOther === true)) {
-      throw new Error(`someone other than the owner last edited ${formatIssueRef(ticket)}; ask your manager with \`klyro worker ask\` before going on`);
+      throw new Error(`someone other than the owner last edited ${formatTicketRef(ticket)}; ask your manager with \`klyro worker ask\` before going on`);
     }
     if (brief?.risk === undefined) return undefined;
     const { body } = await at.host.readChange(at.pull.ref);
@@ -244,7 +298,7 @@ export function registerCheckCommands(program: Command, deps: ContextDeps, io: C
     return `the brief says risk: ${brief.risk}; add a "## Rollback" section to the PR body saying how to undo this change, then report again`;
   };
 
-  const reportFindings = async (kind: FindingsKind, findings: FindingsFile, ticket: IssueRef, dir: string): Promise<void> => {
+  const reportFindings = async (kind: FindingsKind, findings: FindingsFile, ticket: TicketRef, dir: string): Promise<void> => {
     const at = await pullAtHead(ticket, dir);
     const { pull, head } = at;
     const pullRef = githubParts(pull.ref);
@@ -272,7 +326,7 @@ export function registerCheckCommands(program: Command, deps: ContextDeps, io: C
    * (the base, the merge base, the settings, the files, the skip) is read
    * again from Klyro's copy; only the runs are taken as the file says.
    */
-  const reportProof = async (text: string, path: string, ticketRef: () => IssueRef, dir: string): Promise<void> => {
+  const reportProof = async (text: string, path: string, ticketRef: () => TicketRef, dir: string): Promise<void> => {
     const parsed = parseProofResult(text);
     if ("problems" in parsed) {
       print(`${path} is not a valid proof result file; nothing was reported:`);
@@ -303,7 +357,7 @@ export function registerCheckCommands(program: Command, deps: ContextDeps, io: C
     await publish(at, "proof", renderProofBlock(result, plan, head), settleProof(result, plan));
   };
 
-  const reportScenario = async (text: string, path: string, ticketRef: () => IssueRef, dir: string): Promise<void> => {
+  const reportScenario = async (text: string, path: string, ticketRef: () => TicketRef, dir: string): Promise<void> => {
     const { file, problems } = parseScenarioFile(text);
     if (file === undefined) {
       print(`${path} is not a valid scenario result file; nothing was reported:`);
@@ -311,7 +365,7 @@ export function registerCheckCommands(program: Command, deps: ContextDeps, io: C
       return io.fail();
     }
     const ticket = ticketRef();
-    const at = await pullAtHead(ticket, dir);
+    const at = await freshPullAtHead(ticket, dir);
     if (file.head !== at.head) {
       throw new Error(`the scenario ran on ${file.head.slice(0, 7)} but ${formatChangeRef(at.pull.ref)} is at ${at.head.slice(0, 7)}; run it again on that head with a new helper`);
     }
@@ -332,17 +386,17 @@ export function registerCheckCommands(program: Command, deps: ContextDeps, io: C
           `commit and push what belongs in the PR and run the scenario again on the new head, or delete what the run left behind${await filterHint(at.git)}`,
       );
     }
-    const { brief, problem, review } = await (await createTrackService(deps)).readBrief(toTicketRef(ticket));
-    if (brief === undefined) throw new Error(`${formatIssueRef(ticket)} ${problem === undefined ? "has no brief" : `has a brief that cannot be read: ${problem}`}`);
-    if (review === "untrusted") throw new Error(`someone other than the owner last edited ${formatIssueRef(ticket)}; ask your manager with \`klyro worker ask\` before going on`);
+    const { brief, problem, review } = await (await createTrackService(deps)).readBrief(ticket);
+    if (brief === undefined) throw new Error(`${formatTicketRef(ticket)} ${problem === undefined ? "has no brief" : `has a brief that cannot be read: ${problem}`}`);
+    if (review === "untrusted") throw new Error(`someone other than the owner last edited ${formatTicketRef(ticket)}; ask your manager with \`klyro worker ask\` before going on`);
     const scenario = brief.sections.Scenario;
     if (scenario === "") {
       const left = at.pull.statuses.find((s) => s.context === CHECK_CONTEXT.scenario);
-      if (left === undefined || left.state === "success") throw new Error(`${formatIssueRef(ticket)}'s brief has no "## Scenario", so there is nothing to report`);
+      if (left === undefined || left.state === "success") throw new Error(`${formatTicketRef(ticket)}'s brief has no "## Scenario", so there is nothing to report`);
       return publish(at, "scenario", "### Scenario: none\n\nThe brief has no scenario any more.", NO_SCENARIO);
     }
     const steps = numberedSteps(scenario);
-    if (steps === 0) throw new Error(`${formatIssueRef(ticket)}'s "## Scenario" has no numbered steps, so a run cannot be checked for every step; ask your manager with \`klyro worker ask\` to number them ("1. ", "2. ")`);
+    if (steps === 0) throw new Error(`${formatTicketRef(ticket)}'s "## Scenario" has no numbered steps, so a run cannot be checked for every step; ask your manager with \`klyro worker ask\` to number them ("1. ", "2. ")`);
     if (file.steps.length < steps) throw new Error(`the scenario has ${steps} numbered steps but the result lists ${file.steps.length}; list every step, with \`not-run\` for one the helper did not run`);
     const outcome = settleScenario(file, scenario);
     await publish(at, "scenario", renderScenarioBlock(file, outcome), outcome);

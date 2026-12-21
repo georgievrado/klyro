@@ -416,7 +416,7 @@ describe("how the hook is started", () => {
     const paths = await tempPaths();
     const stdin = async () => JSON.stringify({ error: "server_error" });
     expect(FAST_HOOKS.has("stop-failure")).toBe(true);
-    expect(await runFastHook("stop-failure", { env: ENV, stdin, paths, now: () => T0, detach: async (a) => void fast.push([...a]) })).toBe(true);
+    expect(await runFastHook("stop-failure", { env: ENV, stdin, paths, clock: new FakeClock(T0), detach: async (a) => void fast.push([...a]) })).toBe(true);
     expect(fast).toEqual([argv]);
     expect(await readActivity(paths.stateDir, S)).toMatchObject({ event: "stop-failure", retryAt: iso(T0 + MIN) });
     expect(await readFailures(paths.stateDir, S)).toEqual([{ at: T0, error: "server_error", retryAt: T0 + MIN }]);
@@ -424,7 +424,7 @@ describe("how the hook is started", () => {
 
   it("leaves the other hooks on their own paths", async () => {
     const paths = await tempPaths();
-    const deps = { env: ENV, stdin: async () => "{}", paths, now: () => T0 };
+    const deps = { env: ENV, stdin: async () => "{}", paths, clock: new FakeClock(T0) };
     expect(await runFastHook("stop", deps)).toBe(true);
     expect((await readActivity(paths.stateDir, S))?.event).toBe("stop");
     const unread = async () => {
@@ -456,9 +456,17 @@ describe("the retrying and stalled states", () => {
 
   it("is retrying until two minutes after the retry was due, then stalled", () => {
     const due = T0 + 3 * MIN + RETRY_GRACE_MS;
-    const failure = { retries: 1, runAt: T0 - MIN, ownerOnly: false };
+    const failure = { retries: 1, runAt: T0 - MIN, ownerOnly: false, error: "server_error" };
     expect(derive(due - 1)).toEqual({ state: "retrying", since: T0, detail: "a server error or overload", failure });
     expect(derive(due)).toEqual({ state: "stalled", since: T0, detail: "a server error or overload", failure });
+  });
+
+  it("carries the record's error word on the stalled failure, and none when the record has none", () => {
+    expect(derive(T0 + 10 * MIN, { error: "overloaded", retries: 3 }).failure).toEqual({ retries: 3, runAt: T0 - MIN, ownerOnly: false, error: "overloaded" });
+    const { error: _e, ...noError } = record;
+    const bare = deriveActivity({ tmux: "running", record: noError, transcriptAt: T0, startedAt: T0 - 60 * MIN, now: T0 + 10 * MIN });
+    expect(bare.state).toBe("stalled");
+    expect(bare.failure).toEqual({ retries: 1, runAt: T0 - MIN, ownerOnly: false });
   });
 
   it("is stalled at once when no retry is coming, and says when only the owner can help", () => {

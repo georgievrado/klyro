@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadConfig, parseConfig } from "../src/config.js";
 import { Inbox } from "../src/decisions/inbox.js";
-import { PasskeyStore } from "../src/decisions/passkey.js";
+import { ownerKeyFile, PasskeyStore } from "../src/decisions/passkey.js";
 import { EnrollmentStore, RemoteKeyStore } from "../src/decisions/remote-keys.js";
 import { DecisionStore } from "../src/decisions/store.js";
 import { EventBus } from "../src/events/bus.js";
@@ -35,13 +35,17 @@ afterEach(async () => {
   for (const s of servers.splice(0)) await s.close();
 });
 
-async function serve(options: { stateName?: string } = {}) {
+async function serve(options: { stateName?: string; rulings?: boolean } = {}) {
   const dir = await tempDir();
+  const stateDir = join(dir, options.stateName ?? "state");
+  await mkdir(stateDir, { recursive: true });
+  const logged: string[] = [];
   const clock = new FakeClock();
   const registry = new TrackRegistry(join(dir, "tracks.json"));
   await registry.add(parseTicketRef("o/r#1"), new Date(0));
   const events = new EventBus({ dir: join(dir, "events"), clock, waitForChange: async () => {} });
-  const passkeys = new PasskeyStore(join(dir, "passkey.json"));
+  // With rulings, the passkey lives in the state folder as Klyro keeps it, with its public copy for repo memory.
+  const passkeys = options.rulings === true ? new PasskeyStore(join(stateDir, "passkey.json"), ownerKeyFile(stateDir)) : new PasskeyStore(join(dir, "passkey.json"));
   const inbox = new Inbox({
     store: new DecisionStore({ dir: join(dir, "decisions"), clock }),
     passkeys,
@@ -53,8 +57,6 @@ async function serve(options: { stateName?: string } = {}) {
   });
   const configFile = join(dir, "config.json");
   await writeFile(configFile, JSON.stringify({ timeZone: "UTC" }));
-  const stateDir = join(dir, options.stateName ?? "state");
-  await mkdir(stateDir, { recursive: true });
   const settings = new SettingsService({ configFile, registry, logFile: join(stateDir, "settings.log"), clock, configDir: dir, pluginDir: pluginDir() });
   const views = new WebViews({
     registry,
@@ -130,7 +132,7 @@ async function serve(options: { stateName?: string } = {}) {
     passkeys,
     memory: new MemoryStore({ stateDir, clock }),
   });
-  const server = await startInboxServer({ inbox, passkeys, clock, port: 0, views, settings, admin, uiDir: join(dir, "ui") });
+  const server = await startInboxServer({ inbox, passkeys, clock, port: 0, views, settings, admin, uiDir: join(dir, "ui"), log: (line) => logged.push(line) });
   servers.push(server);
   const origin = `http://localhost:${server.port}`;
   const api = async (path: string, body?: unknown, headers: Record<string, string> = {}) => {
@@ -154,12 +156,12 @@ async function serve(options: { stateName?: string } = {}) {
     expect(options.status).toBe(200);
     return key.sign(options.body as { challenge: string });
   };
-  return { api, origin, register, sign, dir, stateDir, configFile, passkeys, records, remoteKeys, ran, launched, launch, clock, serveCalls, registry };
+  return { api, origin, register, sign, dir, stateDir, configFile, passkeys, records, remoteKeys, ran, launched, launch, clock, serveCalls, registry, logged, startAgain: () => startInboxServer({ inbox, passkeys, clock, port: 0, views, settings, admin, uiDir: join(dir, "ui"), log: (line) => logged.push(line) }).then((again) => (servers.push(again), again)) };
 }
 
 describe("admin routes", () => {
   it("are all local-only or local-always: none is served over Tailscale without remote.full", () => {
-    const admin = ["getHealth", "postHealthAction", "getHealthJobs", "getImprove", "getMemoryDigest", "getMemory", "postMemoryForget", "getConfig", "postConfig", "getRemote", "postAdminChallenge", "postAdminAction", "postPasskeyReplace", "postRemoteEnroll"];
+    const admin = ["getHealth", "postHealthAction", "getHealthJobs", "getImprove", "getMemoryDigest", "getMemory", "postMemoryForget", "postMemoryForgetChallenge", "postMemoryRulingChallenge", "postMemoryRuling", "getConfig", "postConfig", "getRemote", "postAdminChallenge", "postAdminAction", "postPasskeyReplace", "postRemoteEnroll"];
     expect([...ADMIN_ROUTE_IDS].sort()).toEqual([...admin].sort());
     for (const id of admin) expect(["local-only", "local-always"], id).toContain(API_ROUTES.find((r) => r.id === id)?.remote);
   });
@@ -306,8 +308,13 @@ describe("Improve: findings", () => {
         firstSeen: AT,
         lastSeen: "2026-12-11T12:00:00.000Z",
         tracks: ["o/r#1", "O/R#7"],
+        related: [
+          { kind: "finding", label: "N-aaaaaa", href: "/improve?finding=N-aaaaaa" },
+          { kind: "ticket", label: "Ticket", missing: "not promoted" },
+        ],
       },
     ]);
+    for (const f of view.findings) for (const l of f.related ?? []) if (l.href !== undefined) expect(l.href).toMatch(/^(\/improve\?finding=N-[0-9a-f]{6}$|https:\/\/github\.com\/)/);
   });
 
   it("writes a hidden or bidi character in a finding as its escape", async () => {
@@ -315,6 +322,7 @@ describe("Improve: findings", () => {
     await store(s.stateDir, [finding("N-aaaaaa", { what: "safe \u202e txt.exe" })]);
     const view = improveSchema.parse((await s.api("/api/improve")).body);
     expect(view.findings[0]?.what).toBe("safe \\u202e txt.exe");
+    for (const f of view.findings) for (const l of f.related ?? []) if (l.href !== undefined) expect(l.href).toMatch(/^(\/improve\?finding=N-[0-9a-f]{6}$|https:\/\/github\.com\/)/);
   });
 
   it("offers only its own track to an unfinished promotion that has an issue", async () => {
@@ -327,6 +335,7 @@ describe("Improve: findings", () => {
       // No issue yet: any track of its repo will do.
       ["N-bbbbbb", { track: "o/r#1" }, ["o/r#1", "o/r#3"]],
     ]);
+    for (const f of view.findings) for (const l of f.related ?? []) if (l.href !== undefined) expect(l.href).toMatch(/^(\/improve\?finding=N-[0-9a-f]{6}$|https:\/\/github\.com\/)/);
   });
 
   it("still answers with the rest of the page when findings.json cannot be read", async () => {
@@ -361,6 +370,47 @@ describe("Improve: findings", () => {
     const both = improveSchema.parse((await s.api("/api/improve")).body);
     expect(both.findingsError).toContain("findings.json");
     expect(both.findingsError).not.toBe(registryError);
+    for (const f of view.findings) for (const l of f.related ?? []) if (l.href !== undefined) expect(l.href).toMatch(/^(\/improve\?finding=N-[0-9a-f]{6}$|https:\/\/github\.com\/)/);
+  });
+
+  it("links each finding to its row, and an unfinished promotion to its track and issue", async () => {
+    const s = await serve();
+    await s.registry.add(parseTicketRef("o/r#3"), new Date(0));
+    await store(s.stateDir, [finding("N-aaaaaa", { promoted: { ...promoted, track: "o/r#3", issue: "o/r#9" } }), finding("N-bbbbbb", { promoted })]);
+    const view = improveSchema.parse((await s.api("/api/improve")).body);
+    expect(view.findings.map((f) => [f.id, f.related])).toEqual([
+      [
+        "N-aaaaaa",
+        [
+          { kind: "finding", label: "N-aaaaaa", href: "/improve?finding=N-aaaaaa" },
+          { kind: "track", label: "o/r#3", href: "https://github.com/o/r/issues/3" },
+          { kind: "ticket", label: "o/r#9", href: "https://github.com/o/r/issues/9" },
+        ],
+      ],
+      [
+        "N-bbbbbb",
+        [
+          { kind: "finding", label: "N-bbbbbb", href: "/improve?finding=N-bbbbbb" },
+          { kind: "track", label: "o/r#1", href: "https://github.com/o/r/issues/1" },
+          { kind: "ticket", label: "Ticket", missing: "promoted; no issue made yet" },
+        ],
+      ],
+    ]);
+    for (const f of view.findings) for (const l of f.related ?? []) if (l.href !== undefined) expect(l.href).toMatch(/^(\/improve\?finding=N-[0-9a-f]{6}$|https:\/\/github\.com\/)/);
+  });
+
+  it("never turns a stored promotion that is not a ticket ref into a link", async () => {
+    const s = await serve();
+    await store(s.stateDir, [finding("N-aaaaaa", { promoted: { ...promoted, track: "javascript:alert(1)", issue: "/Users/someone/.local/state/klyro/findings.json" } })]);
+    const view = improveSchema.parse((await s.api("/api/improve")).body);
+    expect(view.findings.map((f) => f.related)).toEqual([
+      [
+        { kind: "finding", label: "N-aaaaaa", href: "/improve?finding=N-aaaaaa" },
+        { kind: "track", label: "Track", missing: "not a ticket ref" },
+        { kind: "ticket", label: "Ticket", missing: "not a ticket ref" },
+      ],
+    ]);
+    for (const f of view.findings) for (const l of f.related ?? []) if (l.href !== undefined) expect(l.href).toMatch(/^(\/improve\?finding=N-[0-9a-f]{6}$|https:\/\/github\.com\/)/);
   });
 });
 
@@ -369,23 +419,49 @@ describe("All settings", () => {
     const fields = configFields(parseConfig({ timeZone: "UTC" }), { timeZone: "UTC" });
     const keys = fields.map((f) => f.key);
     const leaves = (value: unknown, path: string[]): string[] =>
-      typeof value === "object" && value !== null && !Array.isArray(value) && path.join(".") !== "sessions.agents" && path.join(".") !== "awayHours"
+      typeof value === "object" && value !== null && !Array.isArray(value) && path.join(".") !== "sessions.agents" && path.join(".") !== "providers.repoCodeHosts" && path.join(".") !== "runtimes" && path.join(".") !== "awayHours"
         ? Object.entries(value).flatMap(([k, v]) => leaves(v, [...path, k]))
         : [path.join(".")];
     expect(keys.sort()).toEqual(leaves(parseConfig({}), []).filter((k) => k !== "version").sort());
     const byKey = new Map(fields.map((f) => [f.key, f]));
     expect(byKey.get("maxWorkingSessions")).toMatchObject({ type: "integer", min: 1, max: 20, group: "general", set: false, value: "3" });
     expect(byKey.get("timeZone")).toMatchObject({ type: "string", set: true, value: '"UTC"' });
-    expect(byKey.get("sessions.permissionMode")).toMatchObject({ type: "enum", nullable: true, signed: true });
+    expect(byKey.get("runtimes")).toMatchObject({ type: "object", default: "{}", signed: true });
+    expect(byKey.get("defaultRuntime")).toMatchObject({ type: "string", default: '"claude-code"', signed: true });
+    expect(byKey.get("sessions.worker.runtime")).toMatchObject({ type: "string", nullable: true, signed: true });
+    // The old keys are still read but the page never sets them: runtimes.claude-code does.
+    for (const old of ["sessions.claude", "sessions.permissionMode", "sessions.plugin"]) expect(byKey.has(old), old).toBe(false);
     expect(byKey.get("qualityGate.requiredScanners")).toMatchObject({ type: "list", choices: ["gitleaks", "osv-scanner", "semgrep"], signed: true });
     expect(byKey.get("awayHours")).toMatchObject({ type: "object", nullable: true, signed: false });
     expect(byKey.get("sessions.agents")?.readOnly).toBeDefined();
+    // Each effort is a select of its role's runtime's levels, as it was while the schema held them as an enum.
+    for (const key of ["sessions.manager.effort", "sessions.worker.effort", "sessions.worker.small.effort", "sessions.triage.effort"]) {
+      expect(byKey.get(key), key).toMatchObject({ type: "enum", nullable: true, choices: ["low", "medium", "high", "xhigh", "max"] });
+    }
+    // A runtime that takes only listed models makes each of its models a select too; claude-code keeps the effort levels.
+    const fake = configFields(parseConfig({ timeZone: "UTC" }), { timeZone: "UTC" }, (id) =>
+      id === "claude-code"
+        ? { catalog: { models: ["m1"], acceptsOtherModels: false, effortLevels: [] }, capabilities: new Set() }
+        : { catalog: { models: [], acceptsOtherModels: true, effortLevels: [] }, capabilities: new Set() },
+    );
+    const fakeKey = new Map(fake.map((f) => [f.key, f]));
+    for (const key of ["sessions.manager.model", "sessions.worker.small.model", "inbox.blindPickModel"]) expect(fakeKey.get(key), key).toMatchObject({ type: "enum", choices: ["m1"] });
+    expect(fakeKey.get("sessions.worker.effort")).toMatchObject({ type: "enum", choices: [], readOnly: "This role's runtime has no effort setting." });
+    expect(byKey.get("sessions.worker.effort")?.readOnly).toBeUndefined();
+    // claude-code takes any model id, so each model stays free text.
+    for (const key of ["sessions.manager.model", "sessions.worker.model", "sessions.worker.small.model", "sessions.triage.model", "inbox.blindPickModel"]) {
+      expect(byKey.get(key), key).toMatchObject({ type: "string", nullable: true });
+    }
     expect(byKey.get("janitor.warnGb")).toMatchObject({ type: "number", group: "janitor" });
     expect(byKey.get("watchdog.autoFix")).toMatchObject({ type: "boolean", set: false, value: "true" });
     expect(byKey.get("watchdog.capPerHour")).toMatchObject({ type: "integer", min: 1, max: 6, set: false, value: "1" });
     expect(byKey.get("watchdog.stopAfter")).toMatchObject({ type: "integer", min: 1, max: 10, set: false, value: "2" });
     expect(byKey.get("updates.auto")).toMatchObject({ type: "boolean", group: "updates", signed: true });
     expect(byKey.get("updates.intervalMinutes")).toMatchObject({ type: "integer", group: "updates", signed: false });
+    const defaults = new Map(configFields(parseConfig({}), {}).map((f) => [f.key, f]));
+    expect(defaults.get("providers.tracker")).toMatchObject({ type: "enum", choices: ["github"], signed: true });
+    expect(defaults.get("providers.codeHost")).toMatchObject({ type: "enum", choices: ["github"], signed: true });
+    expect(defaults.get("providers.repoCodeHosts")).toMatchObject({ type: "object", default: "{}", signed: true });
   });
 
   it("marks the keys that weaken a safety check", () => {
@@ -399,6 +475,13 @@ describe("All settings", () => {
       "sessions.permissionMode",
       "sessions.plugin",
       "sessions.claude",
+      "runtimes",
+      "runtimes.claude-code.command",
+      "defaultRuntime",
+      "sessions.manager.runtime",
+      "sessions.worker.runtime",
+      "sessions.triage.runtime",
+      "inbox.blindPickRuntime",
       "janitor.disposableIgnored",
       "selfImprovement.repo",
       "selfImprovement.track",
@@ -406,6 +489,10 @@ describe("All settings", () => {
       "github.acceptedBypass",
       "github.checksApp",
       "github.checksApp.id",
+      "providers.tracker",
+      "providers.codeHost",
+      "providers.repoCodeHosts",
+      "sensitivePaths",
       // A parent holds signed keys: setting it whole would replace them.
       "sessions",
       "sessions.sandbox",
@@ -415,13 +502,14 @@ describe("All settings", () => {
       "janitor",
       "selfImprovement",
       "github",
+      "providers",
     ]) {
       expect(configChangeSigned(key), key).toBe(true);
     }
-    for (const key of ["maxWorkingSessions", "janitor.enabled", "sessions.manager.model", "sessions.pluginX", "sessions.sandboxX", "remoteX", "github.searchSpacingMs"]) expect(configChangeSigned(key), key).toBe(false);
+    for (const key of ["maxWorkingSessions", "janitor.enabled", "sessions.manager.model", "sessions.pluginX", "sessions.sandboxX", "remoteX", "github.searchSpacingMs", "sensitivePathsX"]) expect(configChangeSigned(key), key).toBe(false);
     // Every signed key is a key the page lists.
     const keys = new Set(configFields(parseConfig({}), {}).map((f) => f.key));
-    for (const key of ["janitor.disposableIgnored", "selfImprovement.repo", "selfImprovement.track", "github.acceptedBypass", "github.checksApp.id", "sessions.permissionMode", "sessions.plugin", "sessions.claude"]) expect(keys.has(key), key).toBe(true);
+    for (const key of ["janitor.disposableIgnored", "selfImprovement.repo", "selfImprovement.track", "github.acceptedBypass", "github.checksApp.id", "runtimes", "defaultRuntime", "sessions.worker.runtime", "inbox.blindPickRuntime"]) expect(keys.has(key), key).toBe(true);
   });
 
   it("changes any key through the settings service, and shows where config and state live", async () => {
@@ -475,11 +563,32 @@ describe("All settings", () => {
     expect(JSON.parse(await readFile(s.configFile, "utf8")).updates).toEqual({ intervalMinutes: 60, auto: true });
   });
 
+  it("signs changing a provider key", async () => {
+    const s = await serve();
+    const body = { key: "providers.codeHost", value: "github" };
+    // No passkey yet: the page refuses the key and writes nothing.
+    expect((await s.api("/api/admin/config", body)).status).toBe(409);
+    expect(await readFile(s.configFile, "utf8").catch(() => "{}")).not.toContain("providers");
+    // A parent is not a key the page lists.
+    expect((await s.api("/api/admin/config", { key: "providers", value: "{}" })).status).toBe(400);
+    const key = await s.register();
+    expect((await s.api("/api/admin/config", body)).status).toBe(403);
+    // A signature over another providers key does not carry over.
+    const other = await s.sign(key, { kind: "config", key: "providers.tracker", value: "github" });
+    expect((await s.api("/api/admin/config", { ...body, assertion: other })).status).toBe(403);
+    const assertion = await s.sign(key, { kind: "config", key: "providers.codeHost", value: "github" });
+    expect((await s.api("/api/admin/config", { ...body, assertion })).status).toBe(200);
+    expect(JSON.parse(await readFile(s.configFile, "utf8")).providers).toEqual({ codeHost: "github" });
+  });
+
   it("signs the newly signed keys once a passkey exists", async () => {
     const s = await serve();
     await s.register();
     expect((await s.api("/api/admin/config", { key: "janitor.disposableIgnored", value: '["*"]' })).status).toBe(403);
     expect((await s.api("/api/admin/config", { key: "selfImprovement.repo", value: '"o/other"' })).status).toBe(403);
+    for (const [key, value] of [["runtimes", '{"claude-code":{"kind":"claude-code","command":"/opt/claude"}}'], ["defaultRuntime", '"claude-code"'], ["sessions.worker.runtime", '"claude-code"'], ["inbox.blindPickRuntime", '"claude-code"']]) {
+      expect((await s.api("/api/admin/config", { key, value })).status, key).toBe(403);
+    }
   });
 
   it("signs every config write and uninstalling the jobs once a passkey exists", async () => {
@@ -943,3 +1052,87 @@ function hasMkfifo(): boolean {
     return false;
   }
 }
+
+describe("owner ruling routes", () => {
+  /** A served page with the owner's passkey registered in the state folder, as Klyro keeps it. */
+  async function ruled() {
+    const s = await serve({ rulings: true });
+    const key = await s.register();
+    const file = memoryFile(s.stateDir, "o/r");
+    const copy = ownerKeyFile(s.stateDir);
+    /** Asks for a ruling's challenge and signs it, as the page does. */
+    const challenge = async (text: string) => {
+      const res = await s.api("/api/memory/ruling/challenge", { repo: "o/r", text });
+      expect(res.status).toBe(200);
+      return res.body as { options: { challenge: string }; ruling: { repo: string; id: string; text: string; at: string } };
+    };
+    return { ...s, key, file, copy, challenge };
+  }
+
+  it("answers new content for new text and the stored fact for a repeat, and stores a ruling with a valid assertion", async () => {
+    const s = await ruled();
+    const fresh = await s.challenge("Run ./zuke, never npm scripts");
+    expect(fresh.ruling).toMatchObject({ repo: "o/r", id: expect.stringMatching(/^M-[0-9a-f]{6}$/), text: "Run ./zuke, never npm scripts" });
+    const res = await s.api("/api/memory/ruling", { ...fresh.ruling, assertion: s.key.sign(fresh.options) });
+    expect(res).toEqual({ status: 200, body: { id: fresh.ruling.id, text: `${fresh.ruling.id} is an owner ruling for o/r.` } });
+    const view = memoryViewSchema.parse((await s.api("/api/memory?repo=o/r")).body);
+    expect(view.facts[0]).toMatchObject({ id: fresh.ruling.id, ruling: { at: fresh.ruling.at } });
+    const repeat = await s.challenge("run ./zuke, never npm scripts.");
+    expect(repeat.ruling).toMatchObject({ id: fresh.ruling.id, text: "Run ./zuke, never npm scripts" });
+  });
+
+  it("refuses an assertion over other content, or none, and writes nothing", async () => {
+    const s = await ruled();
+    const c = await s.challenge("A ruling");
+    expect((await s.api("/api/memory/ruling", { ...c.ruling, text: "Another ruling", assertion: s.key.sign(c.options) })).status).toBe(409);
+    expect((await s.api("/api/memory/ruling", { ...c.ruling })).status).toBe(400);
+    await expect(readFile(s.file, "utf8")).rejects.toThrow("ENOENT");
+  });
+
+  it("retires a verified ruling only with a signed retire challenge, and an ordinary fact without one", async () => {
+    const s = await ruled();
+    const c = await s.challenge("A ruling");
+    expect((await s.api("/api/memory/ruling", { ...c.ruling, assertion: s.key.sign(c.options) })).status).toBe(200);
+    expect(await s.api("/api/memory/forget", { repo: "o/r", id: c.ruling.id, reason: "stale" })).toEqual({ status: 409, body: { error: "retiring an owner ruling needs your passkey" } });
+    const retire = await s.api("/api/memory/forget/challenge", { repo: "o/r", id: c.ruling.id, reason: "stale" });
+    expect(retire.status).toBe(200);
+    const body = retire.body as { options: { challenge: string }; retire: { repo: string; id: string; reason: string; at: string } };
+    expect((await s.api("/api/memory/forget", { ...body.retire, assertion: s.key.sign(body.options) })).status).toBe(200);
+    const stored = JSON.parse(await readFile(s.file, "utf8")) as { facts: Array<{ id: string; retired?: { signature?: { credentialId: string } } }> };
+    expect(stored.facts.find((f) => f.id === c.ruling.id)?.retired?.signature?.credentialId).toBe(s.key.id);
+    await new MemoryStore({ stateDir: s.stateDir, clock: s.clock }).remember("o/r", "plain fact", "w1");
+    const plain = JSON.parse(await readFile(s.file, "utf8")) as { facts: Array<{ id: string; text: string }> };
+    const id = plain.facts.find((f) => f.text === "plain fact")?.id ?? "";
+    expect(await s.api("/api/memory/forget/challenge", { repo: "o/r", id, reason: "stale" })).toEqual({ status: 409, body: { error: `${id} is not an owner ruling; retire it without a passkey` } });
+    expect((await s.api("/api/memory/forget", { repo: "o/r", id, reason: "stale" })).status).toBe(200);
+  });
+
+  it("rewrites a copy of the owner's key that differs from passkey.json, at start and before a challenge, and logs it", async () => {
+    const s = await ruled();
+    const record = JSON.parse(await readFile(join(s.stateDir, "passkey.json"), "utf8")) as { id: string };
+    const forged = JSON.stringify({ version: 1, id: "another", publicKey: "AAAA" });
+    await writeFile(s.copy, forged);
+    s.logged.length = 0;
+    await s.challenge("A ruling");
+    expect(JSON.parse(await readFile(s.copy, "utf8")).id).toBe(record.id);
+    expect(s.logged).toEqual([expect.stringMatching(/^Rewrote .*owner-key\.json/)]);
+    await writeFile(s.copy, forged);
+    s.logged.length = 0;
+    await s.startAgain();
+    expect(JSON.parse(await readFile(s.copy, "utf8")).id).toBe(record.id);
+    expect(s.logged).toEqual([expect.stringMatching(/^Rewrote .*owner-key\.json/)]);
+  });
+
+  it("deletes a copy of the owner's key with no passkey.json, at start and before a challenge", async () => {
+    const s = await serve({ rulings: true });
+    const copy = ownerKeyFile(s.stateDir);
+    await mkdir(join(copy, ".."), { recursive: true });
+    await writeFile(copy, JSON.stringify({ version: 1, id: "x", publicKey: "AAAA" }));
+    await s.startAgain();
+    await expect(readFile(copy, "utf8")).rejects.toThrow("ENOENT");
+    expect(s.logged).toEqual([expect.stringMatching(/^Removed .*owner-key\.json: no passkey is registered/)]);
+    await writeFile(copy, JSON.stringify({ version: 1, id: "x", publicKey: "AAAA" }));
+    expect((await s.api("/api/memory/ruling/challenge", { repo: "o/r", text: "A ruling" })).status).toBe(409);
+    await expect(readFile(copy, "utf8")).rejects.toThrow("ENOENT");
+  });
+});

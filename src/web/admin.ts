@@ -3,20 +3,21 @@ import { open, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import type { Clock } from "../clock.js";
-import { configSchema, getConfigValue, type KlyroConfig, loadConfig, type RawConfig } from "../config.js";
+import { configSchema, getConfigValue, type KlyroConfig, LEGACY_RUNTIME_KEYS, loadConfig, type RawConfig } from "../config.js";
+import { configRuntimeOf, inboxBlindPickRuntime, type RuntimeOf, sessionRoleRuntime } from "../runtimes/catalog.js";
 import type { PasskeyStore } from "../decisions/passkey.js";
 import type { EnrollmentStore, RemoteKeyStore } from "../decisions/remote-keys.js";
 import type { FindingStore, LoggedFinding } from "../findings.js";
 import type { FrictionEntry } from "../friction.js";
 import { safeText } from "../text.js";
 import { formatTicketRef, parseTicketRef, ticketRepoKey } from "../refs.js";
-import { formatIssueRef } from "../tickets/ref.js";
 import type { TrackRegistry } from "../tracks/registry.js";
 import { ensurePrivateDir, writeFileAtomic } from "../fsutil.js";
 import { type RemoteAdminDeps, remoteOff, remoteSetup, remoteState } from "../remote/admin.js";
 import { latestDigest, parseDigest } from "../memory-digest.js";
-import { type Fact, lastSeen, type MemoryStore, memoryRepos, pickFacts, searchTerms } from "../memory.js";
-import { parseRepoName } from "../tickets/ref.js";
+import { cleanFact, cleanShort, type Fact, lastSeen, liveRepeat, type MemoryStore, memoryRepos, newFactId, pickFacts, type RulingChecks, rulingChecks, rulingStanding, rulingsFirst, searchTerms } from "../memory.js";
+import { RULING_LOCAL_ONLY, type Signer } from "../decisions/passkey.js";
+import { parseRepoName } from "../github/refs.js";
 import { type ActionResult as OwnerActionResult, actionCommand } from "./shared-actions.js";
 import { reportsDir } from "../scorecard.js";
 import type { TriageRun } from "../triage-cost.js";
@@ -37,6 +38,10 @@ import {
   type MemoryDigestView,
   type MemoryFactRow,
   type MemoryRepoRow,
+  type MemoryRetireChallenge,
+  type MemoryRulingChallenge,
+  type MemoryRulingContent,
+  type MemoryRulingResult,
   type MemoryView,
   type PasskeyStatus,
   type RemoteView,
@@ -46,6 +51,7 @@ import {
 import type { StallFix } from "../pipeline/state.js";
 import { InvalidRequest, Refusal } from "../refusal.js";
 import { LockTimeoutError, withLock } from "../lock.js";
+import { findingRelated } from "./views.js";
 
 /** The actions that run in this process and report their lines; install and uninstall run apart from it. */
 export type InProcessAction = Exclude<HealthAction, "install" | "uninstall">;
@@ -78,8 +84,20 @@ export interface AdminDeps {
   /** The clerk's state as clerk.json holds it, for the stall watchdog's fix log. */
   readonly clerkState: () => Promise<{ readonly stallFixes: readonly StallFix[] }>;
   /** The repo memory `klyro recall` and `klyro forget` use. */
-  readonly memory: Pick<MemoryStore, "facts" | "retire">;
+  readonly memory: Pick<MemoryStore, "facts" | "retire" | "rule">;
 }
+
+/** The signer's owner-ruling methods, on the localhost page; absent over Tailscale, where no ruling is signed. */
+export type RulingSigner = Pick<Signer, "rulingOptions" | "verifyRuling" | "rulingRetireOptions" | "verifyRulingRetire">;
+
+/**
+ * Why the page cannot retire a fact with a ruling while the owner's key cannot
+ * be read. Registering again would read the same file and fail, so it names
+ * `klyro passkey remove`, which removes an unreadable file; with no passkey
+ * the fact is an ordinary one and retires without a signature.
+ */
+export const rulingKeyUnreadableOnPage = (id: string): string =>
+  `${id} has an owner ruling and Klyro cannot read your passkey to check it; remove the passkey in a terminal with klyro passkey remove, then retire it, and register a new passkey under Passkey in Settings`;
 
 /** What the Memory page asks for: a repo, words to match and whether retired facts show. */
 export interface MemoryQuery {
@@ -306,20 +324,99 @@ export class AdminService {
     let facts = read.get(repo);
     if (facts === undefined) facts = await factsOf(repo);
     if (facts instanceof Error) return { repos, repo: safeText(repo), facts: [], error: safeText(facts.message) };
-    return { repos, repo: safeText(repo), facts: pickFacts(facts, terms, query.all).map(memoryFactRow) };
+    const checks = await rulingChecks(this.deps.stateDir, repo, facts);
+    return { repos, repo: safeText(repo), facts: rulingsFirst(pickFacts(facts, terms, query.all), checks.verified).map((f) => memoryFactRow(f, checks)) };
   }
 
   /**
-   * Retires one fact for the owner, as `klyro forget` does. Every error is the
-   * store refusing it, so it is a 409 with the store's own text, made safe.
+   * Retires one fact for the owner, as `klyro forget` does. A live fact whose
+   * owner ruling verifies needs `signed`: the time its retire challenge named
+   * and the passkey's assertion over it, checked by `signer` on the localhost
+   * page. Every error is a refusal: a 409 with its own text, made safe.
    */
-  async forgetFact(repoText: string, id: string, reason: string): Promise<OwnerActionResult> {
+  async forgetFact(
+    repoText: string,
+    id: string,
+    reason: string,
+    signed: { readonly at?: string | undefined; readonly assertion?: unknown } = {},
+    signer?: RulingSigner,
+  ): Promise<OwnerActionResult> {
     try {
       const repo = parseRepoName(repoText);
-      const { fact, already } = await this.deps.memory.retire(repo, id, reason, "owner");
+      const facts = await this.deps.memory.facts(repo);
+      const fact = facts.find((f) => f.id === id);
+      let signature;
+      // The same rule `MemoryStore.retire` decides by, here to ask for the passkey or say what to do
+      // in the page's words. The store decides again under the lock, and only its answer counts.
+      const standing = fact === undefined ? "ordinary" : await rulingStanding(this.deps.stateDir, repo, fact);
+      if (standing === "unreadable") throw new Error(rulingKeyUnreadableOnPage(id));
+      if (standing === "verified") {
+        if (signer === undefined) throw new Error("retiring an owner ruling needs your passkey, which signs only on the localhost page");
+        if (signed.at === undefined || signed.assertion === undefined) throw new Error("retiring an owner ruling needs your passkey");
+        signature = await signer.verifyRulingRetire({ repo, id, reason: cleanShort(reason, "the reason"), at: signed.at }, signed.assertion as never);
+      }
+      const { fact: done, already } = await this.deps.memory.retire(repo, id, reason, "owner", signature);
       const command = actionCommand({ kind: "memory-forget", repo, id, reason });
-      if (already) return { command, text: `${fact.id} is already retired, since ${fact.retired.at.slice(0, 10)}.` };
-      return { command, text: `Retired ${fact.id} for ${repo}.` };
+      if (already) return { command, text: `${done.id} is already retired, since ${done.retired.at.slice(0, 10)}.` };
+      return { command, text: `Retired ${done.id} for ${repo}.` };
+    } catch (error) {
+      throw new Refusal(safeText(errorMessage(error)));
+    }
+  }
+
+  /**
+   * The passkey options and exact content for retiring one owner ruling, only
+   * for a live fact whose ruling verifies.
+   */
+  async forgetChallenge(repoText: string, id: string, reason: string, signer?: RulingSigner): Promise<MemoryRetireChallenge> {
+    try {
+      if (signer === undefined) throw new Error(RULING_LOCAL_ONLY);
+      const repo = parseRepoName(repoText);
+      const clean = cleanShort(reason, "the reason");
+      const facts = await this.deps.memory.facts(repo);
+      const fact = facts.find((f) => f.id === id);
+      if (fact === undefined || fact.retired !== undefined || !(await rulingChecks(this.deps.stateDir, repo, [fact])).verified.has(id)) {
+        throw new Error(`${id} is not an owner ruling; retire it without a passkey`);
+      }
+      const retire = { repo, id, reason: clean, at: new Date(this.deps.clock.now()).toISOString() };
+      return { options: (await signer.rulingRetireOptions(retire)) as unknown as Record<string, unknown>, retire };
+    } catch (error) {
+      throw new Refusal(safeText(errorMessage(error)));
+    }
+  }
+
+  /**
+   * The passkey options and exact content for one owner ruling: the live fact
+   * the text repeats, with its own id and stored text, or a new fact id.
+   */
+  async rulingChallenge(repoText: string, text: string, signer?: RulingSigner): Promise<MemoryRulingChallenge> {
+    let repo: string;
+    let clean: string;
+    try {
+      repo = parseRepoName(repoText);
+      clean = cleanFact(text);
+    } catch (error) {
+      throw new InvalidRequest(safeText(errorMessage(error)));
+    }
+    try {
+      if (signer === undefined) throw new Error(RULING_LOCAL_ONLY);
+      const facts = await this.deps.memory.facts(repo);
+      const known = liveRepeat(facts, clean);
+      const ruling = { repo, id: known?.id ?? newFactId(facts), text: known?.text ?? clean, at: new Date(this.deps.clock.now()).toISOString() };
+      return { options: (await signer.rulingOptions(ruling)) as unknown as Record<string, unknown>, ruling };
+    } catch (error) {
+      throw new Refusal(safeText(errorMessage(error)));
+    }
+  }
+
+  /** Checks the owner's signature over exactly `content` and stores the ruling. */
+  async rule(content: MemoryRulingContent, assertion: unknown, signer?: RulingSigner): Promise<MemoryRulingResult> {
+    try {
+      if (signer === undefined) throw new Error(RULING_LOCAL_ONLY);
+      const { repo, id, text, at } = content;
+      const signature = await signer.verifyRuling({ repo, id, text, at }, assertion as never);
+      const fact = await this.deps.memory.rule({ repo, id, text, at }, signature);
+      return { id: fact.id, text: safeText(`${fact.id} is an owner ruling for ${repo}.`) };
     } catch (error) {
       throw new Refusal(safeText(errorMessage(error)));
     }
@@ -406,7 +503,8 @@ export class AdminService {
 }
 
 /** One fact for the Memory page. Text a session wrote passes through `safeText`. */
-function memoryFactRow(f: Fact): MemoryFactRow {
+function memoryFactRow(f: Fact, checks: RulingChecks): MemoryFactRow {
+  const problem = checks.problems.get(f.id);
   const saved = f.seen[0] ?? lastSeen(f);
   const newest = lastSeen(f);
   return {
@@ -419,6 +517,8 @@ function memoryFactRow(f: Fact): MemoryFactRow {
     seen: f.seen.length,
     ...(f.recalled !== undefined ? { recalled: { count: f.recalled.count, at: f.recalled.at } } : {}),
     ...(f.retired !== undefined ? { retired: { at: f.retired.at, by: safeText(f.retired.by), reason: safeText(f.retired.reason) } } : {}),
+    ...(checks.verified.has(f.id) && f.ruling !== undefined ? { ruling: { at: f.ruling.at } } : {}),
+    ...(problem !== undefined ? { rulingProblem: safeText(problem) } : {}),
   };
 }
 
@@ -446,6 +546,7 @@ function findingRow(f: LoggedFinding, tracks: readonly string[] | undefined): Fi
     lastSeen: f.seen.at(-1)?.at ?? "",
     ...(unfinished !== undefined ? { promotion: { track: safeText(unfinished.track), ...(unfinished.issue !== undefined ? { issue: safeText(unfinished.issue) } : {}) } } : {}),
     tracks: offered,
+    related: findingRelated(f.id, unfinished),
   };
 }
 
@@ -470,33 +571,60 @@ const ELSEWHERE: Readonly<Record<string, string>> = { "sessions.agents": "Set ea
  * the type, choices and range the schema allows: the All settings section
  * builds its inputs from these, so a new setting shows up without page work.
  */
-export function configFields(config: KlyroConfig, raw: RawConfig): ConfigField[] {
+export function configFields(config: KlyroConfig, raw: RawConfig, runtimeOf: RuntimeOf = configRuntimeOf(config)): ConfigField[] {
   const root = z.toJSONSchema(configSchema, { io: "input", unrepresentable: "any" }) as JsonSchema;
+  const catalog = catalogChoices(config, runtimeOf);
   const fields: ConfigField[] = [];
   const walk = (schema: JsonSchema, path: readonly string[]) => {
     for (const [name, child] of Object.entries(schema.properties ?? {})) {
       const keyPath = [...path, name];
       const key = keyPath.join(".");
-      if (key === "version") continue;
+      // An old key is still read but never set from the page: its runtimes.claude-code key is.
+      if (key === "version" || Object.hasOwn(LEGACY_RUNTIME_KEYS, key)) continue;
       const nested = child.type === "object" && child.properties !== undefined && ELSEWHERE[key] === undefined;
       if (nested) {
         walk(child, keyPath);
         continue;
       }
-      fields.push(field(key, keyPath, child, config, raw));
+      fields.push(field(key, keyPath, child, config, raw, catalog[key]));
     }
   };
   walk(root, []);
   return fields;
 }
 
-function field(key: string, path: readonly string[], schema: JsonSchema, config: KlyroConfig, raw: RawConfig): ConfigField {
+/**
+ * The choices of the keys the schema holds as plain strings because the
+ * role's runtime decides them: each effort, from that runtime's catalog, and
+ * each model where the runtime takes no model outside its list.
+ */
+function catalogChoices(config: KlyroConfig, runtimeOf: RuntimeOf): Readonly<Record<string, readonly string[]>> {
+  const catalog = (id: string) => runtimeOf(id).catalog;
+  const choices: Record<string, readonly string[]> = {};
+  const add = (prefix: string, id: string, keys: readonly ("model" | "effort")[]) => {
+    const { models, acceptsOtherModels, effortLevels } = catalog(id);
+    for (const key of keys) {
+      if (key === "effort") choices[`${prefix}.effort`] = effortLevels;
+      else if (!acceptsOtherModels) choices[`${prefix}.model`] = models;
+    }
+  };
+  for (const role of ["manager", "worker", "triage"] as const) add(`sessions.${role}`, sessionRoleRuntime(config, role), ["model", "effort"]);
+  add("sessions.worker.small", sessionRoleRuntime(config, "worker"), ["model", "effort"]);
+  const blind = catalog(inboxBlindPickRuntime(config));
+  if (!blind.acceptsOtherModels) choices["inbox.blindPickModel"] = blind.models;
+  return choices;
+}
+
+function field(key: string, path: readonly string[], schema: JsonSchema, config: KlyroConfig, raw: RawConfig, catalog?: readonly string[]): ConfigField {
   const options = schema.anyOf ?? [schema];
   const nullable = options.some((o) => o.type === "null");
   const main = options.find((o) => o.type !== "null") ?? schema;
   let type: ConfigFieldType;
   let choices: readonly string[] | undefined;
-  if (main.enum !== undefined) {
+  if (catalog !== undefined) {
+    type = "enum";
+    choices = catalog;
+  } else if (main.enum !== undefined) {
     type = "enum";
     choices = main.enum.map(String);
   } else if (main.type === "boolean") type = "boolean";
@@ -507,7 +635,8 @@ function field(key: string, path: readonly string[], schema: JsonSchema, config:
     type = "list";
     if (main.items?.enum !== undefined) choices = main.items.enum.map(String);
   } else type = "object";
-  const readOnly = ELSEWHERE[key];
+  // A runtime with no effort setting has nothing to pick: the Settings and Roles pages hide that row, so here it is read-only.
+  const readOnly = ELSEWHERE[key] ?? (catalog?.length === 0 && key.endsWith(".effort") ? "This role's runtime has no effort setting." : undefined);
   return {
     key,
     group: path.length === 1 ? "general" : (path[0] ?? "general"),

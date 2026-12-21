@@ -16,12 +16,11 @@ import { activityFile, recordActivity } from "../src/sessions/activity.js";
 import { awaitsRestore } from "../src/sessions/restore.js";
 import { exitedFile, SessionService, type SessionState, type SessionView } from "../src/sessions/service.js";
 import type { TrackEntry } from "../src/tracks/registry.js";
-import { parseIssueRef } from "../src/tickets/ref.js";
 import { parseTicketRef, type TicketRef } from "../src/refs.js";
 import { FakeClock, tempDir } from "./helpers.js";
 
 const DAY = 24 * 60 * 60_000;
-const name = (ref: string) => SessionService.nameFor("worker", parseIssueRef(ref));
+const name = (ref: string) => SessionService.nameFor("worker", parseTicketRef(ref));
 /** A fake commit id: git ids are 40 hex digits. */
 const sha = (s: string) => s.padEnd(40, "0");
 
@@ -310,7 +309,24 @@ describe("Janitor: worktrees", () => {
       "local-only files: .env.local, data/app.sqlite",
       "local-only commits: 1 made on a detached HEAD that no branch holds",
     ]);
+    // The ignored files' first segments, so the disk check can name what keeps it; none on a kept commit.
+    expect(report.kept.map((k) => k.ignored)).toEqual([[".env.local", "data/"], undefined]);
     expect(world.removed).toEqual([]);
+  });
+
+  it("saves at most 20 ignored names for a kept worktree and counts the rest apart", async () => {
+    const { world, janitor } = await setup({ tickets: { "o/r#1": { status: "done", closed: true } } });
+    await world.addWorktree(1, { head: "a1", ignored: Array.from({ length: 25 }, (_, i) => `f${String(i).padStart(2, "0")}.db`) });
+    const report = await janitor.sweep();
+    expect(report.kept[0]?.ignored).toHaveLength(20);
+    expect(report.kept[0]?.ignoredMore).toBe(5);
+  });
+
+  it("removes a worktree that holds only a .zuke folder, a disposable cache by default", async () => {
+    const { world, janitor } = await setup({ tickets: { "o/r#1": { status: "done", closed: true } } });
+    await world.addWorktree(1, { head: "a1", ignored: [".zuke/", "node_modules/"] });
+    const report = await janitor.sweep();
+    expect(report.kept).toEqual([]);
   });
 
   it("keeps a worktree with a submodule without asking git for its status", async () => {
@@ -870,11 +886,11 @@ describe("Janitor against real git", () => {
     const marker = join(stateDir, "pwned");
     await trap(join(repo, ".git", "hooks", "post-checkout"), marker);
     const ws = new Workspaces(run, stateDir);
-    await ws.ensureWorktree(parseIssueRef("o/r#5"));
+    await ws.ensureWorktree(parseTicketRef("o/r#5"));
     expect(await exists(join(stateDir, "worktrees", "o", "r", "5", ".gitignore"))).toBe(true);
     expect(await exists(marker)).toBe(false);
     await g(repo, "config", "core.hooksPath", join(stateDir, "hooks"));
-    await expect(ws.ensureWorktree(parseIssueRef("o/r#6"))).rejects.toThrow(/sets core.hookspath/);
+    await expect(ws.ensureWorktree(parseTicketRef("o/r#6"))).rejects.toThrow(/sets core.hookspath/);
   });
 });
 

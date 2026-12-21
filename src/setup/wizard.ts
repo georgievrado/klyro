@@ -1,4 +1,5 @@
-import { IssueRefError, formatIssueRef, parseIssueRef } from "../tickets/ref.js";
+import { repoAccess } from "../codehost/access.js";
+import { formatTicketRef, parseTicketRef, TicketRefError } from "../refs.js";
 
 /**
  * The setup wizard `./zuke setup` runs: it walks a new owner through
@@ -80,9 +81,11 @@ interface Tool {
   readonly hint: string;
 }
 
+const github = repoAccess.github;
+
 export const TOOLS: readonly Tool[] = [
   { name: "git", probe: ["--version"], brew: "git", hint: "install git with your package manager" },
-  { name: "gh", probe: ["--version"], brew: "gh", hint: "install the GitHub CLI: https://cli.github.com" },
+  { name: github.cli.program, probe: [github.cli.versionArg], brew: github.cli.brew, hint: github.cli.installHint },
   { name: "tmux", probe: ["-V"], brew: "tmux", hint: "install tmux with your package manager" },
   { name: "claude", probe: ["--version"], hint: "install Claude Code: https://docs.claude.com/en/docs/claude-code/setup" },
   { name: "gitleaks", probe: ["version"], brew: "gitleaks", hint: "install gitleaks, which the quality gate runs: https://github.com/gitleaks/gitleaks" },
@@ -157,9 +160,9 @@ async function toolsStep(deps: WizardDeps): Promise<Omit<StepResult, "step">> {
   for (const tool of missing) io.say(`missing: ${tool.name} (${tool.hint})`);
   const problems = missing.map((tool) => tool.name);
 
-  if (!missing.some((tool) => tool.name === "gh") && (await deps.run("gh", ["auth", "status"])).code !== 0) {
-    if (await io.confirm("The GitHub CLI is not signed in. Run `gh auth login` now?", true)) await deps.interactive("gh", ["auth", "login"]);
-    if ((await deps.run("gh", ["auth", "status"])).code !== 0) problems.push("gh is not signed in");
+  if (!missing.some((tool) => tool.name === github.cli.program) && !(await github.signedIn(deps.run))) {
+    if (await io.confirm("The GitHub CLI is not signed in. Run `gh auth login` now?", true)) await github.signIn(deps.interactive);
+    if (!(await github.signedIn(deps.run))) problems.push("gh is not signed in");
   }
 
   const node = await deps.run("node", ["--version"]);
@@ -298,15 +301,15 @@ async function trackStep(deps: WizardDeps): Promise<Omit<StepResult, "step">> {
   const text = await askUntil(io, "Track to add (owner/repo#123 or an issue link; Enter skips)", "", (value) => {
     if (value === "") return undefined;
     try {
-      parseIssueRef(value);
+      parseTicketRef(value);
       return undefined;
     } catch (error) {
-      if (error instanceof IssueRefError) return error.message;
+      if (error instanceof TicketRefError) return error.message;
       throw error;
     }
   });
   if (text === "") return tracks.length > 0 ? { outcome: "done", detail: `${tracks.length} already` } : { outcome: "skipped", detail: "no track yet; `klyro track add owner/repo#n`" };
-  const ref = formatIssueRef(parseIssueRef(text));
+  const ref = formatTicketRef(parseTicketRef(text));
   if ((await deps.klyroInteractive(["track", "add", ref])) !== 0) return { outcome: "attention", detail: `\`klyro track add ${ref}\` failed` };
   if (!(await io.confirm(`Start the track's manager session now (\`klyro session start manager ${ref}\`)?`, true))) {
     return { outcome: "done", detail: `added ${ref}; manager not started` };

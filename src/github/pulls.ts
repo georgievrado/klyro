@@ -1,8 +1,8 @@
-import { ticketRepo, ticketShortId, ticketUrl, type ChangeRef, formatChangeRef, type TicketRef } from "../refs.js";
+import { type ChangeRef, formatChangeRef, type TicketRef } from "../refs.js";
 import type { GitHubClient } from "./client.js";
 import { changeFromParts, githubParts, refFromNameWithOwner } from "./refs.js";
 import type { PullFile } from "../pipeline/dependencies.js";
-import type { CheckRunSummary, ChecksState, CommitStatus, LinkedPull, MergeState, ReviewDecision, ReviewSnapshot, ReviewThread, HeadChecks } from "../codehost/codehost.js";
+import type { ChangeRead, CheckRunSummary, ChecksState, CommitStatus, FindingThread, FindingThreadsRead, LinkedPull, MergeState, ReviewDecision, ReviewSnapshot, ReviewThread, HeadChecks } from "../codehost/codehost.js";
 
 export type { CheckRunSummary, ChecksState, CommitStatus, LinkedPull, MergeState, ReviewDecision, ReviewThread } from "../codehost/codehost.js";
 
@@ -18,7 +18,12 @@ export const SAFE_ID = /^[A-Za-z0-9_=-]{1,100}$/;
 
 const PULLS_PER_TICKET = 10;
 
-const PULL_FIELDS = `
+const LINKED_PULLS_QUERY = `
+query KlyroLinkedPulls($owner: String!, $repo: String!, $number: Int!, $withChecks: Boolean!, $checksApp: Int) {
+  repository(owner: $owner, name: $repo) {
+    issue(number: $number) {
+      closedByPullRequestsReferences(first: ${PULLS_PER_TICKET}, includeClosedPrs: true) {
+        nodes {
           number url state isDraft mergedAt headRefName headRefOid baseRefName mergeable mergeStateStatus reviewDecision
           author { login }
           repository { nameWithOwner defaultBranchRef { name } }
@@ -30,21 +35,8 @@ const PULL_FIELDS = `
           closingIssuesReferences(first: 1) { totalCount }
           latestOpinionatedReviews(first: 100, writersOnly: true) { nodes { id submittedAt state author { login } commit { oid } } }
           reviewThreads(first: 100) { nodes { id isResolved comments(first: 1) { nodes { author { __typename login } } } } }
-`;
-const LINKED_PULLS_QUERY = `
-query KlyroLinkedPulls($owner: String!, $repo: String!, $number: Int!, $withChecks: Boolean!, $checksApp: Int) {
-  repository(owner: $owner, name: $repo) {
-    issue(number: $number) {
-      closedByPullRequestsReferences(first: ${PULLS_PER_TICKET}, includeClosedPrs: true) { nodes { ${PULL_FIELDS} } }
-    }
-  }
-}`;
-
-const LINEAR_PULLS = `query KlyroLinearPulls($owner:String!, $repo:String!, $branch:String!, $withChecks:Boolean!, $checksApp:Int) {
-  repository(owner:$owner, name:$repo) {
-    pullRequests(headRefName:$branch, first:50, orderBy:{field:CREATED_AT,direction:DESC}) {
-      pageInfo { hasNextPage }
-      nodes { body isCrossRepository ${PULL_FIELDS} }
+        }
+      }
     }
   }
 }`;
@@ -110,24 +102,6 @@ export async function fetchLinkedPulls(
   options: { checksApp?: number | null } = {},
 ): Promise<LinkedPull[]> {
   const checksApp = typeof options.checksApp === "number" ? options.checksApp : null;
-  if (ticket.provider === "linear") {
-    const [owner, repo] = ticketRepo(ticket).split("/");
-    const branch = "klyro/" + ticketShortId(ticket);
-    type Pull = GqlPull & { body: string; isCrossRepository: boolean };
-    const data = await client.graphql<{ repository: { pullRequests: { nodes: Pull[]; pageInfo: { hasNextPage: boolean } } } }>(
-      LINEAR_PULLS, { owner, repo, branch, checksApp, withChecks: checksApp !== null });
-    const pulls = data.repository.pullRequests;
-    if (pulls.pageInfo.hasNextPage) throw new Error("Too many PRs on the Linear ticket branch");
-    const result = [];
-    for (const p of pulls.nodes) {
-      if (p.isCrossRepository || p.headRefName !== branch) continue;
-      const links = p.body.split(/\r?\n/).map(line => line.trim()).filter(line => /^Linear:/i.test(line));
-      if (links.length !== 1 || links[0] !== "Linear: " + ticketUrl(ticket)) continue;
-      if (p.closingIssuesReferences?.totalCount !== 0) throw new Error("Linear PR also closes GitHub issues");
-      result.push({ ...toPull(p), closesCount: 1 });
-    }
-    return result;
-  }
   const data = await client.graphql<{
     repository: { issue: { closedByPullRequestsReferences: { nodes: Array<GqlPull | null> | null } } | null } | null;
   }>(LINKED_PULLS_QUERY, {
@@ -331,14 +305,108 @@ export async function setCommitStatus(
   });
 }
 
-/** A pull request's body and head, read fresh. */
-export async function readPull(client: GitHubClient, pull: ChangeRef): Promise<{ body: string; headSha: string }> {
+/** A pull request's body, head, base branch and state, read fresh. */
+export async function readPull(client: GitHubClient, pull: ChangeRef): Promise<ChangeRead> {
   const { data } = await client.rest.pulls.get(pullParams(pull));
-  return { body: data.body ?? "", headSha: data.head.sha };
+  const state = data.merged === true ? "merged" : data.state === "open" ? "open" : "closed";
+  return { body: data.body ?? "", headSha: data.head.sha, baseRef: data.base.ref, state };
 }
 
 export async function setPullBody(client: GitHubClient, pull: ChangeRef, body: string): Promise<void> {
   await client.rest.pulls.update({ ...pullParams(pull), body });
+}
+
+/** Posts a top-level comment on a pull request (GitHub keeps them as issue comments). */
+export async function postPullComment(client: GitHubClient, pull: ChangeRef, body: string): Promise<void> {
+  const { owner, repo, number } = githubParts(pull);
+  await client.rest.issues.createComment({ owner, repo, issue_number: number, body });
+}
+
+/** How many review threads, and comments per thread, one held-finding read takes. */
+const FINDING_THREADS = 100;
+const FINDING_COMMENTS = 100;
+/** How many of the PR's conversation comments one held-finding read takes: the newest ones. */
+const FINDING_PR_COMMENTS = 100;
+
+const FINDING_THREADS_QUERY = `
+query KlyroFindingThreads($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      author { login }
+      headRefOid
+      reviews(last: 50, states: [CHANGES_REQUESTED]) { nodes { author { __typename login } commit { oid } submittedAt } }
+      reviewThreads(first: ${FINDING_THREADS}) { nodes { id path line comments(first: ${FINDING_COMMENTS}) { totalCount nodes { author { __typename login } body createdAt } } } }
+      comments(last: ${FINDING_PR_COMMENTS}) { nodes { author { __typename login } editor { __typename login } body createdAt lastEditedAt } }
+    }
+  }
+}`;
+
+type GqlAuthor = { __typename?: string; login: string } | null;
+
+interface GqlFindingThreads {
+  repository: {
+    pullRequest: {
+      author: { login: string } | null;
+      headRefOid: string;
+      reviews: { nodes: Array<{ author: GqlAuthor; commit: { oid: string } | null; submittedAt: string | null } | null> | null } | null;
+      reviewThreads: {
+        nodes: Array<{
+          id: string;
+          path: string | null;
+          line: number | null;
+          comments: { totalCount: number; nodes: Array<{ author: GqlAuthor; body: string | null; createdAt: string } | null> | null } | null;
+        } | null> | null;
+      } | null;
+      comments: {
+        nodes: Array<{ author: GqlAuthor; editor: GqlAuthor; body: string | null; createdAt: string; lastEditedAt: string | null } | null> | null;
+      } | null;
+    } | null;
+  } | null;
+}
+
+/**
+ * A PR's review threads with their comments, its head, its
+ * CHANGES_REQUESTED reviews and its newest conversation comments (with
+ * their editor, so a Bot comment a person edited can be told apart), in one
+ * GraphQL read. The comment text is data
+ * for the held-finding check only. A thread with an unsafe id, or more
+ * comments than one read takes (a later one could change its outcome), is
+ * dropped.
+ */
+export async function fetchFindingThreads(client: GitHubClient, pr: ChangeRef): Promise<FindingThreadsRead> {
+  const data = await client.graphql<GqlFindingThreads>(FINDING_THREADS_QUERY, { ...githubParts(pr) });
+  const pull = data.repository?.pullRequest;
+  if (pull === null || pull === undefined) throw new Error(`GitHub has no pull request ${formatChangeRef(pr)}`);
+  const who = (author: GqlAuthor) => ({ author: author?.login ?? "", bot: author !== null && author.__typename === "Bot" });
+  const threads: FindingThread[] = [];
+  for (const t of pull.reviewThreads?.nodes ?? []) {
+    if (t === null || typeof t.id !== "string" || !SAFE_ID.test(t.id)) continue;
+    const comments = t.comments;
+    if (comments === null || comments.totalCount > FINDING_COMMENTS) continue;
+    threads.push({
+      id: t.id,
+      ...(typeof t.path === "string" ? { path: t.path } : {}),
+      ...(typeof t.line === "number" ? { line: t.line } : {}),
+      comments: (comments.nodes ?? []).filter((c) => c !== null).map((c) => ({ ...who(c.author), body: c.body ?? "", at: c.createdAt })),
+    });
+  }
+  return {
+    author: pull.author?.login ?? "",
+    headSha: pull.headRefOid,
+    changesReviews: (pull.reviews?.nodes ?? [])
+      .filter((r) => r !== null)
+      .map((r) => ({ ...who(r.author), commit: r.commit?.oid ?? "", at: r.submittedAt ?? "" })),
+    threads,
+    comments: (pull.comments?.nodes ?? [])
+      .filter((c) => c !== null)
+      .map((c) => ({
+        ...who(c.author),
+        body: c.body ?? "",
+        at: c.createdAt,
+        ...(typeof c.lastEditedAt === "string" ? { editedAt: c.lastEditedAt } : {}),
+        ...(c.editor !== null && c.editor !== undefined ? { editedBy: c.editor.login, editedByBot: c.editor.__typename === "Bot" } : {}),
+      })),
+  };
 }
 
 /** The REST parameters that name a pull request. */

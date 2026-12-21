@@ -1,4 +1,4 @@
 ---
 type: feature
 ---
-Use Linear parents and children as tracks and tickets while keeping pull requests on GitHub. Browse the latest team sync on Now and add a parent to run its children through the existing pipeline.
+Configure a Linear team as a ticket tracker with GitHub as its code host. The adapter checks the current document revision before accepting an owner-reviewed brief.

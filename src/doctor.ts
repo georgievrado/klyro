@@ -1,18 +1,25 @@
 import { randomBytes } from "node:crypto";
-import { readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { ConfigError, loadConfig } from "./config.js";
+import { ConfigError, type KlyroConfig, loadConfig, parseConfig, providersInUse } from "./config.js";
+import { ticketRepoKey, type ProviderId } from "./refs.js";
+import { resolveRuntime, roleRuntime } from "./runtimes/index.js";
 import type { Runner } from "./exec.js";
 import { ensurePrivateDir, writeFileAtomic } from "./fsutil.js";
-import { type BranchProtection, bypassGaps, readBranchProtection, ruleGaps } from "./github/protection.js";
-import { SearchCache } from "./github/search-cache.js";
+import { repoAccess } from "./codehost/access.js";
+import { type BranchProtection, SignInTimeoutError } from "./codehost/codehost.js";
+import { createCodeHosts } from "./codehost/registry.js";
+import { createReadCache } from "./tracker/registry.js";
 import { type SandboxSupport, sandboxReadiness } from "./sessions/sandbox.js";
 import type { TrackJson } from "./github/ref-json.js";
-import { fromTicketRef } from "./tickets/ref.js";
+import { githubParts } from "./github/refs.js";
 import { TrackRegistry } from "./tracks/registry.js";
 import { trackKey } from "./tracks/service.js";
-import { createGitHubClient, fetchViewer, type GitHubClientOptions } from "./github/client.js";
-import { resolveToken, TokenTimeoutError } from "./github/token.js";
+import { z } from "zod";
+import { APP_KEY_FILE, appKeyProblem, type InstallationState, isAppCallError, readApp, readAppKey, readInstallation } from "./github/app.js";
+import { type BudgetView, budgetTarget, GITHUB_BUDGET_CHECK, pruneBudget, readBudget } from "./github/budget.js";
+import { GitHubCodeHost, type GitHubConnection, obtainCredentials, type TokenAccess } from "./github/codehost.js";
+import { rateLimitedUntil } from "./github/tracker.js";
 import type { Env, KlyroPaths } from "./paths.js";
 import { JOBS } from "./install.js";
 import { detectPlatform } from "./platform/index.js";
@@ -29,9 +36,10 @@ import { readRestoreFile } from "./sessions/restore.js";
 import { safeText } from "./text.js";
 import { ClerkStateStore, healthStalls } from "./pipeline/state.js";
 import { stallLine } from "./pipeline/watchdog.js";
-import { claudeProjectsDir, readResumedAt, readTriageRuns, TRIAGE_SESSION, triagePause } from "./triage-cost.js";
-import { backendUrl, checkServe, ServeRecordStore } from "./remote/serve.js";
-import { Tailscale } from "./remote/tailscale.js";
+import { readResumedAt, readTriageRuns, TRIAGE_SESSION, triagePause } from "./triage-cost.js";
+import { backendUrl, checkServe, type ServeRecord, ServeRecordStore } from "./remote/serve.js";
+import { Tailscale, type TailscaleSelf } from "./remote/tailscale.js";
+import { judgeKeyExchange, type KeyExchange, probeKeyExchange } from "./remote/key-exchange.js";
 import { RemoteKeyStore } from "./decisions/remote-keys.js";
 import { actionFix, type CheckFix, configCommand } from "./web/shared-admin.js";
 
@@ -58,7 +66,11 @@ export interface DoctorDeps {
   /** The clone Klyro runs from; with it, doctor checks the clone and its build are current. */
   readonly root?: string;
   /** Lets tests reach a fake GitHub. */
-  readonly github?: Pick<GitHubClientOptions, "fetch" | "throttle">;
+  readonly github?: Pick<GitHubConnection, "fetch" | "throttle">;
+  /** Reads the TLS key exchange of a host's HTTPS port; tests pass a fake. Defaults to probeKeyExchange. */
+  readonly keyExchange?: (host: string, port: number) => Promise<KeyExchange>;
+  /** Node's OpenSSL version; defaults to process.versions.openssl. */
+  readonly openssl?: string;
 }
 
 const MIN_NODE: readonly [number, number] = [26, 0];
@@ -78,13 +90,20 @@ export function tmuxTooOld(versionLine: string): boolean {
 /** Tools Klyro runs, with the argument that makes each print its version. */
 const TOOLS: ReadonlyArray<readonly [string, string, string]> = [
   ["git", "--version", "needed for worktrees"],
-  ["gh", "--version", "needed for GitHub sign-in"],
+  [repoAccess.github.cli.program, repoAccess.github.cli.versionArg, "needed for GitHub sign-in"],
   ["tmux", "-V", "runs manager and worker sessions"],
   ["claude", "--version", "the Claude Code CLI"],
 ];
 
 /** Runs every setup check. Never throws: a check that errors reports `fail`. */
 export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
+  const remote = remoteReads(deps);
+  // Read once for the providers checks; the config and sandbox checks keep their own reads.
+  const config = await loadConfig(deps.paths.configFile).then(
+    (loaded) => loaded.config,
+    () => undefined,
+  );
+  const inUse = providersInUse(config ?? parseConfig({}));
   const checks: Array<Promise<CheckResult>> = [
     guard("node", async () => checkNode(deps.nodeVersion)),
     guard("platform", async () => {
@@ -156,11 +175,30 @@ export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
     guard("disk", () => checkDisk(deps)),
     guard("sessions", () => checkRestore(deps)),
     guard("stalls", () => checkStalls(deps)),
-    guard("remote", () => checkRemote(deps)),
-    checkGitHub(deps),
+    guard("remote", () => checkRemote(deps, remote)),
+    guard("key exchange", () => checkKeyExchange(deps, remote)),
+    guard("providers", async () => checkProviders(config, inUse)),
+    ...inUse.map((id) => PROVIDER_CHECKS[id](deps)),
+    guard(GITHUB_BUDGET_CHECK, () => checkGitHubBudget(deps)),
     guard("branch protection", () => checkBranchProtection(deps)),
+    guard("checks app", () => checkChecksApp(deps)),
   ];
   return Promise.all(checks);
+}
+
+/** What the remote and key exchange checks both read, each read at most once per doctor run, and only when a check asks. */
+interface RemoteReads {
+  record(): Promise<ServeRecord | undefined>;
+  self(): Promise<TailscaleSelf>;
+}
+
+function remoteReads(deps: DoctorDeps): RemoteReads {
+  let record: Promise<ServeRecord | undefined> | undefined;
+  let self: Promise<TailscaleSelf> | undefined;
+  return {
+    record: () => (record ??= new ServeRecordStore(join(deps.paths.stateDir, "remote-serve.json")).read()),
+    self: () => (self ??= new Tailscale(deps.run).self()),
+  };
 }
 
 /**
@@ -168,7 +206,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
  * tailscale serve as setup added it, pointing at Klyro, with funnel off.
  * Nothing runs while remote access is off.
  */
-async function checkRemote(deps: DoctorDeps): Promise<Omit<CheckResult, "name">> {
+async function checkRemote(deps: DoctorDeps, reads: RemoteReads): Promise<Omit<CheckResult, "name">> {
   let remote;
   try {
     remote = (await loadConfig(deps.paths.configFile)).config.remote;
@@ -176,11 +214,11 @@ async function checkRemote(deps: DoctorDeps): Promise<Omit<CheckResult, "name">>
     return { status: "ok", detail: "see the config check" };
   }
   if (!remote.enabled || remote.login === null) return { status: "ok", detail: "off" };
-  const record = await new ServeRecordStore(join(deps.paths.stateDir, "remote-serve.json")).read();
+  const record = await reads.record();
   const tailscale = new Tailscale(deps.run);
   let health;
   try {
-    const [self, status] = await Promise.all([tailscale.self(), tailscale.serveStatus()]);
+    const [self, status] = await Promise.all([reads.self(), tailscale.serveStatus()]);
     health = checkServe(status, record, self.dnsName, backendUrl(remote.port));
   } catch (error) {
     return { status: "warn", detail: `remote access is on, but Tailscale could not be read: ${(error as Error).message}` };
@@ -192,6 +230,41 @@ async function checkRemote(deps: DoctorDeps): Promise<Omit<CheckResult, "name">>
   return health.ok
     ? { status: "ok", detail: `on for ${remote.login}: ${health.detail}; ${signers}; ${full}` }
     : { status: "warn", detail: `${health.detail}; ${signers}; ${full}`, fixes: [{ kind: "page", page: "/settings", section: "access", label: "Set up remote access again in Settings", command: "klyro remote setup" }] };
+}
+
+/**
+ * The TLS key exchange of the remote portal's endpoint (docs/security/crypto-policy.md
+ * "Key exchange"). tailscale serve terminates its TLS, so doctor connects to
+ * it as a client, with certificate checks on, and reads the group. It never
+ * fails: anything that stops it from probing is the remote check's to report.
+ */
+async function checkKeyExchange(deps: DoctorDeps, reads: RemoteReads): Promise<Omit<CheckResult, "name">> {
+  let remote;
+  try {
+    remote = (await loadConfig(deps.paths.configFile)).config.remote;
+  } catch {
+    return { status: "ok", detail: "see the config check" };
+  }
+  if (!remote.enabled || remote.login === null) return { status: "ok", detail: "remote access off; Klyro terminates no TLS itself" };
+  let host;
+  let port;
+  try {
+    const record = await reads.record();
+    host = record === undefined ? "" : (await reads.self()).dnsName;
+    port = record?.port;
+  } catch {
+    return { status: "ok", detail: "not checked: see the remote check" };
+  }
+  if (port === undefined || host === "") return { status: "ok", detail: "not checked: see the remote check" };
+  const where = `https://${host}:${port}`;
+  const probe = deps.keyExchange ?? ((h: string, p: number) => probeKeyExchange({ host: h, port: p, servername: h }));
+  let result;
+  try {
+    result = await probe(host, port);
+  } catch (error) {
+    return { status: "warn", detail: `could not connect to ${where}: ${(error as Error).message}` };
+  }
+  return judgeKeyExchange(result, where, deps.openssl ?? process.versions.openssl);
 }
 
 /**
@@ -342,7 +415,6 @@ async function checkTriage(deps: DoctorDeps): Promise<Omit<CheckResult, "name">>
   const runs = await readTriageRuns({
     stateDir: deps.paths.stateDir,
     friction: await new FrictionLog({ stateDir: deps.paths.stateDir, clock: systemClock }).read(),
-    projectsDir: claudeProjectsDir(deps.env, deps.home),
     usage: false,
   });
   const inFlight = (await deps.run("tmux", ["has-session", "-t", `=${TRIAGE_SESSION}`], { timeoutMs: 10_000 })).code === 0;
@@ -354,12 +426,12 @@ async function checkTriage(deps: DoctorDeps): Promise<Omit<CheckResult, "name">>
 }
 
 async function checkGitHub(deps: DoctorDeps): Promise<CheckResult> {
-  let token;
+  let credentials;
   try {
-    token = await resolveToken(deps.env, deps.run);
+    credentials = await obtainCredentials(deps.env, deps.run, { ...deps.github, maxRetryAfterSeconds: 0, onWarn: () => {}, budget: budgetTarget(deps.paths.stateDir, deps.env, doctorClock(deps)) });
   } catch (error) {
     // Says nothing about the sign-in, so it must not send the owner to sign in again.
-    if (error instanceof TokenTimeoutError) {
+    if (error instanceof SignInTimeoutError) {
       return { name: "github", status: "warn", detail: `not checked: ${error.message}. The machine may be busy; run the checks again` };
     }
     return {
@@ -370,20 +442,64 @@ async function checkGitHub(deps: DoctorDeps): Promise<CheckResult> {
     };
   }
   return guard("github", async () => {
-    const client = createGitHubClient({
-      token: token.token,
-      ...deps.github,
-      maxRetryAfterSeconds: 0,
-      onWarn: () => {},
-    });
-    const viewer = await fetchViewer(client);
+    const host = new GitHubCodeHost(credentials.client);
+    const viewer = await host.viewer();
     const { remaining, limit, resetAt } = viewer.rateLimit;
     const low = remaining < limit * 0.1;
-    return {
-      status: low ? "warn" : "ok",
-      detail: `signed in as ${viewer.login} (token from ${token.source}); ${remaining}/${limit} API points left${low ? `, resets ${resetAt}` : ""}`,
-    };
+    const signedIn = `signed in as ${viewer.login} (token from ${credentials.source}); ${remaining}/${limit} API points left${low ? `, resets ${resetAt}` : ""}`;
+    // Reads no repo while points are low, and none when the tracks cannot be read (their own check says so).
+    if (low) return { status: "warn", detail: signedIn };
+    let repos: string[];
+    try {
+      repos = await trackRepos(deps);
+    } catch {
+      return { status: "ok", detail: signedIn };
+    }
+    const lines: string[] = [];
+    for (const repo of repos.slice(0, TOKEN_REPOS_MAX)) {
+      const line = await tokenLine(deps, host, repo);
+      if (line !== undefined) lines.push(line);
+    }
+    const more = repos.length - TOKEN_REPOS_MAX;
+    const parts = [signedIn, ...lines, ...(more > 0 ? [`${more} more ${more === 1 ? "repo" : "repos"} not checked`] : [])];
+    return { status: lines.length > 0 ? "warn" : "ok", detail: parts.join("; ") };
   });
+}
+
+/** The most track repos the github check reads per run, so its cost stays bounded. */
+const TOKEN_REPOS_MAX = 10;
+
+/**
+ * One repo's line for the github check, or undefined when the token can do
+ * what Klyro needs there. Only fixed phrases, the repo name and a numeric
+ * status reach the line: never the token, the scopes header or GitHub's text.
+ */
+async function tokenLine(deps: DoctorDeps, host: GitHubCodeHost, repo: string): Promise<string | undefined> {
+  const [owner = "", name = ""] = repo.split("/");
+  try {
+    const gaps = tokenGaps(await host.tokenAccess(owner, name));
+    return gaps.length > 0 ? `${repo}: ${gaps.join(", ")}` : undefined;
+  } catch (error) {
+    if (rateLimitedUntil(error, deps.now ?? Date.now(), 0) !== undefined) return `${repo}: not checked (rate limited)`;
+    const e = error as { status?: unknown; response?: unknown };
+    const status = typeof e.status === "number" ? e.status : undefined;
+    if (status === 401 || status === 403 || status === 404) return `${repo}: not readable with this token (${status})`;
+    if (e.response === undefined) return `${repo}: not checked (no answer)`;
+    return `${repo}: not checked (${status ?? "unknown"})`;
+  }
+}
+
+/** Each provider's own reachable and signed-in check, one per `ProviderId`, so a new provider cannot compile without one. */
+const PROVIDER_CHECKS: Readonly<Record<ProviderId, (deps: DoctorDeps) => Promise<CheckResult>>> = { github: checkGitHub };
+
+/** Names the tracker, the default code host and the providers in use; the defaults when the config cannot be read. */
+function checkProviders(config: KlyroConfig | undefined, inUse: readonly ProviderId[]): Omit<CheckResult, "name"> {
+  const ids = inUse.join(", ");
+  if (config === undefined) return { status: "warn", detail: `not read: see the config check; checking the defaults (in use: ${ids})` };
+  const { tracker, codeHost, repoCodeHosts } = config.providers;
+  const own = Object.keys(repoCodeHosts).length;
+  const repos = own > 0 ? `, own code host for ${own} ${own === 1 ? "repo" : "repos"}` : "";
+  return { status: "ok", detail: `tracker ${tracker}, code host ${codeHost}${repos}; in use: ${ids}` };
 }
 
 /** Whether workers get Claude Code's Bash sandbox here, and a Claude Code new enough for Klyro's settings. */
@@ -397,7 +513,7 @@ async function checkSandbox(deps: DoctorDeps): Promise<Omit<CheckResult, "name">
   }
   const options = config.sessions.sandbox;
   if (!options.enabled) return { status: "warn", detail: "off (sessions.sandbox.enabled): workers run without deny rules or the Bash sandbox" };
-  const support = await cachedReadiness(deps, config.sessions.claude);
+  const support = await cachedReadiness(deps, resolveRuntime(config, roleRuntime(config, "worker")).command);
   if (!support.ok) {
     return options.whenUnavailable === "refuse"
       ? { status: "fail", detail: `${support.detail}; no worker starts until it is fixed (or set sessions.sandbox.whenUnavailable to "guard-only")` }
@@ -425,19 +541,38 @@ async function checkDisk(deps: DoctorDeps): Promise<Omit<CheckResult, "name">> {
   if (state.lastRun === undefined) return { status: "ok", detail: `no sweep yet (the clerk runs one); ${docker}`, fixes: [actionFix("janitor-dry-run")] };
   if (state.tracks !== undefined) return { status: "warn", detail: `the last sweep skipped worktrees and Docker: ${state.tracks}` };
   // A worktree whose worker waits to be restored is kept like a live one, not for work missing on GitHub.
-  const work = state.kept.filter((k) => k.waiting !== true);
-  const waiting = state.kept.length - work.length;
-  const keptBytes = work.reduce((sum, k) => sum + (k.bytes ?? 0), 0);
+  const held = state.kept.filter((k) => k.waiting !== true);
+  const waiting = state.kept.length - held.length;
+  // One kept for ignored files is counted apart, naming the folders. The janitor stops at that
+  // reason, so its commits were not checked: the text says so rather than call it safe.
+  const files = held.filter((k) => k.ignored !== undefined);
+  const work = held.filter((k) => k.ignored === undefined);
+  const size = (list: typeof held) => list.reduce((sum, k) => sum + (k.bytes ?? 0), 0);
+  const keptBytes = size(held);
   const swept = `${state.worktrees.count} worktrees, those not in use ${formatBytes(state.worktrees.bytes)} as of ${new Date(state.lastRun).toISOString()}; last sweep freed ${formatBytes(state.last.bytes)}; ${docker}`;
   const waitingText = waiting > 0 ? `; ${waiting} waiting to be restored` : "";
-  if (work.length > 0 && keptBytes >= janitor.warnGb * 1e9) {
+  const parts = [
+    ...(work.length > 0 ? [`${work.length} with work not on GitHub (${formatBytes(size(work))})`] : []),
+    ...(files.length > 0 ? [`${files.length} for ignored files outside janitor.disposableIgnored, commits not checked (${formatBytes(size(files))}; ${ignoredText(files)})`] : []),
+  ];
+  if (held.length > 0 && keptBytes >= janitor.warnGb * 1e9) {
     return {
       status: "warn",
-      detail: `${work.length} leftover worktree${work.length === 1 ? "" : "s"} with work not on GitHub hold ${formatBytes(keptBytes)} (over janitor.warnGb). ${swept}${waitingText}`,
+      detail: `${held.length} kept worktree${held.length === 1 ? "" : "s"} hold ${formatBytes(keptBytes)} (over janitor.warnGb): ${parts.join(", ")}. ${swept}${waitingText}`,
       fixes: [actionFix("janitor-status", "List the kept worktrees")],
     };
   }
-  return { status: "ok", detail: `${swept}${work.length > 0 ? `; ${work.length} kept with work not on GitHub (${formatBytes(keptBytes)})` : ""}${waitingText}` };
+  return { status: "ok", detail: `${swept}${parts.length > 0 ? `; kept ${parts.join(", ")}` : ""}${waitingText}` };
+}
+
+/** The ignored folders and files that keep worktrees most often, with how many each keeps; at most 3. */
+function ignoredText(kept: readonly { readonly ignored?: readonly string[] | undefined; readonly ignoredMore?: number | undefined }[]): string {
+  const counts = new Map<string, number>();
+  for (const k of kept) for (const name of k.ignored ?? []) counts.set(name, (counts.get(name) ?? 0) + 1);
+  const top = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 3);
+  // Names past the janitor's cap are only counted; they add to the rest.
+  const rest = counts.size - top.length + kept.reduce((sum, k) => sum + (k.ignoredMore ?? 0), 0);
+  return `${top.map(([name, n]) => `${safeText(name)} in ${n}`).join(", ")}${rest > 0 ? ` and ${rest} more` : ""}`;
 }
 
 /** Restore failures shown at most; the rest are counted. */
@@ -507,10 +642,37 @@ async function cachedReadiness(deps: DoctorDeps, claude: string): Promise<Sandbo
 
 /** Branch protection results are read again after this long; rules change rarely and doctor runs often. */
 export const PROTECTION_CACHE_MS = 6 * 60 * 60_000;
-const PROTECTION_RETRY_MS = 30 * 60_000;
+/** A failed read is tried again after this long. */
+export const PROTECTION_RETRY_MS = 30 * 60_000;
 
 interface ProtectionCache {
   readonly repos: Record<string, { readonly at: number; readonly result?: BranchProtection; readonly error?: string }>;
+}
+
+/** The rules missing from Klyro's bar: a PR, at least one approval, and at least one required check. */
+export function ruleGaps(p: BranchProtection): string[] {
+  const gaps: string[] = [];
+  if (!p.requiresPullRequest) gaps.push("no rule requires a pull request");
+  else if (p.approvals < 1) gaps.push("pull requests need no approval");
+  if (p.statusChecks < 1) gaps.push("no status check is required");
+  return gaps;
+}
+
+/**
+ * What the token lacks on one repo: the `repo` scope (`public_repo` is enough
+ * for a public repo), checked only for a classic token, then push access.
+ */
+export function tokenGaps(access: TokenAccess): string[] {
+  const gaps: string[] = [];
+  const { scopes } = access;
+  if (scopes !== undefined && !scopes.includes("repo") && !(!access.private && scopes.includes("public_repo"))) gaps.push("token lacks the repo scope");
+  if (!access.push) gaps.push("no push access");
+  return gaps;
+}
+
+/** Who can skip the rules, each as a gap. */
+export function bypassGaps(p: BranchProtection): string[] {
+  return (p.bypass ?? []).map((who) => `${who} can bypass it`);
 }
 
 /**
@@ -535,17 +697,17 @@ async function checkBranchProtection(deps: DoctorDeps): Promise<Omit<CheckResult
     return kept === undefined || now - kept.at > (kept.error !== undefined ? PROTECTION_RETRY_MS : PROTECTION_CACHE_MS);
   });
   if (stale.length > 0) {
-    let token;
+    let credentials;
     try {
-      token = await resolveToken(deps.env, deps.run);
+      credentials = await obtainCredentials(deps.env, deps.run, { ...deps.github, maxRetryAfterSeconds: 0, onWarn: () => {}, budget: budgetTarget(deps.paths.stateDir, deps.env, doctorClock(deps)) });
     } catch (error) {
-      return { status: "warn", detail: `not checked: ${error instanceof TokenTimeoutError ? error.message : "no GitHub token"}` };
+      return { status: "warn", detail: `not checked: ${error instanceof SignInTimeoutError ? error.message : "no GitHub token"}` };
     }
-    const client = createGitHubClient({ token: token.token, ...deps.github, maxRetryAfterSeconds: 0, onWarn: () => {} });
+    const host = createCodeHosts(credentials.client).github;
     for (const repo of stale) {
       const [owner = "", name = ""] = repo.split("/");
       try {
-        cache.repos[repo] = { at: now, result: await readBranchProtection(client, owner, name) };
+        cache.repos[repo] = { at: now, result: await host.branchProtection(owner, name) };
       } catch (error) {
         cache.repos[repo] = { at: now, error: (error as Error).message };
       }
@@ -588,6 +750,167 @@ async function checkBranchProtection(deps: DoctorDeps): Promise<Omit<CheckResult
   return { status: "ok", detail: `${good.join(", ")}: default branch requires a PR, an approval and status checks${bypassNote}` };
 }
 
+/**
+ * `<cacheDir>/checks-app.json`: only ids, a slug, booleans, states, times and
+ * cleaned error lines; never the key, a JWT or a token. `keyStamp` is the key
+ * file's inode, size, mtime and ctime, so a replaced key is read again at once.
+ * The App entry's `refused` is GitHub refusing the key itself (401).
+ */
+const checksAppCacheSchema = z.object({
+  appId: z.number(),
+  keyStamp: z.string(),
+  app: z
+    .object({
+      at: z.number(),
+      slug: z.string().optional(),
+      checksWrite: z.boolean().optional(),
+      refused: z.string().optional(),
+      error: z.string().optional(),
+    })
+    .optional(),
+  repos: z.record(
+    z.string(),
+    z.object({
+      at: z.number(),
+      state: z.enum(["installed", "suspended", "no-checks-write", "not-installed"] satisfies readonly InstallationState[]).optional(),
+      error: z.string().optional(),
+    }),
+  ),
+});
+
+type ChecksAppCache = z.infer<typeof checksAppCacheSchema>;
+
+/** The cache file as read, or undefined when it is missing, unparsable or does not match its schema. */
+async function readChecksAppCache(file: string): Promise<ChecksAppCache | undefined> {
+  try {
+    const parsed = checksAppCacheSchema.safeParse(JSON.parse(await readFile(file, "utf8")));
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Stale when missing, past PROTECTION_CACHE_MS, or past PROTECTION_RETRY_MS after a failed read. */
+const checksAppStale = (entry: { at: number; refused?: string | undefined; error?: string | undefined } | undefined, now: number): boolean =>
+  entry === undefined || now - entry.at > (entry.refused !== undefined || entry.error !== undefined ? PROTECTION_RETRY_MS : PROTECTION_CACHE_MS);
+
+const INSTALLATION_PROBLEMS: Record<Exclude<InstallationState, "installed" | "not-installed">, string> = {
+  suspended: "the App's installation is suspended",
+  "no-checks-write": "its installation lacks Checks: Read and write",
+};
+
+/**
+ * Checks the owner's Klyro GitHub App (`github.checksApp.id`) the quality
+ * gate posts check runs with: that its key is there and readable, that GitHub
+ * takes it, that the App has Checks: Read and write, and that it is installed
+ * with that permission on every track repo. It signs in only as the App, with
+ * a JWT, and takes no installation token. Results are kept in
+ * `<cacheDir>/checks-app.json` like branch protection's, and dropped when the
+ * id or the key file changes. The key, the JWT and any token are never
+ * stored, printed or put in a detail.
+ */
+async function checkChecksApp(deps: DoctorDeps): Promise<Omit<CheckResult, "name">> {
+  let config;
+  try {
+    config = (await loadConfig(deps.paths.configFile)).config;
+  } catch (error) {
+    if (error instanceof ConfigError) return { status: "warn", detail: "not checked: the config cannot be read" };
+    throw error;
+  }
+  const id = config.github.checksApp.id;
+  const keyPath = join(deps.paths.configDir, APP_KEY_FILE);
+  const keyThere = await lstat(keyPath).then(
+    () => true,
+    (error: NodeJS.ErrnoException) => error.code !== "ENOENT",
+  );
+  if (id === null) {
+    if (!keyThere) return { status: "ok", detail: "not set up: no github.checksApp.id and no key; only your own statuses count" };
+    return {
+      status: "warn",
+      detail: `${keyPath} is there but github.checksApp.id is not set; set it to your App's id with klyro config set github.checksApp.id <id> or on the Settings page, or move the key out of the config folder`,
+    };
+  }
+  const problem = appKeyProblem(config);
+  if (problem !== undefined) return { status: "fail", detail: problem };
+  let key;
+  try {
+    key = await readAppKey(deps.paths.configDir);
+  } catch (error) {
+    return { status: "fail", detail: (error as Error).message };
+  }
+  const info = await lstat(keyPath);
+  const keyStamp = `${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
+  const file = join(deps.paths.cacheDir, "checks-app.json");
+  const read = await readChecksAppCache(file);
+  const cache: ChecksAppCache = read !== undefined && read.appId === id && read.keyStamp === keyStamp ? read : { appId: id, keyStamp, repos: {} };
+  const now = deps.now ?? Date.now();
+  const github = { ...deps.github, maxRetryAfterSeconds: 0, onWarn: () => {} };
+  const input = { appId: id, key, now: Math.floor(now / 1000), github };
+  let changed = false;
+  if (checksAppStale(cache.app, now)) {
+    changed = true;
+    try {
+      const app = await readApp(input);
+      cache.app = { at: now, slug: app.slug, checksWrite: app.checksWrite };
+    } catch (error) {
+      const message = (error as Error).message;
+      cache.app = isAppCallError(error) && error.status === 401 ? { at: now, refused: message } : { at: now, error: message };
+    }
+  }
+  const repos = await trackRepos(deps);
+  for (const repo of Object.keys(cache.repos)) {
+    if (!repos.includes(repo)) {
+      delete cache.repos[repo];
+      changed = true;
+    }
+  }
+  if (cache.app?.refused === undefined) {
+    for (const repo of repos) {
+      if (!checksAppStale(cache.repos[repo], now)) continue;
+      changed = true;
+      const [owner = "", name = ""] = repo.split("/");
+      try {
+        cache.repos[repo] = { at: now, state: await readInstallation({ ...input, repo: { owner, repo: name } }) };
+      } catch (error) {
+        cache.repos[repo] = { at: now, error: (error as Error).message };
+      }
+    }
+  }
+  if (changed) {
+    await ensurePrivateDir(deps.paths.cacheDir);
+    await writeFileAtomic(file, JSON.stringify(cache));
+  }
+  const app = cache.app;
+  if (app?.refused !== undefined) {
+    return {
+      status: "fail",
+      detail: `${app.refused}; the App key was refused: check github.checksApp.id is your App's id, and that the key in ${keyPath} is one of its current private keys`,
+    };
+  }
+  if (app?.error !== undefined) return { status: "warn", detail: `not checked: ${app.error}` };
+  const slug = app?.slug ?? "";
+  if (app?.checksWrite !== true) {
+    return { status: "fail", detail: `App ${slug} does not have Checks: Read and write; give it that permission on GitHub, then accept it on each installation` };
+  }
+  const failed: string[] = [];
+  const unread: string[] = [];
+  const installed: string[] = [];
+  // The App is optional per repo: a repo without it keeps the owner's statuses, so it is no problem.
+  const statusesOnly: string[] = [];
+  for (const repo of repos) {
+    const entry = cache.repos[repo];
+    if (entry?.state === "installed") installed.push(repo);
+    else if (entry?.state === "not-installed") statusesOnly.push(repo);
+    else if (entry?.state !== undefined) failed.push(`${repo}: ${INSTALLATION_PROBLEMS[entry.state]}`);
+    else if (entry?.error !== undefined) unread.push(`${repo}: not checked (${entry.error})`);
+  }
+  if (failed.length > 0) return { status: "fail", detail: failed.join("; ") };
+  if (unread.length > 0) return { status: "warn", detail: unread.join("; ") };
+  const where = installed.length > 0 ? `installed with checks: write on ${installed.join(", ")}` : statusesOnly.length > 0 ? "installed on no track repo" : "installed on no track repo yet";
+  const rest = statusesOnly.length > 0 ? `; not installed on ${statusesOnly.join(", ")}, which keep your own statuses` : "";
+  return { status: "ok", detail: `App ${slug} (id ${id}) signs in, ${where}${rest}` };
+}
+
 /** Adds the repos to `github.acceptedBypass` as it is when the owner presses the button. */
 function acceptBypassFix(accepted: readonly string[], repos: readonly string[]): CheckFix {
   const key = "github.acceptedBypass";
@@ -609,11 +932,12 @@ async function acceptedBypass(deps: DoctorDeps): Promise<readonly string[]> {
 /** Every repo the registered tracks work in: each track's repo, and its tickets' repos from the last read kept. */
 async function trackRepos(deps: DoctorDeps): Promise<string[]> {
   const entries = await new TrackRegistry(join(deps.paths.configDir, "tracks.json")).list();
-  const cache = new SearchCache({ dir: join(deps.paths.cacheDir, "graphql"), clock: systemClock, spacingMs: 0 });
+  const cache = createReadCache(deps.paths.cacheDir, systemClock);
   const repos = new Set<string>();
   const add = (owner: string, repo: string) => repos.add(`${owner}/${repo}`.toLowerCase());
   for (const entry of entries) {
-    const entryRef = fromTicketRef(entry.ref);
+    if (entry.ref.provider === "linear") { repos.add(ticketRepoKey(entry.ref)); continue; }
+    const entryRef = githubParts(entry.ref);
     add(entryRef.owner, entryRef.repo);
     const track = await cache.peek<TrackJson>(trackKey(entry.ref)).catch(() => undefined);
     for (const ticket of track?.tickets ?? []) add(ticket.ref.owner, ticket.ref.repo);
@@ -630,6 +954,47 @@ function checkNode(version: string): Omit<CheckResult, "name"> {
   return ok
     ? { status: "ok", detail: version }
     : { status: "fail", detail: `${version}; Klyro needs ${MIN_NODE.join(".")} or newer` };
+}
+
+/** Doctor's clock: its fixed `now` when a test sets one, so recorded lines and the budget check agree. */
+function doctorClock(deps: DoctorDeps): { now(): number } {
+  return { now: () => deps.now ?? Date.now() };
+}
+
+/** Below this share of its limit, a resource's budget left is a warning. */
+const BUDGET_LOW_SHARE = 0.2;
+
+/** The GitHub budget record's last hour (src/github/budget.ts): budget left, calls and the top callers. */
+async function checkGitHubBudget(deps: DoctorDeps): Promise<Omit<CheckResult, "name">> {
+  const now = deps.now ?? Date.now();
+  pruneBudget(deps.paths.stateDir, now);
+  const view = await readBudget(deps.paths.stateDir, now);
+  if (view.problem !== undefined) return { status: "warn", detail: safeText(view.problem) };
+  if (view.calls === 0) return { status: "ok", detail: "no GitHub calls recorded in the last hour" };
+  return budgetResult(view, now);
+}
+
+/** The budget check's status and detail for a view with calls. */
+export function budgetResult(view: BudgetView, now: number): Omit<CheckResult, "name"> {
+  const parts: string[] = [];
+  let low = false;
+  for (const resource of ["graphql", "core"]) {
+    const budget = view.resources.get(resource);
+    if (budget === undefined) continue;
+    const resetMs = budget.reset * 1000;
+    if (resetMs > now) {
+      const at = new Date(resetMs).toISOString().slice(11, 16);
+      parts.push(`${resource} ${budget.remaining}/${budget.limit} left, resets ${at} UTC`);
+      if (budget.remaining < budget.limit * BUDGET_LOW_SHARE) low = true;
+    } else {
+      parts.push(`${resource} reset since its last call`);
+    }
+  }
+  parts.push(`last hour: ${view.calls} call${view.calls === 1 ? "" : "s"}`);
+  if (view.callers.length > 0) {
+    parts.push(`top: ${view.callers.map((c) => `${safeText(c.cmd)}${c.session !== undefined ? ` @ ${safeText(c.session)}` : ""} ${c.calls}`).join(", ")}`);
+  }
+  return { status: low ? "warn" : "ok", detail: parts.join("; ") };
 }
 
 async function guard(name: string, check: () => Promise<Omit<CheckResult, "name">>): Promise<CheckResult> {

@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildProgram } from "../src/cli.js";
 import { parseConfig } from "../src/config.js";
 import { type Runner, runProcess } from "../src/exec.js";
@@ -11,10 +11,14 @@ import { SessionService, type SessionServiceDeps, TRIAGE_SESSION, type TmuxHost,
 import { workerFetch, workerPush } from "../src/commands/sessions.js";
 import { EXCLUDED_COMMANDS } from "../src/sessions/sandbox.js";
 import { wasSentByKlyro } from "../src/away.js";
-import { Tmux, type NewSessionOptions, type TmuxSession } from "../src/sessions/tmux.js";
-import { parseIssueRef } from "../src/tickets/ref.js";
+import { sessionEnv, Tmux, type NewSessionOptions, type TmuxSession } from "../src/sessions/tmux.js";
+import { githubParts } from "../src/github/refs.js";
+import { parseTicketRef } from "../src/refs.js";
 import { FakeClock, fakeRunner, tempDir, tempPaths } from "./helpers.js";
 import type { KlyroPaths } from "../src/paths.js";
+import { CLAUDE_CODE_SCREEN, peekText } from "../src/runtimes/claude-code/screen.js";
+import type { ScreenReader } from "../src/runtimes/types.js";
+import { DIM_SCREEN } from "./fixtures/claude-code/screens-2.1.346.js";
 
 describe("Tmux", () => {
   it("starts a detached session on Klyro's own server, running the command without a shell", async () => {
@@ -81,6 +85,17 @@ describe("Tmux", () => {
     expect(created.slice(created.indexOf("-e"), created.indexOf("--"))).toEqual(["-e", "PATH=/opt/bin:/bin"]);
   });
 
+  it("drops the runtimes' and tmux's own variables by prefix and exact name, and keeps TMUX_TMPDIR and PATH", () => {
+    const env = { PATH: "/bin", TMUX_TMPDIR: "/tmp/t", CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "cli", TMUX: "/tmp/x,1,0", TMUX_PANE: "%1", HOME: "/h" };
+    expect(Object.keys(sessionEnv(env)).sort()).toEqual(["HOME", "PATH", "TMUX_TMPDIR"]);
+  });
+
+  it("unsets a CLAUDECODE server variable and leaves PATH and TMUX_TMPDIR", async () => {
+    const { run, calls } = fakeRunner((_p, args) => (args[2] === "show-environment" ? { code: 0, stdout: "PATH=/bin\nCLAUDECODE=1\nTMUX_TMPDIR=/tmp/t\n" } : { code: 0 }));
+    await new Tmux(run, new FakeClock(), {}).newSession({ name: "s", cwd: "/", command: ["true"] });
+    expect(calls.filter((c) => c.args[2] === "set-environment").map((c) => c.args.slice(2))).toEqual([["set-environment", "-g", "-u", "CLAUDECODE"]]);
+  });
+
   it("ends the session again when it cannot be set up", async () => {
     const { run, calls } = fakeRunner((_p, args) => (args[2] === "set-option" ? { code: 1, stderr: "no such window" } : { code: 0 }));
     await expect(new Tmux(run, new FakeClock(), {}).newSession({ name: "s", cwd: "/", command: ["true"] })).rejects.toThrow(/set up s/);
@@ -138,9 +153,9 @@ class FakeWorkspaces implements WorkspaceHost {
   readonly removed: Array<{ path: string; force: boolean }> = [];
   readonly ensured: string[] = [];
   dirty = false;
-  async ensureWorktree(ref: ReturnType<typeof parseIssueRef>) {
-    this.ensured.push(`${ref.repo}#${ref.number}`);
-    return { repoDir: `/repos/${ref.repo}`, path: `/wt/${ref.repo}/${ref.number}`, branch: `klyro/${ref.number}` };
+  async ensureWorktree(ref: ReturnType<typeof parseTicketRef>) {
+    this.ensured.push(`${githubParts(ref).repo}#${githubParts(ref).number}`);
+    return { repoDir: `/repos/${githubParts(ref).repo}`, path: `/wt/${githubParts(ref).repo}/${githubParts(ref).number}`, branch: `klyro/${githubParts(ref).number}` };
   }
   async removeWorktree(worktree: { path: string }, force = false) {
     if (this.dirty && !force) throw new Error("contains modified or untracked files, use --force to delete it");
@@ -148,7 +163,7 @@ class FakeWorkspaces implements WorkspaceHost {
   }
 }
 
-async function service(config: Record<string, unknown> = {}, extra: Pick<SessionServiceDeps, "keepAwake" | "sandbox" | "ended"> = {}) {
+async function service(config: Record<string, unknown> = {}, extra: Pick<SessionServiceDeps, "keepAwake" | "sandbox" | "ended" | "screens"> = {}) {
   const stateDir = await tempDir();
   const tmux = new FakeTmux();
   const workspaces = new FakeWorkspaces();
@@ -164,9 +179,9 @@ async function service(config: Record<string, unknown> = {}, extra: Pick<Session
   return { svc, tmux, workspaces, stateDir };
 }
 
-const ticket = parseIssueRef("Octo/App#12");
+const ticket = parseTicketRef("Octo/App#12");
 const W = SessionService.nameFor("worker", ticket);
-const M1 = SessionService.nameFor("manager", parseIssueRef("o/r#1"));
+const M1 = SessionService.nameFor("manager", parseTicketRef("o/r#1"));
 
 describe("SessionService", () => {
   it("reads a session's screen for the stall watchdog without listing sessions, and is undefined when tmux fails", async () => {
@@ -194,6 +209,23 @@ describe("SessionService", () => {
     };
     expect(await svc.readScreen("klyro-worker-o-r-2")).toBeUndefined();
     expect(listed).toBe(0);
+  });
+
+  it("captures a session's screen without styles by default, and with them when asked", async () => {
+    const { svc, tmux } = await service();
+    await svc.startWorker(ticket, { prompt: "go" });
+    const calls: unknown[][] = [];
+    tmux.capture = async (...args: unknown[]) => {
+      calls.push(args);
+      return "screen";
+    };
+    expect(await svc.capture(W, 40)).toBe("screen");
+    expect(await svc.capture(W, 40, { styles: true })).toBe("screen");
+    // Finding the session reads its whole screen too; keep only the peek's reads.
+    expect(calls.filter((c) => c[1] === 40)).toEqual([
+      [W, 40, undefined],
+      [W, 40, { styles: true }],
+    ]);
   });
 
   it("keeps the machine awake while a session works, and records what Klyro types so it is not taken for the owner", async () => {
@@ -249,7 +281,7 @@ describe("SessionService", () => {
     await svc.stop(W);
     await svc.startWorker(ticket);
     expect(pair(W)).toEqual(["opus", "high"]);
-    await svc.startManager(parseIssueRef("o/r#1"));
+    await svc.startManager(parseTicketRef("o/r#1"));
     await svc.startTriage("go");
     expect(pair(M1)).toEqual(["sonnet", "medium"]);
     expect(pair(TRIAGE_SESSION)).toEqual(["fable", "max"]);
@@ -273,7 +305,7 @@ describe("SessionService", () => {
     }
 
     // A manager gets the deny rules only; its Bash is not sandboxed.
-    await svc.startManager(parseIssueRef("o/r#1"));
+    await svc.startManager(parseTicketRef("o/r#1"));
     const managerSettings = JSON.parse(await readFile(join(stateDir, "sessions", M1, "settings.json"), "utf8"));
     expect(managerSettings.sandbox).toBeUndefined();
     expect(managerSettings.permissions.deny).toContain("Read(~/.aws/**)");
@@ -290,7 +322,7 @@ describe("SessionService", () => {
       throw new Error("docker hung");
     } });
     await svc.startWorker(ticket);
-    await svc.startManager(parseIssueRef("o/r#1"));
+    await svc.startManager(parseTicketRef("o/r#1"));
     await svc.stop(W);
     await svc.stop(M1);
     // Only a worker has a worktree and Docker work to clean.
@@ -320,11 +352,11 @@ describe("SessionService", () => {
     await off.svc.startWorker(ticket, { prompt: "go" });
     const file = join(off.stateDir, "sessions", W, "settings.json");
     expect(off.tmux.sessions.get(W)?.options.command.slice(-4)).toEqual(["--settings", file, "--", "go"]);
-    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ disableAgentView: true, remoteControlAtStartup: false });
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ disableAgentView: true, promptSuggestionEnabled: false, env: { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false" }, remoteControlAtStartup: false });
 
     const least = await service({ sessions: { sandbox: { enabled: false }, worker: { autoCompactPercent: null, remoteControl: "owner" } } }, { sandbox });
     await least.svc.startWorker(ticket, { prompt: "go" });
-    expect(JSON.parse(await readFile(join(least.stateDir, "sessions", W, "settings.json"), "utf8"))).toEqual({ disableAgentView: true });
+    expect(JSON.parse(await readFile(join(least.stateDir, "sessions", W, "settings.json"), "utf8"))).toEqual({ disableAgentView: true, promptSuggestionEnabled: false, env: { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false" } });
   });
 
   describe("role settings", () => {
@@ -332,7 +364,7 @@ describe("SessionService", () => {
     async function started(sessions: Record<string, unknown>) {
       const sandbox = { configDir: "/cfg", support: async () => ({ ok: true, detail: "ok" }) };
       const { svc, stateDir } = await service({ sessions }, { sandbox });
-      await svc.startManager(parseIssueRef("o/r#1"));
+      await svc.startManager(parseTicketRef("o/r#1"));
       await svc.startWorker(ticket);
       await svc.startTriage("go");
       const read = async (name: string) => JSON.parse(await readFile(join(stateDir, "sessions", name, "settings.json"), "utf8")) as Record<string, unknown>;
@@ -341,30 +373,30 @@ describe("SessionService", () => {
 
     it("compacts a manager at 50% and starts workers and the triage with Remote Control off by default", async () => {
       const { manager, worker, triage } = await started({});
-      expect(manager.env).toEqual({ CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "50" });
+      expect(manager.env).toEqual({ CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false", CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "50" });
       expect(manager).not.toHaveProperty("remoteControlAtStartup");
       for (const settings of [worker, triage]) {
         expect(settings.remoteControlAtStartup).toBe(false);
-        expect(settings).not.toHaveProperty("env");
+        expect(settings.env).toEqual({ CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false" });
       }
     });
 
     it("never gives the triage the manager's values", async () => {
       const { triage } = await started({ manager: { autoCompactPercent: 70, remoteControl: "owner" } });
       expect(triage.remoteControlAtStartup).toBe(false);
-      expect(triage).not.toHaveProperty("env");
+      expect(triage.env).toEqual({ CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false" });
     });
 
     it("writes each role's own percentage, and none for null", async () => {
       const { manager, worker } = await started({ manager: { autoCompactPercent: null }, worker: { autoCompactPercent: 80 } });
-      expect(manager).not.toHaveProperty("env");
-      expect(worker.env).toEqual({ CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "80" });
+      expect(manager.env).toEqual({ CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false" });
+      expect(worker.env).toEqual({ CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false", CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "80" });
     });
   });
 
   it("passes no model, effort or permission mode when nothing is configured", async () => {
     const { svc, tmux, stateDir } = await service();
-    await svc.startManager(parseIssueRef("o/r#1"));
+    await svc.startManager(parseTicketRef("o/r#1"));
     const command = tmux.sessions.get(M1)?.options.command ?? [];
     expect(command.slice(0, 6)).toEqual(["claude", "--name", M1, "--settings", join(stateDir, "sessions", M1, "settings.json"), "--"]);
     expect(command[6]).toMatch(/Klyro manager for the track o\/r#1/);
@@ -383,11 +415,11 @@ describe("SessionService", () => {
   it("keeps running workers under maxWorkingSessions", async () => {
     const { svc, tmux } = await service({ maxWorkingSessions: 1 });
     await svc.startWorker(ticket);
-    await expect(svc.startWorker(parseIssueRef("o/r#2"))).rejects.toThrow(/maxWorkingSessions/);
+    await expect(svc.startWorker(parseTicketRef("o/r#2"))).rejects.toThrow(/maxWorkingSessions/);
     tmux.exit(W, 0);
-    await svc.startWorker(parseIssueRef("o/r#2"));
+    await svc.startWorker(parseTicketRef("o/r#2"));
     // Managers do not count.
-    await svc.startManager(parseIssueRef("o/r#1"));
+    await svc.startManager(parseTicketRef("o/r#1"));
   });
 
   it("finds a session by name or by its issue, and sends to running ones only", async () => {
@@ -422,17 +454,38 @@ describe("SessionService", () => {
     expect(tmux.sent).toEqual([]);
   });
 
+  it("names a menu's runtime from the same injected pair its reader comes from", async () => {
+    const { svc, tmux } = await service({}, { screens: () => ({ reader: CLAUDE_CODE_SCREEN, runtimeName: "Other AI" }) });
+    await svc.startWorker(ticket);
+    tmux.screens.set(W, " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n");
+    await expect(svc.send(W, "hi")).rejects.toThrow(`${W} shows a Other AI menu waiting for a choice`);
+  });
+
+  it("looks up a session's screen reader as find looks up the session, and refuses where find refuses", async () => {
+    const other: ScreenReader = { ...CLAUDE_CODE_SCREEN };
+    const { svc } = await service({}, { screens: (role) => ({ reader: role === "worker" ? other : CLAUDE_CODE_SCREEN, runtimeName: "Other AI" }) });
+    await svc.startWorker(ticket);
+    await svc.startManager(parseTicketRef("o/r#1"));
+    expect(await svc.screenReaderOf(W)).toBe(other);
+    expect(await svc.screenReaderOf("octo/app#12")).toBe(other);
+    expect(await svc.screenReaderOf(M1)).toBe(CLAUDE_CODE_SCREEN);
+    for (const unknown of ["o/r#99", "no-such-session"]) {
+      const found = await svc.find(unknown).then(() => "found", (error: Error) => error.message);
+      await expect(svc.screenReaderOf(unknown)).rejects.toThrow(found);
+    }
+  });
+
   it("counts workers waiting on a prompt toward maxWorkingSessions", async () => {
     const { svc, tmux } = await service({ maxWorkingSessions: 1 });
     await svc.startWorker(ticket);
     tmux.screens.set(W, "   Yes, I trust this folder and its repository\n");
-    await expect(svc.startWorker(parseIssueRef("o/r#2"))).rejects.toThrow(/maxWorkingSessions/);
+    await expect(svc.startWorker(parseTicketRef("o/r#2"))).rejects.toThrow(/maxWorkingSessions/);
   });
 
   it("gives issues whose readable names match their own session names", async () => {
-    expect(SessionService.nameFor("worker", parseIssueRef("a-b/c#1"))).not.toBe(SessionService.nameFor("worker", parseIssueRef("a/b-c#1")));
-    expect(SessionService.nameFor("worker", parseIssueRef("o/my.repo#3"))).not.toBe(SessionService.nameFor("worker", parseIssueRef("o/my-repo#3")));
-    expect(SessionService.nameFor("worker", parseIssueRef("O/R#3"))).toBe(SessionService.nameFor("worker", parseIssueRef("o/r#3")));
+    expect(SessionService.nameFor("worker", parseTicketRef("a-b/c#1"))).not.toBe(SessionService.nameFor("worker", parseTicketRef("a/b-c#1")));
+    expect(SessionService.nameFor("worker", parseTicketRef("o/my.repo#3"))).not.toBe(SessionService.nameFor("worker", parseTicketRef("o/my-repo#3")));
+    expect(SessionService.nameFor("worker", parseTicketRef("O/R#3"))).toBe(SessionService.nameFor("worker", parseTicketRef("o/r#3")));
     expect(W).toMatch(/^klyro-worker-octo-app-12-[0-9a-f]{6}$/);
   });
 
@@ -523,7 +576,7 @@ describe("Workspaces against real git", () => {
   it("clones once, makes a worktree on klyro/<n> from the default branch, and reuses it", async () => {
     const state = await tempDir();
     const ws = new Workspaces(runner, state);
-    const ref = parseIssueRef("o/r#7");
+    const ref = parseTicketRef("o/r#7");
     const first = await ws.ensureWorktree(ref);
     expect(first).toEqual({ repoDir: join(state, "repos/o/r"), path: join(state, "worktrees/o/r/7"), branch: "klyro/7" });
     const branch = await runProcess("git", ["-C", first.path, "branch", "--show-current"]);
@@ -541,7 +594,7 @@ describe("Workspaces against real git", () => {
   it("refuses to remove a worktree with uncommitted changes unless forced, and keeps the branch", async () => {
     const state = await tempDir();
     const ws = new Workspaces(runner, state);
-    const wt = await ws.ensureWorktree(parseIssueRef("o/r#8"));
+    const wt = await ws.ensureWorktree(parseTicketRef("o/r#8"));
     await mkdir(join(wt.path, "src"));
     await writeFile(join(wt.path, "src", "new.ts"), "x\n");
     await expect(ws.removeWorktree(wt)).rejects.toThrow(/untracked|modified/);
@@ -549,7 +602,7 @@ describe("Workspaces against real git", () => {
     const branches = await runProcess("git", ["-C", wt.repoDir, "branch", "--list", "klyro/8"]);
     expect(branches.stdout).toContain("klyro/8");
     // The kept branch comes back as the worktree on the next start.
-    const again = await ws.ensureWorktree(parseIssueRef("o/r#8"));
+    const again = await ws.ensureWorktree(parseTicketRef("o/r#8"));
     expect(again.path).toBe(wt.path);
   });
 });
@@ -623,6 +676,39 @@ describe("klyro session commands", () => {
     await program.parseAsync(["node", "klyro", "session", "list"]);
     expect(output).toMatch(/No sessions/);
     await expect(program.parseAsync(["node", "klyro", "session", "start", "boss", "o/r#1"])).rejects.toThrow(/manager or worker/);
+  });
+});
+
+describe("klyro session peek", () => {
+  it("captures with styles and prints the peek text with one newline", async () => {
+    const calls: unknown[][] = [];
+    const spy = vi.spyOn(SessionService.prototype, "capture").mockImplementation(async (...args: unknown[]) => {
+      calls.push(args);
+      return DIM_SCREEN;
+    });
+    try {
+      let output = "";
+      const paths = await tempPaths();
+      // The reader comes from the session's registry record, as capture's own lookup needs one.
+      await new SessionRegistry(join(paths.stateDir, "sessions.json")).put({ name: "s1", role: "worker", ref: "o/r#2", cwd: "/w", startedAt: new Date(0).toISOString() });
+      const program = buildProgram({
+        env: {},
+        paths,
+        run: fakeRunner(() => undefined).run,
+        out: (text) => {
+          output += text;
+        },
+        fail: () => {},
+        interactive: async () => 0,
+        clock: new FakeClock(),
+      });
+      program.exitOverride();
+      await program.parseAsync(["node", "klyro", "session", "peek", "s1", "--lines", "30"]);
+      expect(calls).toEqual([["s1", 30, { styles: true }]]);
+      expect(output).toBe(`${peekText(DIM_SCREEN)}\n`);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 
@@ -726,6 +812,17 @@ describe("klyro worker push and fetch", () => {
       expect(attempt.pushed()).toBe(false);
     }
     await expect(push({}, { KLYRO_ROLE: "manager" }).result).rejects.toThrow(/only inside a Klyro worker/);
+  });
+
+  it("refuses an origin that holds a token without printing the token", async () => {
+    const { run, calls } = git({ ...repo, "remote get-url": { stdout: "https://x-access-token:fake-test-token@evil.example/o/r.git\n" } });
+    const error: unknown = await workerPush({ env: worker, run, paths }, {}).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain("evil.example");
+    expect(message).toContain("not a github.com repo");
+    expect(message).not.toContain("fake-test-token");
+    expect(calls.some((c) => c.args[0] === "push")).toBe(false);
   });
 
   it("fetches origin's branches by the HTTPS URL, with no tags, submodules or hooks", async () => {

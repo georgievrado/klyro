@@ -44,7 +44,7 @@ export interface CryptoAlgorithm {
 
 export const CRYPTO_INVENTORY = [
   {
-    // createHash("sha256"): decision digests, brief review hashes, cache keys, enrollment code hashes.
+    // createHash("sha256"): decision digests, brief review hashes, cache keys, enrollment code and sign-in token hashes.
     name: "sha256",
     primitive: "hash",
     oid: "2.16.840.1.101.3.4.2.1",
@@ -55,16 +55,19 @@ export const CRYPTO_INVENTORY = [
       "src/decisions/passkey.ts",
       "src/decisions/remote-keys.ts",
       "src/findings-promote.ts",
+      "src/github/linked-cache.ts",
       "src/github/search-cache.ts",
+      "src/identity/store.ts",
       "src/pipeline/acceptance.ts",
       "src/pipeline/clerk.ts",
+      "src/pipeline/held-findings.ts",
       "src/pipeline/overlaps.ts",
       "src/pipeline/repo-trust.ts",
       "src/pipeline/runner.ts",
       "src/pipeline/trust.ts",
       "src/pipeline/watchdog.ts",
       "src/quality/scenario.ts",
-      "src/roles.ts",
+      "src/runtimes/claude-code/plugin.ts",
       "src/sessions/activity.ts",
       "src/linear/tracker.ts",
       "src/sessions/service.ts",
@@ -84,17 +87,18 @@ export const CRYPTO_INVENTORY = [
       "src/findings.ts",
       "src/friction.ts",
       "src/fsutil.ts",
+      "src/identity/store.ts",
       "src/memory.ts",
-      "src/roles.ts",
+      "src/runtimes/claude-code/plugin.ts",
       "src/sessions/tmux.ts",
     ],
   },
   {
-    // Constant-time comparison of an enrollment code's hash.
+    // Constant-time comparison of an enrollment code's or a sign-in token's hash.
     name: "timingSafeEqual",
     primitive: "other",
     quantumSafe: true,
-    usedIn: ["src/decisions/remote-keys.ts"],
+    usedIn: ["src/decisions/remote-keys.ts", "src/identity/store.ts"],
   },
   {
     // The passkey algorithms Klyro offers and accepts, verified only: an authenticator signs.
@@ -135,6 +139,13 @@ export const CRYPTO_INVENTORY = [
     oid: "1.2.840.113549.1.1.11",
     quantumSafe: false,
     usedIn: ["src/github/app.ts"],
+  },
+  {
+    // The hybrid TLS group the remote portal's endpoint should negotiate; Node offers it by default, and doctor checks it.
+    name: "X25519MLKEM768",
+    primitive: "kem",
+    quantumSafe: true,
+    usedIn: ["src/remote/key-exchange.ts"],
   },
 ] as const satisfies readonly CryptoAlgorithm[];
 

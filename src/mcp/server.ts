@@ -7,9 +7,8 @@ import { z } from "zod";
 import type { Inbox } from "../decisions/inbox.js";
 import { DECISION_ID, OPTION_ID, type PublicDecision } from "../decisions/model.js";
 import { DecisionNotFoundError } from "../decisions/store.js";
-import { TicketNotFoundError } from "../tracker/tracker.js";
-import { GitHubUnavailableError } from "../github/search-cache.js";
-import { NoTokenError, TokenTimeoutError } from "../github/token.js";
+import { RateLimitedError, TicketNotFoundError } from "../tracker/tracker.js";
+import { NotSignedInError, SignInTimeoutError } from "../codehost/codehost.js";
 // Types only: erased at compile time, so the server loads none of the commands' file, GitHub or environment code.
 import type { FrictionInput } from "../commands/extras.js";
 import type { FindingInput } from "../commands/findings.js";
@@ -19,11 +18,11 @@ import { FRICTION_STATUSES, HANDLES } from "../friction.js";
 import { InvalidRequest, Refusal } from "../refusal.js";
 import { renderBrief } from "../tickets/brief.js";
 import { type Ticket, whyNotStartable } from "../tickets/model.js";
-import { formatIssueRef, type IssueRef, IssueRefError, parseIssueRef, parseRepoName, toTicketRef } from "../tickets/ref.js";
 import type { TrackRegistry } from "../tracks/registry.js";
 import type { TrackService } from "../tracks/service.js";
 import { hasUnsafeChar, safeText } from "../text.js";
-import { formatTicketRef } from "../refs.js";
+import { formatTicketRef, parseTicketRef, TicketRefError } from "../refs.js";
+import { parseRepoName } from "../github/refs.js";
 
 /**
  * What the MCP server `klyro mcp` serves over stdio to the owner's own MCP client
@@ -82,10 +81,9 @@ const line = (text: string): string => safeText(text).replace(HIDDEN, (char) => 
 const lines = (text: string): string => text.split("\n").map(line).join("\n");
 
 /** A ref as `owner/repo#N`; one that does not parse is escaped as text. */
-function ref(value: IssueRef | string): string {
-  if (typeof value !== "string") return formatIssueRef(value);
+function ref(value: string): string {
   try {
-    return formatIssueRef(parseIssueRef(value));
+    return formatTicketRef(parseTicketRef(value));
   } catch {
     return line(value);
   }
@@ -244,15 +242,15 @@ function checkField<T>(field: string, check: () => T): T {
 
 function toolError(error: unknown, field: string | null, internal: string): ToolError {
   if (error instanceof FieldError) return { code: "invalid_input", field: error.field, retryable: false, message: firstLine(error) };
-  if (error instanceof IssueRefError || error instanceof InvalidRequest || error instanceof InputError) {
+  if (error instanceof TicketRefError || error instanceof InvalidRequest || error instanceof InputError) {
     return { code: "invalid_input", field, retryable: false, message: firstLine(error) };
   }
   if (error instanceof TicketNotFoundError || error instanceof DecisionNotFoundError) {
     return { code: "not_found", field, retryable: false, message: firstLine(error) };
   }
-  if (error instanceof GitHubUnavailableError) return { code: "rate_limited", field: null, retryable: true, message: firstLine(error) };
-  if (error instanceof NoTokenError) return { code: "not_signed_in", field: null, retryable: false, message: firstLine(error) };
-  if (error instanceof TokenTimeoutError) return { code: "not_signed_in", field: null, retryable: true, message: firstLine(error) };
+  if (error instanceof RateLimitedError) return { code: "rate_limited", field: null, retryable: true, message: firstLine(error) };
+  if (error instanceof NotSignedInError) return { code: "not_signed_in", field: null, retryable: false, message: firstLine(error) };
+  if (error instanceof SignInTimeoutError) return { code: "not_signed_in", field: null, retryable: true, message: firstLine(error) };
   if (error instanceof Refusal) return { code: "refused", field, retryable: false, message: firstLine(error) };
   // Any other error's text may hold a local path or a file's content.
   return { code: "internal", field: null, retryable: false, message: internal };
@@ -307,8 +305,8 @@ export function createMcpServer(services: McpServices): McpServer {
     },
     ({ track }) =>
       answer(trackShowOutput, "track", INTERNAL, async () => {
-        const target = parseIssueRef(track);
-        const view = await (await services.tracks()).read(toTicketRef(target));
+        const target = parseTicketRef(track);
+        const view = await (await services.tracks()).read(target);
         const t = view.track;
         return {
           track: formatTicketRef(t.ref),
@@ -334,9 +332,9 @@ export function createMcpServer(services: McpServices): McpServer {
     },
     ({ ticket }) =>
       answer(ticketShowOutput, "ticket", INTERNAL, async () => {
-        const target = parseIssueRef(ticket);
+        const target = parseTicketRef(ticket);
         const service = await services.tracks();
-        const [read, brief] = await Promise.all([service.readTicket(toTicketRef(target)), service.readBrief(toTicketRef(target))]);
+        const [read, brief] = await Promise.all([service.readTicket(target), service.readBrief(target)]);
         const text = brief.brief !== undefined ? renderBrief(brief.brief) : brief.text;
         return {
           ...ticketSummary(read.ticket),
@@ -363,7 +361,7 @@ export function createMcpServer(services: McpServices): McpServer {
     },
     ({ track, all }) =>
       answer(decisionsListOutput, "track", INTERNAL, async () => {
-        const filter = track !== undefined ? { track: formatIssueRef(parseIssueRef(track)) } : {};
+        const filter = track !== undefined ? { track: formatTicketRef(parseTicketRef(track)) } : {};
         const store = (await services.inbox()).store;
         const found = await store.list(filter);
         // The same filter as `klyro decision list`.

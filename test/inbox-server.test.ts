@@ -12,9 +12,11 @@ import { DecisionStore } from "../src/decisions/store.js";
 import { EventBus } from "../src/events/bus.js";
 import type { RunOptions } from "../src/exec.js";
 import { guardBash } from "../src/plugin/hooks.js";
-import { parseTicketRef } from "../src/refs.js";
-import { TrackRegistry } from "../src/tracks/registry.js";
-import { loadConfig } from "../src/config.js";
+import { parseChangeRef, parseTicketRef } from "../src/refs.js";
+import { findingQuestion, findingQuestionId, type HeldFinding } from "../src/pipeline/held-findings.js";
+import { DEFAULT_SWITCHES, TrackRegistry } from "../src/tracks/registry.js";
+import { loadConfig, parseConfig } from "../src/config.js";
+import { resolveRuntime } from "../src/runtimes/index.js";
 import { SettingsService } from "../src/settings.js";
 import { pluginDir } from "../src/plugin/hooks.js";
 import { rolesView } from "../src/roles.js";
@@ -22,10 +24,11 @@ import { WebViews } from "../src/web/views.js";
 import { LiveFeed } from "../src/web/feed.js";
 import { decisionsSchema, settingsHelpSchema, settingsSchema, shippedSchema } from "../src/web/schemas.js";
 import { SETTINGS_HELP } from "../src/web/shared-settings-help.js";
-import { type RunningInboxServer, startInboxServer } from "../src/web/server.js";
+import { type RunningInboxServer, startInboxServer, withdraw } from "../src/web/server.js";
 import { UpdateRefused, type UpdatesService } from "../src/updates.js";
 import { sampleDecision, sampleTrustDecision } from "./decision-fixtures.js";
 import { SoftAuthenticator } from "./soft-authenticator.js";
+import { IdentityStore } from "../src/identity/store.js";
 import { FakeClock, tempDir, tempPaths } from "./helpers.js";
 
 /** Makes the nth write of a decision file fail with "disk full", once armed. */
@@ -37,7 +40,7 @@ afterEach(async () => {
   for (const s of servers.splice(0)) await s.close();
 });
 
-async function serve(options: { onAnswered?: (id: string) => void; ui?: boolean; updates?: UpdatesService; feed?: boolean } = {}) {
+async function serve(options: { onAnswered?: (id: string) => void; ui?: boolean; updates?: UpdatesService; feed?: boolean; identity?: boolean } = {}) {
   const dir = await tempDir();
   const uiDir = join(dir, "ui");
   if (options.ui !== false) {
@@ -84,6 +87,7 @@ async function serve(options: { onAnswered?: (id: string) => void; ui?: boolean;
     clock,
   });
   const feed = options.feed === true ? new LiveFeed({ store: inbox.store, registry, events, clock, every: () => () => {} }) : undefined;
+  const identity = options.identity === true ? new IdentityStore(dir, clock) : undefined;
   const server = await startInboxServer({
     inbox,
     passkeys,
@@ -96,6 +100,8 @@ async function serve(options: { onAnswered?: (id: string) => void; ui?: boolean;
     onAnswered: (d) => options.onAnswered?.(d.posted.id),
     ...(options.updates !== undefined ? { updates: options.updates } : {}),
     ...(feed !== undefined ? { feed } : {}),
+    // The passkey replace route is an admin route; it calls no admin service.
+    ...(identity !== undefined ? { identity, admin: {} as never } : {}),
   });
   servers.push(server);
   const origin = `http://localhost:${server.port}`;
@@ -107,7 +113,7 @@ async function serve(options: { onAnswered?: (id: string) => void; ui?: boolean;
     });
     return { status: response.status, body: (await response.json().catch(() => ({}))) as Record<string, unknown>, headers: response.headers };
   };
-  return { server, origin, api, inbox, events, dir, configFile, configDir };
+  return { server, origin, api, inbox, events, dir, configFile, configDir, passkeys, identity };
 }
 
 /** A raw request, for headers fetch will not let a page set. */
@@ -157,6 +163,52 @@ describe("inbox server", () => {
     expect(noOrigin.status).toBe(403);
     expect((await api("/api/passkey/options", {}, { "Content-Type": "text/plain" })).status).toBe(415);
     expect((await api("/api/passkey/options", { pad: "x".repeat(300_000) })).status).toBe(413);
+  });
+
+  it("moves the sign-in devices to the new passkey when the passkey is replaced", async () => {
+    const { api, origin, passkeys, identity, dir } = await serve({ identity: true });
+    if (identity === undefined) throw new Error("no identity store");
+    const old = new SoftAuthenticator(origin);
+    const first = await api("/api/passkey/options", {});
+    expect((await api("/api/passkey/register", { response: old.register(first.body as { challenge: string }) })).body).toEqual({ registered: true });
+    const record = await passkeys.read();
+    if (record === undefined) throw new Error("no passkey");
+    await identity.addDevice({ kind: "local-browser", label: "Safari", credentialId: record.id, publicKey: record.publicKey });
+    // Another algorithm on record, so only the new key's own can put -7 back.
+    const devicesFile = join(dir, "identity", "devices.json");
+    const stored = JSON.parse(await readFile(devicesFile, "utf8")) as { version: 1; devices: Array<Record<string, unknown>> };
+    for (const d of stored.devices) d.alg = -257;
+    await writeFile(devicesFile, JSON.stringify(stored));
+    const action = { kind: "admin", action: { id: "passkey-replace" } };
+    const challenge = await api("/api/admin/sign", { action });
+    expect(challenge.status).toBe(200);
+    const replace = await api("/api/admin/passkey/replace", { assertion: old.sign(challenge.body as { challenge: string }) });
+    expect(replace.status).toBe(200);
+    const next = new SoftAuthenticator(origin);
+    const registered = await api("/api/passkey/register", { response: next.register(replace.body.options as { challenge: string }) });
+    expect(registered).toMatchObject({ status: 200, body: { registered: true } });
+    expect((await passkeys.read())?.id).toBe(next.id);
+    expect((await identity.devices()).map((d) => [d.credentialId, d.alg])).toEqual([[next.id, -7]]);
+  });
+
+  it("still reports a replaced passkey as registered when the sign-in devices cannot be moved", async () => {
+    const { api, origin, passkeys, identity, dir } = await serve({ identity: true });
+    if (identity === undefined) throw new Error("no identity store");
+    const old = new SoftAuthenticator(origin);
+    const first = await api("/api/passkey/options", {});
+    await api("/api/passkey/register", { response: old.register(first.body as { challenge: string }) });
+    const record = await passkeys.read();
+    if (record === undefined) throw new Error("no passkey");
+    await identity.addDevice({ kind: "local-browser", label: "Safari", credentialId: record.id, publicKey: record.publicKey });
+    // A folder where the sessions file should be: moving the devices fails with EISDIR, not an IdentityStoreError.
+    await mkdir(join(dir, "identity", "sessions.json"));
+    const challenge = await api("/api/admin/sign", { action: { kind: "admin", action: { id: "passkey-replace" } } });
+    const replace = await api("/api/admin/passkey/replace", { assertion: old.sign(challenge.body as { challenge: string }) });
+    const next = new SoftAuthenticator(origin);
+    const registered = await api("/api/passkey/register", { response: next.register(replace.body.options as { challenge: string }) });
+    expect(registered).toMatchObject({ status: 200, body: { registered: true } });
+    expect((await passkeys.read())?.id).toBe(next.id);
+    expect((await identity.devices()).map((d) => d.credentialId)).toEqual([record.id]);
   });
 
   it("registers a passkey, signs an ask-first answer, and tells the track's manager", async () => {
@@ -246,6 +298,42 @@ describe("trust-folder decisions on the page", () => {
   });
 });
 
+/** The clerk's held-finding question on o/r#9 (src/pipeline/held-findings.ts), as the clerk posts it. */
+function heldFindingQuestion(): Record<string, unknown> {
+  const finding: HeldFinding = { id: "abc", threadId: "PRRT_1", mention: "@klyro-worker-bee", severity: "low", title: "T", reason: "R", contestBy: "owner", contestedAt: "2026-12-10T12:00:00Z" };
+  return findingQuestion("o/r#1", "o/r#2", { ref: parseChangeRef("o/r#9"), url: "https://github.com/o/r/pull/9", headSha: "c".repeat(40) }, finding);
+}
+const HELD_ID = findingQuestionId("o/r#9", "abc", "c".repeat(40));
+
+describe("held-finding questions on the page", () => {
+  it("tells the manager the clerk acts on a signed answer, and the page withdraws one with no CLI command", async () => {
+    const { api, inbox, origin, events } = await serve();
+    const key = new SoftAuthenticator(origin);
+    const options = await api("/api/passkey/options", {});
+    await api("/api/passkey/register", { response: key.register(options.body as { challenge: string }) });
+    const { decision } = await inbox.post(heldFindingQuestion(), { clerk: true });
+    const challenge = await api(`/api/v1/decisions/${HELD_ID}/challenge`, { chosen: "fix", note: "" });
+    const answered = await api(`/api/v1/decisions/${HELD_ID}/answer`, { chosen: "fix", note: "", digest: decision.digest, assertion: key.sign(challenge.body as { challenge: string }) });
+    expect(answered.body).toMatchObject({ settled: true, signature: { state: "signed" } });
+    const [event] = await events.read(parseTicketRef("o/r#1"));
+    expect(event?.detail).toContain("Klyro's clerk acts on it; nothing to do");
+
+    await inbox.post({ ...heldFindingQuestion(), id: `${HELD_ID.slice(0, -10)}0123456789` }, { clerk: true });
+    const withdrawn = await api(`/api/v1/decisions/${HELD_ID.slice(0, -10)}0123456789/withdraw`, { reason: "x" });
+    expect(withdrawn.status).toBe(200);
+    expect((await inbox.store.get(`${HELD_ID.slice(0, -10)}0123456789`)).status).toBe("withdrawn");
+  });
+
+  it("names no CLI command in the shared withdraw for one, and still withdraws it", async () => {
+    const dir = await tempDir();
+    const store = new DecisionStore({ dir, clock: new FakeClock() });
+    await store.post(heldFindingQuestion());
+    const result = await withdraw({ store }, HELD_ID, "x");
+    expect(result.command).not.toContain("klyro decision withdraw");
+    expect((await store.get(HELD_ID)).status).toBe("withdrawn");
+  });
+});
+
 describe("web app API", () => {
   it("says how to build the app when it is missing", async () => {
     const { origin } = await serve({ ui: false });
@@ -262,7 +350,18 @@ describe("web app API", () => {
     expect(now.body).toMatchObject({ tracks: [{ ref: "o/r#1", error: "not signed in to GitHub" }], sessions: [] });
     expect(JSON.stringify(now.body.needsYou)).toContain("could not be read: not signed in to GitHub");
     expect((await api("/api/shipped")).body).toMatchObject({ total: 1, timeZone: "UTC", days: [{ items: [{ ticket: "o/r#2", pr: "o/r#9" }] }] });
-    expect((await api("/api/settings")).body).toMatchObject({ settings: { timeZone: "UTC", awayHours: null }, tracks: [{ ref: "o/r#1" }], log: [] });
+    const settings = await api("/api/settings");
+    const { defaults } = settingsSchema.parse(settings.body);
+    expect(settings.body).toMatchObject({ settings: { timeZone: "UTC", awayHours: null }, tracks: [{ ref: "o/r#1" }], log: [] });
+    expect(defaults.config).toMatchObject({
+      maxWorkingSessions: "3",
+      awayHours: "null",
+      "sessions.manager.autoCompactPercent": "50",
+      "sessions.manager.remoteControl": "owner",
+      "sessions.worker.remoteControl": "off",
+      "sessions.worker.model": "null",
+    });
+    expect(defaults.switches).toEqual(DEFAULT_SWITCHES);
   });
 
   it("changes settings and switches, shows the command it ran, and logs it", async () => {
@@ -289,6 +388,13 @@ describe("web app API", () => {
     expect((await api("/api/settings", { kind: "switch", track: "o/r#7", name: "paused", value: "true" })).status).toBe(400);
     expect((await api("/api/settings", { kind: "switch", track: "not a ref", name: "paused", value: "true" })).status).toBe(400);
     expect((await api("/api/settings", { kind: "config", key: "timeZone", value: "UTC" }, { Origin: "http://evil.example" })).status).toBe(403);
+  });
+
+  it("refuses a switch on text that is no ref with 400 and the ref parser's message", async () => {
+    const { api } = await serve();
+    const refused = await api("/api/settings", { kind: "switch", track: "not a ref", name: "paused", value: "true" });
+    expect(refused.status).toBe(400);
+    expect(refused.body).toEqual({ error: '"not a ref" is not an issue: use owner/repo#123 or an https://github.com/owner/repo/issues/123 link' });
   });
 
   it("shows and changes each session role's auto-compact percentage and Remote Control", async () => {
@@ -350,13 +456,24 @@ describe("blind pick", () => {
         return { code: 0, stdout: "PICK: disk\nREASON: Offline use matters.\n", stderr: "" };
       },
       env: { PATH: "/bin", KLYRO_SESSION: "s", KLYRO_ROLE: "manager", KLYRO_REF: "o/r#1", HOME: "/h" },
-      claude: "claude",
+      runtime: resolveRuntime(parseConfig({}), "claude-code"),
       model: "sonnet",
     });
     expect(pick).toEqual({ state: "done", picked: "disk", reason: "Offline use matters." });
     expect(seen?.args.slice(0, 9)).toEqual(["-p", "--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--model", "sonnet", "--"]);
     expect(seen?.options?.env).toEqual({ PATH: "/bin", HOME: "/h" });
     expect(seen?.options?.input).toBe("");
+  });
+
+  it("fails with the command, its exit code and stderr's last line when the runtime's ask exits non-zero", async () => {
+    const d = await decision();
+    const pick = await runBlindPick(d, {
+      run: async () => ({ code: 2, stdout: "", stderr: "starting\nnot signed in\n" }),
+      env: { PATH: "/bin", SECRET_TOKEN: "abc123" },
+      runtime: resolveRuntime(parseConfig({}), "claude-code"),
+      model: null,
+    });
+    expect(pick).toEqual({ state: "failed", error: "claude exited 2: not signed in" });
   });
 });
 
@@ -484,6 +601,17 @@ describe("trust-folder decisions from the terminal", () => {
     await expect(klyro("decision", "acted", "trust-w-1", "trust")).rejects.toThrow(/only Klyro's clerk/);
     await expect(klyro("decision", "withdraw", "trust-w-1", "--reason", "x")).rejects.toThrow(/only Klyro's clerk/);
     const after = await store.get("trust-w-1");
+    expect(after.acted).toBeUndefined();
+    expect(after.status).toBe("answered");
+  });
+
+  it("refuses to mark a held-finding question acted on or withdraw it", async () => {
+    const { klyro, store } = await cli();
+    await store.post({ ...heldFindingQuestion(), id: "finding-x-0123456789" });
+    await store.answer("finding-x-0123456789", { chosen: "accept", by: "page" });
+    await expect(klyro("decision", "acted", "finding-x-0123456789", "accept")).rejects.toThrow("only Klyro's clerk acts on it");
+    await expect(klyro("decision", "withdraw", "finding-x-0123456789", "--reason", "x")).rejects.toThrow("only the owner on the Decisions page, or Klyro's clerk, withdraws it");
+    const after = await store.get("finding-x-0123456789");
     expect(after.acted).toBeUndefined();
     expect(after.status).toBe("answered");
   });
@@ -772,6 +900,15 @@ describe("API v1 on the localhost page", () => {
     const decisions = await api("/api/v1/decisions");
     expect(decisions.status).toBe(200);
     expect(decisionsSchema.parse(decisions.body)).toEqual((await api("/api/decisions")).body);
+    const related = [
+      { kind: "track", label: "o/r#1", href: "https://github.com/o/r/issues/1" },
+      { kind: "ticket", label: "o/r#2", href: "https://github.com/o/r/issues/2" },
+      { kind: "change", label: "PR", missing: "no PR named" },
+    ];
+    expect(decisionsSchema.parse(decisions.body).decisions[0]?.related).toEqual(related);
+    await inbox.store.withdraw("cache", "no longer needed");
+    const all = await api("/api/v1/decisions?all=1");
+    expect(decisionsSchema.parse(all.body).decisions.find((d) => d.decision.posted.id === "cache")?.related).toEqual(related);
     settingsSchema.parse((await api("/api/v1/settings")).body);
     shippedSchema.parse((await api("/api/v1/shipped")).body);
     const doc = await api("/api/v1/openapi.json");
@@ -795,7 +932,14 @@ describe("API v1 on the localhost page", () => {
     const { api, configFile } = await serve();
     await writeFile(configFile, JSON.stringify({ timeZone: "UTC", sessions: { worker: { model: "opus", small: { model: "haiku" } } } }));
     const body = settingsSchema.parse((await api("/api/v1/settings")).body);
-    expect(body.settings.worker).toEqual({ model: "opus", effort: null, autoCompactPercent: null, remoteControl: "off", small: { model: "haiku", effort: null } });
+    expect(body.settings.worker).toEqual({
+      model: "opus",
+      effort: null,
+      autoCompactPercent: null,
+      remoteControl: "off",
+      choices: { runtime: "claude-code", models: ["haiku", "sonnet", "opus", "fable"], acceptsOtherModels: true, effortLevels: ["low", "medium", "high", "xhigh", "max"], autoCompact: true, remoteControl: true },
+      small: { model: "haiku", effort: null },
+    });
   });
 
   it("sets and clears sessions.worker.small's model and effort, and only those", async () => {

@@ -5,18 +5,22 @@
  * src/github/refs.ts), and code elsewhere reads and builds refs only through
  * the helpers here. It imports nothing from node, so the web app uses it too.
  *
- * Text from outside (a CLI argument, a request body, an issue) is always read
- * as GitHub's: no provider prefix is syntax.
+ * GitHub tickets retain their bare keys. Linear tickets carry an explicit workspace and repo.
  */
+import { linearRefs } from "./linear/refs.js";
 import { githubRefs } from "./github/refs.js";
-import { isLinear, linearRef, linearRefs } from "./linear/refs.js";
+export { TicketRefError } from "./github/refs.js";
 
-export type ProviderId = "github" | "linear";
+/** The id of each provider Klyro has: a tracker, a code host, or both. */
+export const PROVIDER_IDS = ["github"] as const;
+/** A provider Klyro has, as config and refs name it. */
+export type ProviderId = (typeof PROVIDER_IDS)[number];
 
 /** A ticket: an issue, for GitHub. */
+export type TrackerId = ProviderId | "linear";
 export interface TicketRef {
   readonly kind: "ticket";
-  readonly provider: ProviderId;
+  readonly provider: TrackerId;
   readonly key: string;
 }
 
@@ -49,19 +53,21 @@ export interface RefCodec {
   fromPathSegments(segments: readonly string[]): string | undefined;
   ticketUrl(key: string): string;
   changeUrl(key: string): string;
-  /** Where the changes from one branch are listed. */
-  changesUrl(key: string, branch: string): string;
+  /** The URL as given when it is a CI run page of the ref's own repository (names ignore case); undefined otherwise. */
+  runUrl(key: string, url: string): string | undefined;
+  /** The URL as given when it is a CI run page of any repository on this code host; undefined otherwise. */
+  hostRunUrl(url: string): string | undefined;
 }
 
-const CODECS: Readonly<Record<ProviderId, RefCodec>> = { github: githubRefs, linear: linearRefs };
+const CODECS: Readonly<Record<TrackerId, RefCodec>> = { linear: linearRefs, github: githubRefs };
 
-function codec(ref: { readonly provider: ProviderId }): RefCodec {
+function codec(ref: { readonly provider: TrackerId }): RefCodec {
   return CODECS[ref.provider];
 }
 
 /** Reads ticket text as GitHub's: `owner/repo#123` or an issue link. */
 export function parseTicketRef(text: string): TicketRef {
-  if (isLinear(text)) return linearRef(text);
+  if (text.startsWith("linear:")) return { kind: "ticket", provider: "linear", key: linearRefs.parseTicket(text) };
   return { kind: "ticket", provider: "github", key: githubRefs.parseTicket(text) };
 }
 
@@ -100,8 +106,18 @@ export function ticketRepo(ref: TicketRef): string {
   return codec(ref).repo(ref.key);
 }
 
+/** The change's repository as written. */
+export function changeRepo(ref: ChangeRef): string {
+  return codec(ref).repo(ref.key);
+}
+
 /** The string two tickets' repositories are equal by. */
 export function ticketRepoKey(ref: TicketRef): string {
+  return codec(ref).repoKey(ref.key);
+}
+
+/** The string two changes' repositories are equal by, the same as `ticketRepoKey` gives for a ticket there. */
+export function changeRepoKey(ref: ChangeRef): string {
   return codec(ref).repoKey(ref.key);
 }
 
@@ -115,7 +131,7 @@ export function changeShortId(ref: ChangeRef): string {
 
 /** Orders two tickets of one repository. */
 export function compareTickets(a: TicketRef, b: TicketRef): number {
-  return a.provider === b.provider ? codec(a).compare(a.key, b.key) : a.provider.localeCompare(b.provider);
+  return codec(a).compare(a.key, b.key);
 }
 
 /** The folder names of a ticket's working folders, such as its worktree. */
@@ -124,8 +140,7 @@ export function ticketPathSegments(ref: TicketRef): string[] {
 }
 
 /** The ticket whose `ticketPathSegments` these are, or undefined for names the parser refuses. */
-export function ticketFromPathSegments(provider: ProviderId, segments: readonly string[]): TicketRef | undefined {
-  if (provider === "github" && isLinear(segments.at(-1) ?? "")) return ticketFromPathSegments("linear", segments);
+export function ticketFromPathSegments(provider: TrackerId, segments: readonly string[]): TicketRef | undefined {
   const key = CODECS[provider].fromPathSegments(segments);
   return key === undefined ? undefined : { kind: "ticket", provider, key };
 }
@@ -138,7 +153,15 @@ export function changeUrl(ref: ChangeRef): string {
   return codec(ref).changeUrl(ref.key);
 }
 
-/** Where the changes pushed from `branch` for this ticket are listed. */
-export function ticketChangesUrl(ref: TicketRef, branch: string): string {
-  return codec(ref).changesUrl(ref.key, branch);
+/** The URL as given when it is a CI run page of the change's own repository; undefined otherwise. */
+export function changeRunUrl(ref: ChangeRef, url: string): string | undefined {
+  return codec(ref).runUrl(ref.key, url);
+}
+
+/**
+ * The URL as given when it is a CI run page on the ticket's code host, of any
+ * repository there: a ticket's PR may live in another repository.
+ */
+export function ticketHostRunUrl(ref: TicketRef, url: string): string | undefined {
+  return codec(ref).hostRunUrl(url);
 }

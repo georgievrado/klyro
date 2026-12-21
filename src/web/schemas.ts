@@ -36,6 +36,16 @@ const iso = z.string().describe("ISO 8601 time");
 export const errorSchema = z.strictObject({ error: z.string() }).meta({ id: "Error" });
 
 const activity = z.strictObject({ state: z.string(), since: iso.optional(), detail: z.string().optional() }).meta({ id: "Activity" });
+const related = z
+  .strictObject({
+    kind: z.enum(["track", "ticket", "worker-session", "manager-session", "change", "decision", "finding", "ci-run", "commit"]),
+    label: z.string(),
+    href: z.string().optional(),
+    missing: z.string().optional(),
+  })
+  .meta({ id: "RelatedLink" });
+/** The RelatedLink schema, for the admin schemas. */
+export const relatedLinkSchema = related;
 const sessionRow = z
   .strictObject({
     name: z.string(),
@@ -46,11 +56,13 @@ const sessionRow = z
     attach: z.string(),
     activity: activity.optional(),
     track: z.string().optional(),
+    related: z.array(related).optional(),
   })
   .meta({ id: "SessionRow" });
 const health = z
   .strictObject({ name: z.string(), status: z.enum(["ok", "warn", "fail"]), detail: z.string(), actions: z.array(ownerActionSchema).optional() })
   .meta({ id: "HealthItem" });
+const needParts = z.strictObject({ before: z.string(), ref: z.string(), after: z.string(), reason: z.array(z.string()) }).meta({ id: "NeedParts" });
 const need = z
   .strictObject({
     kind: z.enum(["decision", "held", "session", "ticket", "health"]),
@@ -58,11 +70,12 @@ const need = z
     link: z.string().optional(),
     command: z.string().optional(),
     actions: z.array(ownerActionSchema).optional(),
+    parts: needParts.optional(),
+    related: z.array(related).optional(),
   })
   .meta({ id: "NeedItem" });
 const card = z
   .strictObject({
-    pullsUrl: z.string().optional(),
     ref: z.string(),
     title: z.string(),
     url: z.string(),
@@ -71,6 +84,7 @@ const card = z
     blocked: z.boolean(),
     activity: activity.optional(),
     heldReason: z.string().optional(),
+    related: z.array(related).optional(),
   })
   .meta({ id: "TicketCard" });
 const board = z
@@ -91,10 +105,6 @@ export const nowSchema = z
   .strictObject({
     at: iso,
     needsYou: z.array(need),
-    linear: z.strictObject({
-      at: iso, repo: z.string(), workspace: z.string(), prefix: z.string(),
-      issues: z.array(z.strictObject({ id: z.string(), title: z.string(), status: z.string(), parentId: z.string().nullable().optional(), updatedAt: iso })),
-    }).optional(),
     tracks: z.array(board),
     sessions: z.array(sessionRow),
     sessionsError: z.string().optional(),
@@ -103,7 +113,7 @@ export const nowSchema = z
   .meta({ id: "NowView" });
 
 const shippedItem = z
-  .strictObject({ track: z.string(), ticket: z.string().optional(), title: z.string().optional(), pr: z.string().optional(), at: iso, detail: z.string() })
+  .strictObject({ track: z.string(), ticket: z.string().optional(), title: z.string().optional(), pr: z.string().optional(), at: iso, detail: z.string(), related: z.array(related).optional() })
   .meta({ id: "ShippedItem" });
 export const shippedSchema = z
   .strictObject({
@@ -129,8 +139,18 @@ const switches = z
 /** The same bounds as the config schema (src/config.ts). */
 const autoCompactPercent = z.number().int().min(1).max(100).nullable();
 const remoteControl = z.enum(REMOTE_CONTROL);
+const roleChoices = z
+  .strictObject({
+    runtime: z.string(),
+    models: z.array(z.string()).readonly(),
+    acceptsOtherModels: z.boolean(),
+    effortLevels: z.array(z.string()).readonly(),
+    autoCompact: z.boolean(),
+    remoteControl: z.boolean(),
+  })
+  .meta({ id: "RoleChoices" });
 const role = z
-  .strictObject({ model: z.string().nullable(), effort: z.string().nullable(), autoCompactPercent, remoteControl })
+  .strictObject({ model: z.string().nullable(), effort: z.string().nullable(), autoCompactPercent, remoteControl, choices: roleChoices })
   .meta({ id: "RoleValues" });
 /** The worker's settings, and the model and effort of a worker on a `size: small` brief (null uses the worker's). */
 const workerRole = z
@@ -139,6 +159,7 @@ const workerRole = z
     effort: z.string().nullable(),
     autoCompactPercent,
     remoteControl,
+    choices: roleChoices,
     small: z.strictObject({ model: z.string().nullable(), effort: z.string().nullable() }).meta({ id: "SmallWorkerValues" }),
   })
   .meta({ id: "WorkerValues" });
@@ -154,6 +175,10 @@ export const settingsSchema = z
     }),
     tracks: z.array(z.strictObject({ ref: z.string(), switches })),
     log: z.array(z.strictObject({ at: iso, by: z.enum(["page", "cli", "remote"]), command: z.string(), note: z.string().optional() })),
+    defaults: z.strictObject({
+      config: z.strictObject(Object.fromEntries(WEB_CONFIG_KEYS.map((key) => [key, z.string()])) as Record<(typeof WEB_CONFIG_KEYS)[number], z.ZodString>),
+      switches,
+    }),
   })
   .meta({ id: "SettingsView" });
 
@@ -167,6 +192,7 @@ const roleView = z
     remoteControl: remoteControl.optional(),
     shippedModel: z.string().optional(),
     tools: z.string().optional(),
+    choices: roleChoices,
     shipped: z.string(),
     additions: z.string(),
   })
@@ -183,6 +209,8 @@ const changeEntry = z
     commit: z.string(),
     date: iso,
     pr: z.number().int().optional(),
+    prUrl: z.string().startsWith("https://").optional(),
+    related: z.array(related).optional(),
   })
   .meta({ id: "ChangeEntry" });
 const updateStatus = z
@@ -207,7 +235,6 @@ export const updatesSchema = z
     available: z.array(changeEntry),
     installed: z.array(changeEntry),
     unlisted: z.number().int(),
-    repoUrl: z.string().optional(),
     blocked: z.string().optional(),
     update: updateStatus.optional(),
     fetchFailed: z.boolean().optional(),
@@ -266,6 +293,10 @@ export const decisionViewSchema = z
     needsSignature: z.boolean(),
     signature: z.strictObject({ state: z.enum(["signed", "unsigned", "invalid"]), why: z.string().optional() }),
     settled: z.boolean(),
+    related: z
+      .array(related)
+      .optional()
+      .meta({ description: "What this decision links to. GET /decisions always sets it; the answer routes leave it out." }),
   })
   .meta({ id: "DecisionView" });
 export const answeredSchema = decisionViewSchema.extend({ told: z.boolean() }).meta({ id: "AnsweredDecision" });

@@ -8,6 +8,8 @@ import { PasskeyStore, Signer } from "../src/decisions/passkey.js";
 import { EnrollmentStore, RemoteKeyStore } from "../src/decisions/remote-keys.js";
 import { DecisionStore } from "../src/decisions/store.js";
 import { EventBus } from "../src/events/bus.js";
+import { FindingStore, findingsFile } from "../src/findings.js";
+import { FrictionLog } from "../src/friction.js";
 import { MemoryStore, memoryFile } from "../src/memory.js";
 import { pluginDir } from "../src/plugin/hooks.js";
 import { Refusal } from "../src/refusal.js";
@@ -101,10 +103,28 @@ async function serve(options: { full?: boolean; peer?: Peer } = {}) {
     health: async () => ({ checks: [] }),
     run: async (action: string) => {
       adminCalls.push(`run ${action}`);
-      return { command: `klyro ${action}`, ok: true, lines: [] };
+      return {
+        command: `klyro ${action}`,
+        ok: true,
+        lines: [
+          `Its output goes to ${join(dir, "admin", "jobs.log")}. If this page does not come back, run \`klyro install\` in a terminal.`,
+          `\`klyro install\` started less than 2 minutes ago; wait for it, or read ${join(dir, "admin", "jobs.log")}.`,
+        ],
+      };
     },
-    jobs: async () => undefined,
-    improve: async () => ({}),
+    // The real jobs run, read from the test state.
+    jobs: () => new AdminService({ clock, stateDir: dir } as unknown as AdminDeps).jobs(),
+    // The real Improve view, read from the test state.
+    improve: () =>
+      new AdminService({
+        clock,
+        configFile,
+        stateDir: dir,
+        friction: () => new FrictionLog({ stateDir: dir, clock }).read(),
+        triage: async () => ({ runs: [], paused: false, idleRuns: 0 }),
+        findings: new FindingStore({ stateDir: dir, clock }),
+        registry,
+      } as unknown as AdminDeps).improve(),
     // The real Memory view, read from the test state.
     memory: (query: MemoryQuery) => new AdminService({ stateDir: dir, memory: new MemoryStore({ stateDir: dir, clock }) } as unknown as AdminDeps).memory(query),
     config: async (passkey: boolean) => {
@@ -259,10 +279,10 @@ describe("remote.full on", () => {
     }
   });
 
-  it("hands over exactly the 30 local-only routes' handlers", async () => {
+  it("hands over exactly the 33 local-only routes' handlers", async () => {
     const r = await serve({ full: true });
     expect(new Set(Object.keys(r.local.fullRemote))).toEqual(new Set(LOCAL_ONLY.map((x) => x.id)));
-    expect(Object.keys(r.local.fullRemote)).toHaveLength(30);
+    expect(Object.keys(r.local.fullRemote)).toHaveLength(33);
     expect(LOCAL_ALWAYS.map((x) => x.id).sort()).toEqual(["postAdminChallenge", "postPasskeyReplace", "postPromptChallenge", "postRemoteEnroll"]);
   });
 
@@ -411,6 +431,118 @@ describe("remote.full on", () => {
     expect(failed.status).toBe(409);
     expect(failed.body).not.toContain("/Users/");
     expect(failed.json().error).toContain("<path>");
+  });
+
+  it("replaces local paths in the Improve page over Tailscale, and keeps them on localhost", async () => {
+    const r = await serve({ full: true });
+    await writeFile(
+      findingsFile(r.dir),
+      JSON.stringify({
+        version: 1,
+        findings: [
+          {
+            id: "N-aaaaaa",
+            repo: "o/r",
+            priority: "low",
+            file: "src/a.ts",
+            what: "stale note in /Users/someone/.local/state/klyro/a.json",
+            seen: [{ at: "2026-12-10T12:00:00.000Z", session: "w1" }],
+            promoted: { track: "/Users/someone/x#1", by: "m1", startedAt: "2026-12-10T12:00:00.000Z", body: "b", bodyHash: "0".repeat(64), issue: "o/r#9" },
+          },
+        ],
+      }),
+    );
+    await mkdir(join(r.dir, "reports"), { recursive: true });
+    await writeFile(join(r.dir, "reports", "scorecard-2026-12-10.md"), "score");
+    const log = new FrictionLog({ stateDir: r.dir, clock: new FakeClock() });
+    const id = await log.add({
+      session: "w1",
+      what: "read /Users/someone/.local/state/klyro/a.json",
+      workaround: "used /Users/someone/b",
+      cause: "/Users/someone/c",
+      status: "open",
+      detail: "see /Users/someone/.local/state/klyro/sessions.json",
+    });
+    await log.handle(id, "declined", "fixed in /Users/someone/d", "triage");
+    const far = await r.call("/api/v1/improve");
+    expect(far.status).toBe(200);
+    const view = far.json();
+    expect(view.findings[0].related).toEqual([
+      { kind: "finding", label: "N-aaaaaa", href: "/improve?finding=N-aaaaaa" },
+      { kind: "track", label: "Track", missing: "not a ticket ref" },
+      { kind: "ticket", label: "o/r#9", href: "https://github.com/o/r/issues/9" },
+    ]);
+    expect(view.findings[0].promotion.track).toContain("<path>");
+    expect(view.findings[0].what).toContain("<path>");
+    expect(view.friction[0].detail).toContain("<path>");
+    expect(view.friction[0].handled.detail).toContain("<path>");
+    expect(far.body).not.toContain("/Users/");
+    expect(far.body).not.toContain(r.dir);
+    const near = (await r.call("/api/v1/improve", { port: r.local.port })).json();
+    expect(near.findings[0].promotion.track).toBe("/Users/someone/x#1");
+    expect(near.findings[0].what).toBe("stale note in /Users/someone/.local/state/klyro/a.json");
+    expect(near.scorecard.file).toBe(join(r.dir, "reports", "scorecard-2026-12-10.md"));
+  });
+
+  it("replaces the local path in an unreadable findings.json's error over Tailscale, and keeps it on localhost", async () => {
+    const r = await serve({ full: true });
+    await writeFile(findingsFile(r.dir), "not json");
+    const far = await r.call("/api/v1/improve");
+    expect(far.status).toBe(200);
+    const view = far.json();
+    expect(view.findings).toEqual([]);
+    expect(view.findingsError).toContain("<path>");
+    expect(far.body).not.toContain("/Users/");
+    expect(far.body).not.toContain(r.dir);
+    const near = (await r.call("/api/v1/improve", { port: r.local.port })).json();
+    expect(near.findingsError).toContain(findingsFile(r.dir));
+  });
+
+  it("replaces local paths in the jobs run over Tailscale, and keeps them on localhost", async () => {
+    const r = await serve({ full: true });
+    await mkdir(join(r.dir, "admin"), { recursive: true });
+    await writeFile(join(r.dir, "admin", "jobs.json"), JSON.stringify({ command: "klyro install /Users/someone/x", startedAt: "2026-12-10T12:00:00.000Z" }));
+    await writeFile(
+      join(r.dir, "admin", "jobs.log"),
+      "installed runner: every 15 minutes (launchd)\nlogs in /Users/someone/Library/Logs/klyro\nwrote /Users/someone/Library/LaunchAgents/x.plist\n",
+    );
+    const far = await r.call("/api/v1/health/jobs");
+    expect(far.status).toBe(200);
+    expect(far.json().run.command).toBe("klyro install <path>");
+    expect(far.json().run.lines).toEqual(["installed runner: every 15 minutes (launchd)", "logs in <path>", "wrote <path>"]);
+    expect(far.body).not.toContain("/Users/");
+    expect(far.body).not.toContain(r.dir);
+    const near = (await r.call("/api/v1/health/jobs", { port: r.local.port })).json();
+    expect(near.run.command).toBe("klyro install /Users/someone/x");
+    expect(near.run.lines).toEqual([
+      "installed runner: every 15 minutes (launchd)",
+      "logs in /Users/someone/Library/Logs/klyro",
+      "wrote /Users/someone/Library/LaunchAgents/x.plist",
+    ]);
+  });
+
+  it("replaces local paths in every Health action's answer over Tailscale, and keeps it on localhost", async () => {
+    const r = await serve({ full: true });
+    const far = await r.call("/api/v1/health/run", { body: { action: "install" } });
+    expect(far.status).toBe(200);
+    expect(far.json().lines).toEqual([
+      "Its output goes to <path> If this page does not come back, run `klyro install` in a terminal.",
+      "`klyro install` started less than 2 minutes ago; wait for it, or read <path>",
+    ]);
+    expect(far.body).not.toContain(r.dir);
+    const near = await r.call("/api/v1/health/run", { body: { action: "install" }, port: r.local.port });
+    expect(near.status).toBe(200);
+    const lines = near.json().lines;
+    expect(lines[0]).toContain(join(r.dir, "admin", "jobs.log"));
+    expect(lines[1]).toContain(join(r.dir, "admin", "jobs.log"));
+    const snapshot = await r.call("/api/v1/health/run", { body: { action: "snapshot" } });
+    expect(snapshot.status).toBe(200);
+    expect(snapshot.json().lines).toEqual([
+      "Its output goes to <path> If this page does not come back, run `klyro install` in a terminal.",
+      "`klyro install` started less than 2 minutes ago; wait for it, or read <path>",
+    ]);
+    expect(snapshot.body).not.toContain(r.dir);
+    expect(r.adminCalls).toEqual(["run install", "run install", "run snapshot"]);
   });
 
   it("still listens on 127.0.0.1 only", async () => {

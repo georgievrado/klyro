@@ -3,11 +3,11 @@ import type { Clock } from "../clock.js";
 import { type Brief, BriefMarkerError, briefHash, extractBrief, parseBrief, RESULT_MARKER, renderBrief, withBrief } from "../tickets/brief.js";
 import type { ReviewRecord } from "../tickets/review.js";
 import { isTicketStatus, STATUSES } from "../tickets/status.js";
-import type { SearchCache, SearchResult } from "../github/search-cache.js";
+import type { ReadCache, ReadResult } from "../tracker/tracker.js";
 import type { Track } from "../tickets/model.js";
-import { formatTicketRef, ticketIdentity, type TicketRef } from "../refs.js";
+import { formatTicketRef, ticketRepo, ticketIdentity, type TicketRef } from "../refs.js";
 import { trackFromJson, type TrackJson, trackToJson } from "../github/ref-json.js";
-import { fromTicketRef } from "../tickets/ref.js";
+import { parseRepo } from "../github/refs.js";
 import type { TicketStatus } from "../tickets/status.js";
 import type { TrackEntry, TrackRegistry } from "./registry.js";
 import { InvalidRequest, Refusal } from "../refusal.js";
@@ -21,7 +21,7 @@ export interface TrackServiceDeps {
    * Reads go through this cache: it keeps the last good copy of each track
    * and serves it while GitHub's GraphQL limit is used up.
    */
-  readonly cache: SearchCache;
+  readonly cache: ReadCache;
   readonly clock: Clock;
 }
 
@@ -42,12 +42,12 @@ export class TrackService {
 
   /** Reads a track from GitHub, or its last good copy while rate limited. */
   async read(ref: TicketRef): Promise<TrackView> {
-    const linear = this.deps.trackers.linear;
-    if (ref.provider === "linear" && linear) {
+    if (ref.provider === "linear") {
+      const track = await this.tracker(ref).readTrack(ref, () => this.deps.clock.now());
       const entry = await this.deps.registry.get(ref);
-      return { track: await linear.readTrack(ref, () => this.deps.clock.now()), fresh: linear.live, ...(entry ? { entry } : {}) };
+      return { track, fresh: true, ...(entry ? { entry } : {}) };
     }
-    const result: SearchResult<TrackJson> = await this.deps.cache.search(trackKey(ref), async () =>
+    const result: ReadResult<TrackJson> = await this.deps.cache.search(trackKey(ref), async () =>
       trackToJson(await this.tracker(ref).readTrack(ref, () => this.deps.clock.now())),
     );
     const entry = await this.deps.registry.get(ref);
@@ -94,15 +94,13 @@ export class TrackService {
    * track's own by default) with the given title and body, as a sub-issue of
    * the track, labelled new. Briefing and readying it stay the manager's.
    */
-  async addTicket(track: TicketRef, title: string, body: string, repo: { owner: string; repo: string } = fromTicketRef(track)): Promise<TicketRef> {
+  async addTicket(track: TicketRef, title: string, body: string, repo: { owner: string; repo: string } = parseRepo(ticketRepo(track))): Promise<TicketRef> {
     if ((await this.deps.registry.get(track)) === undefined) throw new Refusal(`${formatTicketRef(track)} is not a track here; add it with \`klyro track add ${formatTicketRef(track)}\``);
     if (title.trim() === "") throw new InvalidRequest("a ticket needs a title");
     return this.tracker(track).createTicket(track, repo, title.trim(), body);
   }
 
   readTicket(ref: TicketRef): Promise<TicketWithParent> {
-    const linear = this.deps.trackers.linear;
-    if (ref.provider === "linear" && linear) return linear.readTicket(ref);
     return this.tracker(ref).readTicket(ref);
   }
 
@@ -183,7 +181,7 @@ export class TrackService {
    * RESULT_MARKER, and returns its id and link. `klyro worker report` checks
    * the text before it calls this.
    */
-  postResult(ref: TicketRef, text: string): Promise<{ id: number | string; url: string }> {
+  postResult(ref: TicketRef, text: string): Promise<{ id: number; url: string }> {
     return this.tracker(ref).comment(ref, `${RESULT_MARKER}\n\n${text}`);
   }
 
@@ -192,7 +190,7 @@ export class TrackService {
    * sha256 of its body exactly as GitHub returned it, so a question can pin
    * the text it was asked about. Undefined when there is none.
    */
-  async readResult(ref: TicketRef): Promise<{ id: number | string; url: string; body: string; sha256: string } | undefined> {
+  async readResult(ref: TicketRef): Promise<{ id: number; url: string; body: string; sha256: string } | undefined> {
     const result = await this.tracker(ref).readResult(ref);
     if (result === undefined) return undefined;
     return { ...result, sha256: createHash("sha256").update(result.body).digest("hex") };

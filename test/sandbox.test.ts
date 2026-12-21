@@ -45,6 +45,7 @@ describe("buildSessionSettings", () => {
     expect(deny).toContain("Edit(~/.npmrc)");
     // Accepted overlaps change only through `klyro overlaps accept`.
     expect(deny).toContain("Edit(//Users/me/.local/state/klyro/overlaps.json)");
+    expect(deny).toContain("Edit(//Users/me/.local/state/klyro/runner-waits.json)");
     // A single leading slash would anchor at the settings file's folder.
     expect(deny.filter((rule) => !rule.startsWith("Bash(")).every((rule) => /^(?:Read|Edit)\((?:~\/|\/\/)/.test(rule))).toBe(true);
   });
@@ -80,6 +81,16 @@ describe("buildSessionSettings", () => {
       ).deny;
       for (const dir of [state, "private/state"]) expect(linked).toContain(`Edit(//${dir}/memory/**)`);
     }
+  });
+
+  it("keeps every role's file tools out of the sign-in store, and a worker from running klyro identity", () => {
+    const state = base.stateDir.slice(1);
+    for (const role of ["manager", "worker", "triage"] as const) {
+      const deny = (buildSessionSettings({ ...base, role, sandbox: role === "worker", failIfUnavailable: role === "worker" }).permissions as { deny: string[] }).deny;
+      expect(deny).toContain(`Read(//${state}/identity/**)`);
+      expect(deny).toContain(`Edit(//${state}/identity/**)`);
+    }
+    expect(WORKER_DENY).toEqual(expect.arrayContaining(["Bash(klyro identity*)", "Bash(*dist/bin.js identity*)", "Bash(env * klyro identity*)"]));
   });
 
   it("runs klyro remember outside a worker's sandbox and keeps klyro recall inside it", () => {
@@ -162,6 +173,21 @@ describe("buildSessionSettings", () => {
       filesystem: { allowWrite: expect.arrayContaining(["~/.npm", "~/.gradle"]) },
       network: { allowedDomains: [...DEFAULT_ALLOWED_DOMAINS, "*.example.com"], strictAllowlist: true },
     });
+    expect(DEFAULT_ALLOWED_DOMAINS).toEqual([
+      "github.com",
+      "api.github.com",
+      "codeload.github.com",
+      "*.githubusercontent.com",
+      "registry.npmjs.org",
+      "registry.yarnpkg.com",
+      "pypi.org",
+      "files.pythonhosted.org",
+      "crates.io",
+      "index.crates.io",
+      "static.crates.io",
+      "proxy.golang.org",
+      "sum.golang.org",
+    ]);
     expect(DEFAULT_ALLOWED_DOMAINS).toEqual(expect.arrayContaining(["github.com", "api.github.com", "*.githubusercontent.com", "registry.npmjs.org", "pypi.org", "proxy.golang.org", "crates.io"]));
     // Never this machine: a worker must not reach Klyro's own local page and its unsigned routes.
     expect(DEFAULT_ALLOWED_DOMAINS.filter((d) => /localhost|^127\.|^\[?::1|^\*$/.test(d))).toEqual([]);
@@ -232,10 +258,11 @@ describe("buildSessionSettings", () => {
 
   it("gives a manager or the triage the deny rules and their role settings, without a sandbox", () => {
     const manager = buildSessionSettings({ ...base, role: "manager", sandbox: false, failIfUnavailable: false, autoCompactPercent: 50, remoteControl: "owner" });
-    expect(Object.keys(manager).sort()).toEqual(["disableAgentView", "env", "permissions"]);
-    expect(manager.env).toEqual({ CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "50" });
+    expect(Object.keys(manager).sort()).toEqual(["disableAgentView", "env", "permissions", "promptSuggestionEnabled"]);
+    expect(manager.env).toEqual({ CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false", CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "50" });
     const triage = buildSessionSettings({ ...base, role: "triage", sandbox: false, failIfUnavailable: false, autoCompactPercent: null, remoteControl: "off" });
-    expect(Object.keys(triage).sort()).toEqual(["disableAgentView", "permissions", "remoteControlAtStartup"]);
+    expect(Object.keys(triage).sort()).toEqual(["disableAgentView", "env", "permissions", "promptSuggestionEnabled", "remoteControlAtStartup"]);
+    expect(triage.env).toEqual({ CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false" });
     expect(triage.remoteControlAtStartup).toBe(false);
   });
 
@@ -243,21 +270,43 @@ describe("buildSessionSettings", () => {
     const worker = { ...base, role: "worker", failIfUnavailable: true, remoteControl: "off" } as const;
     const plain = buildSessionSettings({ ...worker, sandbox: true });
     expect(plain.remoteControlAtStartup).toBe(false);
-    expect(plain).not.toHaveProperty("env");
+    expect(plain.env).toEqual({ CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false" });
     for (const sandbox of [true, false]) {
       const settings = buildSessionSettings({ ...worker, sandbox, autoCompactPercent: 80 });
       expect((settings.permissions as { deny: string[] }).deny.length).toBeGreaterThan(0);
       expect(settings.remoteControlAtStartup).toBe(false);
-      expect(settings.env).toEqual({ CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "80" });
+      expect(settings.env).toEqual({ CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false", CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "80" });
       if (sandbox) expect(settings.sandbox).toMatchObject({ enabled: true });
       else expect(settings).not.toHaveProperty("sandbox");
     }
   });
 
   it("keeps every session out of Claude Code's background daemon, whatever the role sets", () => {
-    expect(buildBaseSettings({ autoCompactPercent: null, remoteControl: "owner" })).toEqual({ disableAgentView: true });
+    expect(buildBaseSettings({ autoCompactPercent: null, remoteControl: "owner" })).toEqual({
+      disableAgentView: true,
+      promptSuggestionEnabled: false,
+      env: { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false" },
+    });
     for (const role of ["manager", "worker", "triage"] as const) {
       expect(buildSessionSettings({ ...base, role, sandbox: role === "worker", failIfUnavailable: true }).disableAgentView).toBe(true);
+    }
+  });
+});
+
+describe("prompt suggestions", () => {
+  it("turns Claude Code's prompt suggestions off in every session, by setting and by variable, beside the auto-compact override", () => {
+    for (const autoCompactPercent of [null, 70] as const) {
+      const extra = autoCompactPercent === null ? {} : { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "70" };
+      const settingsList = [
+        buildBaseSettings({ autoCompactPercent, remoteControl: "owner" }),
+        ...(["manager", "worker", "triage"] as const).flatMap((role) =>
+          [true, false].map((sandbox) => buildSessionSettings({ ...base, role, sandbox, failIfUnavailable: sandbox, autoCompactPercent })),
+        ),
+      ];
+      for (const settings of settingsList) {
+        expect(settings.promptSuggestionEnabled).toBe(false);
+        expect(settings.env).toEqual({ CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false", ...extra });
+      }
     }
   });
 });
@@ -313,7 +362,7 @@ describe("protectedReadPaths", () => {
   it("holds the given and the real form of the state and config folders, and leaves out what is only kept from edits", async () => {
     const list = await protectedReadPaths({ stateDir: base.stateDir, configDir: base.configDir, home: "/Users/me", realPaths, realpath });
     expect(list).toEqual(expect.arrayContaining(["/Users/me/.local/state/klyro/passkey.json", "/Volumes/data/klyro-state/passkey.json", "/Users/me/.config/klyro", "/Volumes/data/klyro-config"]));
-    for (const path of ["/Users/me/.local/state/klyro/overlaps.json", "/Users/me/.local/state/klyro/memory/o.json", "/Users/me/.npmrc", "/Users/me/.local/state/klyro/worktrees/o/r/1/f.json"]) {
+    for (const path of ["/Users/me/.local/state/klyro/overlaps.json", "/Users/me/.local/state/klyro/runner-waits.json", "/Users/me/.local/state/klyro/memory/o.json", "/Users/me/.npmrc", "/Users/me/.local/state/klyro/worktrees/o/r/1/f.json"]) {
       expect(isProtectedPath(path, list, "linux"), path).toBe(false);
     }
   });

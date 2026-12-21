@@ -1,4 +1,5 @@
 import { Octokit } from "octokit";
+import { type BudgetTarget, recordingFetch } from "./budget.js";
 
 export interface GitHubClientOptions {
   readonly token: string;
@@ -14,6 +15,12 @@ export interface GitHubClientOptions {
    * tests turn it off.
    */
   readonly throttle?: boolean;
+  /**
+   * Records each response's rate-limit headers in the GitHub budget record
+   * (budget.ts). Only the owner's token client sets it; the App's clients
+   * have their own limit and do not record.
+   */
+  readonly budget?: BudgetTarget;
 }
 
 export type GitHubClient = Octokit;
@@ -32,10 +39,15 @@ export function createGitHubClient(options: GitHubClientOptions): GitHubClient {
     warn(`GitHub ${kind} on ${request.method} ${request.url}; ${retry ? `retrying in ${retryAfter}s` : "not retrying"}`);
     return retry;
   };
+  const inner = options.fetch;
+  const fetcher =
+    options.budget !== undefined
+      ? recordingFetch(inner ?? ((input, init) => globalThis.fetch(input, init)), options.budget)
+      : inner;
   return new Octokit({
     auth: options.token,
     userAgent: options.userAgent ?? "klyro",
-    ...(options.fetch ? { request: { fetch: options.fetch } } : {}),
+    ...(fetcher ? { request: { fetch: fetcher } } : {}),
     log: { debug: () => {}, info: () => {}, warn, error: warn },
     throttle: {
       enabled: options.throttle ?? true,
@@ -57,4 +69,29 @@ export async function fetchViewer(client: GitHubClient): Promise<ViewerInfo> {
     "query { viewer { login } rateLimit { remaining limit resetAt } }",
   );
   return { login: data.viewer.login, rateLimit: data.rateLimit };
+}
+
+/** What the token can do on one repo: its classic scopes, whether the repo is private, and push access. */
+export interface TokenAccess {
+  /** The classic token's scopes from `X-OAuth-Scopes`; undefined for a fine-grained or App token, which gets no such header. */
+  readonly scopes?: readonly string[];
+  readonly private: boolean;
+  readonly push: boolean;
+}
+
+/**
+ * Reads one repo with the token, without retries, so a diagnostic never waits
+ * on them. The `X-OAuth-Scopes` header is parsed into scopes and never printed.
+ */
+export async function fetchTokenAccess(client: GitHubClient, owner: string, repo: string): Promise<TokenAccess> {
+  const response = await client.rest.repos.get({ owner, repo, request: { retries: 0 } });
+  const header = response.headers["x-oauth-scopes"];
+  const scopes =
+    typeof header === "string"
+      ? header
+          .split(",")
+          .map((scope) => scope.trim())
+          .filter((scope) => scope !== "")
+      : undefined;
+  return { ...(scopes !== undefined ? { scopes } : {}), private: response.data.private, push: response.data.permissions?.push === true };
 }

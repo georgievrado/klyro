@@ -1,12 +1,14 @@
 import { appendFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { readChanges } from "./changelog.js";
+import { type RepoAccess, repoAccess } from "./codehost/access.js";
 import { configSchema } from "./config.js";
 import type { Clock } from "./clock.js";
 import type { Runner } from "./exec.js";
 import { writeFileAtomic } from "./fsutil.js";
+import { changeUrl } from "./refs.js";
 import { readBuildStamp, short } from "./update.js";
-import type { AutoUpdateView, UpdateStatus, UpdatesView } from "./web/shared.js";
+import type { AutoUpdateView, ChangeEntry, RelatedLink, UpdateStatus, UpdatesView } from "./web/shared.js";
 
 export type { AutoUpdateView, UpdateStatus, UpdatesView };
 
@@ -175,6 +177,17 @@ export class UpdateRefused extends Error {
 
 const INSTALLED_SHOWN = 15;
 
+/** A changelog entry's link: its PR when `prUrl` is set, its commit for a direct push (no PR); none when origin is not GitHub's repo, for a PR without `prUrl`, or for an id or repo name GitHub would refuse. `access` is the code host whose commit page it links, GitHub's unless a caller names another. */
+export function changeRelated(entry: ChangeEntry, origin: { readonly owner: string; readonly repo: string } | undefined, access: RepoAccess = repoAccess.github): RelatedLink[] {
+  if (origin === undefined) return [];
+  if (entry.pr !== undefined) return entry.prUrl !== undefined ? [{ kind: "change", label: `PR ${entry.pr}`, href: entry.prUrl }] : [];
+  try {
+    return [{ kind: "commit", label: `Commit ${short(entry.commit)}`, href: access.commitUrl(origin.owner, origin.repo, entry.commit) }];
+  } catch {
+    return []; // a name or commit id GitHub would refuse: no link
+  }
+}
+
 /** What the Updates page reads and does. */
 export class UpdatesService {
   constructor(private readonly deps: UpdatesDeps) {}
@@ -190,15 +203,29 @@ export class UpdatesService {
     if (top.code !== 0) return { ...base, blocked: `${this.deps.root} is not a git checkout; update it by hand` };
     const commit = (await git("rev-parse", "HEAD")).stdout.trim();
     const stamp = await readBuildStamp(this.deps.root);
-    const installed = await readChanges({ root: this.deps.root, run: this.deps.run, range: "HEAD", limit: INSTALLED_SHOWN }).catch(() => []);
-    const repoUrl = githubUrl((await git("remote", "get-url", "origin")).stdout.trim());
-    const here = { ...base, commit, installed, ...(stamp !== undefined ? { built: stamp.commit } : {}), ...(repoUrl !== undefined ? { repoUrl } : {}) };
+    const origin = repoAccess.github.originRepo((await git("remote", "get-url", "origin")).stdout.trim());
+    const prUrl = (pr: number): string | undefined => {
+      if (origin === undefined) return undefined;
+      try {
+        return changeUrl(repoAccess.github.change(origin.owner, origin.repo, pr));
+      } catch {
+        return undefined; // changeUrl refuses a key it cannot read, such as owner `-o`: no link
+      }
+    };
+    const linked = (entries: readonly ChangeEntry[]): ChangeEntry[] =>
+      entries.map((e) => {
+        const url = e.pr === undefined ? undefined : prUrl(e.pr);
+        const withUrl = url === undefined ? e : { ...e, prUrl: url };
+        return { ...withUrl, related: changeRelated(withUrl, origin) };
+      });
+    const installed = linked(await readChanges({ root: this.deps.root, run: this.deps.run, range: "HEAD", limit: INSTALLED_SHOWN }).catch(() => []));
+    const here = { ...base, commit, installed, ...(stamp !== undefined ? { built: stamp.commit } : {}) };
     const upstream = await git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}");
     if (upstream.code !== 0) return { ...here, blocked: "the checked-out branch tracks no remote branch; check out main" };
     const fetchedAt = await this.fetchedAt();
     const behind = Number((await git("rev-list", "--count", "--first-parent", "HEAD..@{u}")).stdout.trim()) || 0;
     const ahead = Number((await git("rev-list", "--count", "@{u}..HEAD")).stdout.trim()) || 0;
-    const available = await readChanges({ root: this.deps.root, run: this.deps.run, range: "HEAD..@{u}" });
+    const available = linked(await readChanges({ root: this.deps.root, run: this.deps.run, range: "HEAD..@{u}" }));
     const unlisted = Math.max(0, behind - new Set(available.map((c) => c.commit)).size);
     const dirty = (await git("status", "--porcelain")).stdout.trim() !== "";
     const blocked = dirty
@@ -270,10 +297,4 @@ export const QUIET_GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_SSH
 export async function fetchQuietly(run: Runner, root: string): Promise<boolean> {
   const result = await run("git", ["-C", root, "fetch", "--quiet"], { timeoutMs: 60_000, env: QUIET_GIT_ENV });
   return result.code === 0;
-}
-
-/** `git@github.com:o/r.git` or `https://github.com/o/r.git` as `https://github.com/o/r`; other hosts are not linked. */
-export function githubUrl(remote: string): string | undefined {
-  const match = /^(?:git@github\.com:|ssh:\/\/git@github\.com\/|https:\/\/github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/.exec(remote);
-  return match === null ? undefined : `https://github.com/${match[1]}`;
 }

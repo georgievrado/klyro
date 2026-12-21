@@ -17,10 +17,10 @@ import { activityFile } from "../src/sessions/activity.js";
 import { SessionRegistry, type SessionRecord } from "../src/sessions/registry.js";
 import { SessionService, type TmuxHost } from "../src/sessions/service.js";
 import type { NamedKey, NewSessionOptions, TmuxSession } from "../src/sessions/tmux.js";
-import { parseIssueRef } from "../src/tickets/ref.js";
+import { parseGitHubRef } from "../src/github/refs.js";
 import { formatTicketRef, parseTicketRef, type TicketRef } from "../src/refs.js";
 import { TrackRegistry } from "../src/tracks/registry.js";
-import { projectFolderName } from "../src/transcripts.js";
+import { projectFolderName } from "../src/runtimes/claude-code/transcripts.js";
 import { FakeClock, tempDir } from "./helpers.js";
 import { SoftAuthenticator } from "./soft-authenticator.js";
 
@@ -37,7 +37,7 @@ const DAY = 24 * 60 * MIN;
 
 let fixture = "";
 beforeAll(async () => {
-  fixture = await readFile(join(import.meta.dirname, "fixtures", "trust-prompt-2.1.346.txt"), "utf8");
+  fixture = await readFile(join(import.meta.dirname, "fixtures", "claude-code", "trust-prompt-2.1.346.txt"), "utf8");
 });
 
 /** A fake tmux with one screen per session; `Down` moves the cursor to the trust option unless `stuck` is set. */
@@ -89,7 +89,7 @@ async function world(options: { home?: string } = {}) {
     config: parseConfig({}),
     stateDir,
     clock,
-    claudeProjectsDir: projects,
+    env: { CLAUDE_CONFIG_DIR: dirname(projects) },
     home: options.home ?? "/home/owner",
   });
   const tracks = new TrackRegistry(join(dir, "tracks.json"));
@@ -139,6 +139,8 @@ async function world(options: { home?: string } = {}) {
     answerTrust: svc.answerTrust.bind(svc),
     readScreen: svc.readScreen.bind(svc),
     send: svc.send.bind(svc),
+    restart: svc.restart.bind(svc),
+    compact: svc.compact.bind(svc),
     stop: async (name: string, options: { keepWorktree?: boolean } = {}) => {
       stops.push({ name, keepWorktree: options.keepWorktree === true });
       if (fail.stop !== undefined) throw fail.stop;
@@ -152,6 +154,7 @@ async function world(options: { home?: string } = {}) {
   const appended: Array<NewEvent & { track: string }> = [];
   const clerk = (dryRun = false) =>
     new Clerk({
+      budgetGuardPercent: 20,
       tracks: {
         read: async () => {
           throw new Error("not in tests");
@@ -263,7 +266,7 @@ async function world(options: { home?: string } = {}) {
   const wt = (owner: string, repo: string, n: number) => join(stateDir, "worktrees", owner, repo, String(n));
   /** A worker at the prompt for `ref`, its folder Klyro's worktree for it unless given. */
   const workerFor = (name: string, ref: string, options: { folder?: string; track?: string } = {}) => {
-    const parsed = parseIssueRef(ref);
+    const parsed = parseGitHubRef(ref);
     const folder = options.folder ?? wt(parsed.owner, parsed.repo, parsed.number);
     return add(
       name,

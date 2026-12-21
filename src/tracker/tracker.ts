@@ -1,10 +1,10 @@
-import { formatTicketRef, type ProviderId, type TicketRef } from "../refs.js";
+import { formatTicketRef, type TrackerId, type TicketRef } from "../refs.js";
 import type { Ticket, Track } from "../tickets/model.js";
 import type { ReadStatus, TicketStatus } from "../tickets/status.js";
 
 /**
  * The tracker: where tracks and tickets live, and the one way Klyro reads and
- * writes them (SPEC.md "Providers"). GitHub Issues is the only one today
+ * writes them (SPEC.md "Providers"). GitHub Issues is the default
  * (src/github/tracker.ts); callers reach it through the registry
  * (src/tracker/registry.ts), keyed by the provider id every ref carries.
  */
@@ -23,6 +23,22 @@ export class StatusConflictError extends Error {
   }
 }
 
+export interface ReadResult<T> {
+  readonly value: T;
+  /** False when GitHub was rate limited and this is the last good answer. */
+  readonly fresh: boolean;
+  /** When the value was read from GitHub, ISO 8601. */
+  readonly fetchedAt: string;
+}
+
+export interface ReadCache {
+  search<T>(key: string, run: () => Promise<T>): Promise<ReadResult<T>>;
+  peek<T>(key: string): Promise<T | undefined>;
+}
+
+/** The tracker is paused and no earlier answer is kept: `rate_limited`, retryable. */
+export class RateLimitedError extends Error {}
+
 export interface TicketWithParent {
   readonly ticket: Ticket;
   readonly parent?: TicketRef;
@@ -39,7 +55,7 @@ export interface SetStatusOptions {
 /** A `ships: none` ticket's result comment, as the tracker returned it. */
 export interface ResultComment {
   /** The comment's database id. */
-  readonly id: number | string;
+  readonly id: number;
   readonly url: string;
   readonly body: string;
 }
@@ -75,7 +91,7 @@ export interface ListedTicket {
 }
 
 export interface Tracker {
-  readonly provider: ProviderId;
+  readonly provider: TrackerId;
   /** The login Klyro reads and writes with: the owner. */
   owner(): Promise<string>;
   readTrack(ref: TicketRef, now: () => number): Promise<Track>;
@@ -86,7 +102,7 @@ export interface Tracker {
   readBrief(ref: TicketRef): Promise<TicketBrief>;
   writeBody(ref: TicketRef, body: string): Promise<void>;
   setStatus(ref: TicketRef, status: TicketStatus, options?: SetStatusOptions): Promise<void>;
-  comment(ref: TicketRef, body: string): Promise<{ id: number | string; url: string }>;
+  comment(ref: TicketRef, body: string): Promise<{ id: number; url: string }>;
   readResult(ref: TicketRef): Promise<ResultComment | undefined>;
   /** Opens a new ticket on the track. Callers name it by its ref only, so no link is returned. */
   createTicket(track: TicketRef, repo: { owner: string; repo: string }, title: string, body: string): Promise<TicketRef>;

@@ -1,5 +1,5 @@
 import { GITHUB_MARKS } from "../github/labels.js";
-import type { ProviderId } from "../refs.js";
+import type { TrackerId } from "../refs.js";
 import type { Ticket } from "../tickets/model.js";
 import type { TicketStatus } from "../tickets/status.js";
 
@@ -17,7 +17,7 @@ export interface TrackerMarks {
 
 // Linear shares the track, approval and hold labels. Other marks are workflow states.
 const linearStates = { ready: "Todo", new: "Backlog", working: "In Progress", review: "In Review", done: "Done", held: GITHUB_MARKS.status("held") };
-const MARKS: Readonly<Record<ProviderId, TrackerMarks>> = {
+const MARKS: Readonly<Record<TrackerId, TrackerMarks>> = {
   github: GITHUB_MARKS,
   linear: {
     track: GITHUB_MARKS.track,
@@ -28,6 +28,6 @@ const MARKS: Readonly<Record<ProviderId, TrackerMarks>> = {
 };
 
 /** The marks of the tracker that holds `provider`'s tickets. */
-export function marksFor(provider: ProviderId): TrackerMarks {
+export function marksFor(provider: TrackerId): TrackerMarks {
   return MARKS[provider];
 }

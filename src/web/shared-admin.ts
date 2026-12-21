@@ -1,11 +1,12 @@
 /**
  * Types shared by the server and the web app's admin pages: Health, Improve,
  * and the Settings page's All settings, Passkey and Remote access sections.
- * Like shared.ts, this file imports only types, from files that import nothing,
+ * Like shared.ts, this file imports only types, from shared.ts and from files that import nothing,
  * so the browser bundle can use it.
  */
 
 import type { MemoryDigestRepo } from "../memory-digest-types.js";
+import type { RelatedLink } from "./shared.js";
 
 export type { MemoryDigestRepo };
 
@@ -175,6 +176,8 @@ export interface FindingRow {
   readonly promotion?: { readonly track: string; readonly issue?: string };
   /** The tracks Promote offers: the registered tracks of its repo, or only an unfinished promotion's track once it has an issue. */
   readonly tracks: readonly string[];
+  /** What this finding links to; GET /improve always sets it. */
+  readonly related?: readonly RelatedLink[];
 }
 
 export interface ImproveView {
@@ -219,6 +222,45 @@ export interface MemoryFactRow {
   readonly recalled?: { readonly count: number; readonly at: string };
   /** Set once `klyro forget` or the page retired it. */
   readonly retired?: { readonly at: string; readonly by: string; readonly reason: string };
+  /** Set only on a live owner ruling whose passkey signature verifies: when the owner signed it. */
+  readonly ruling?: { readonly at: string };
+  /** Why a stored owner ruling does not verify, so the fact shows as an ordinary one. */
+  readonly rulingProblem?: string;
+}
+
+/** What the owner signs on the Memory page to make a fact an owner ruling. */
+export interface MemoryRulingContent {
+  readonly repo: string;
+  readonly id: string;
+  readonly text: string;
+  /** When the server issued the challenge. */
+  readonly at: string;
+}
+
+/** What the owner signs on the Memory page to retire an owner ruling. */
+export interface MemoryRetireContent {
+  readonly repo: string;
+  readonly id: string;
+  readonly reason: string;
+  readonly at: string;
+}
+
+/** The passkey options for one ruling, and the exact content the page shows before the prompt. */
+export interface MemoryRulingChallenge {
+  readonly options: Readonly<Record<string, unknown>>;
+  readonly ruling: MemoryRulingContent;
+}
+
+/** The passkey options for retiring one ruling, and the content the page shows before the prompt. */
+export interface MemoryRetireChallenge {
+  readonly options: Readonly<Record<string, unknown>>;
+  readonly retire: MemoryRetireContent;
+}
+
+/** What storing a ruling did. */
+export interface MemoryRulingResult {
+  readonly id: string;
+  readonly text: string;
 }
 
 /** A repo with a memory file: its live and retired counts, or why the store refused its file. */
@@ -282,6 +324,12 @@ export const SIGNED_CONFIG_PREFIXES = [
   "sessions.permissionMode",
   "sessions.plugin",
   "sessions.claude",
+  "runtimes.",
+  "defaultRuntime",
+  "sessions.manager.runtime",
+  "sessions.worker.runtime",
+  "sessions.triage.runtime",
+  "inbox.blindPickRuntime",
   "janitor.disposableIgnored",
   "selfImprovement.repo",
   "selfImprovement.track",
@@ -289,6 +337,8 @@ export const SIGNED_CONFIG_PREFIXES = [
   "github.acceptedBypass",
   "github.checksApp",
   "updates.auto",
+  "providers.",
+  "sensitivePaths",
 ] as const;
 
 /** A key is signed when it is a signed key, lies under one, or holds one (setting `sessions` whole replaces `sessions.sandbox`). */
