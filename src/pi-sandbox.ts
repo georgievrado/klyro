@@ -82,6 +82,10 @@ export async function patch(run: Runner, root: string, source: Map<string,string
     const diff = await run("git", [...SAFE_GIT_CONFIG, "diff", "--no-index", "--no-prefix", "--no-ext-diff",
       "--no-textconv", "--", "a", "b"], { cwd: dir });
     if (diff.code !== 1 || !diff.stdout.startsWith("diff --git ")) throw new Error("No reviewable patch");
+    const apply = await run("git", [...SAFE_GIT_CONFIG, "apply", "--check", "--whitespace=error", "-"],
+      { cwd: join(dir, "a"), input: diff.stdout, env: { PATH: process.env.PATH, GIT_CEILING_DIRECTORIES: dir } });
+    if (apply.code === 1 || apply.code === 128) return null;
+    if (apply.code !== 0) throw new Error("Cannot check the review patch");
     return diff.stdout;
   } finally { await rm(dir, { recursive: true, force: true }); }
 }

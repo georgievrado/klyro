@@ -28,7 +28,7 @@ function fixture(results: number[], replies: string[]) {
   let head = "b".repeat(40);
   const run: Runner = async (command, args, opts) => {
     if (command === "git") {
-      if (args.includes("diff")) return runProcess(command, args, opts);
+      if (args.includes("diff") || args.includes("apply")) return runProcess(command, args, opts);
       if (args.includes("rev-parse")) return ok(head);
       if (args.includes("ls-tree")) return ok(args.includes("src") ? "100644 blob abcd\tsrc/main.ts\0" : "");
       return ok("broken\n");
@@ -129,5 +129,17 @@ it("reserves the last three turns for edits and repair even after productive sea
     expect(result.tests).toEqual([1,1,0]);
     expect(result.status).toBe("review");
     expect(result.model).toBe("flint");
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+
+it("returns a whitespace rejection for correction even when tests pass", async () => {
+  const root = await mkdtemp(join(tmpdir(),"pi-whitespace-"));
+  try {
+    const f = fixture([1,0,0],[fix("broken","fixed\n"),fix("fixed\n\n","fixed\n")]);
+    const result = await work(f.run,root,job,true,false,()=>{});
+    expect(f.prompts[1]).toContain("--whitespace=error");
+    expect(result.history).toContain("patch rejected");
+    expect(result.status).toBe("review");
+    expect(result.tests).toEqual([1,0,0]);
   } finally { await rm(root,{recursive:true,force:true}); }
 });

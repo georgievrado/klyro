@@ -122,6 +122,11 @@ export async function work(run: Runner, stateDir: string, job: Job, escalate: bo
       if (accept && result.code === 0 && s.edits.length) {
         if ((await git("rev-parse", "--verify", "HEAD^{commit}")).trim() !== head) throw new Error("Worker HEAD changed during testing");
         const diff = await patch(run, root, source, new Map(s.edits));
+        if (diff === null) {
+          s.feedback = "Tests passed but git apply --check --whitespace=error failed. Remove added trailing whitespace or extra blank lines at EOF in your current edits.";
+          s.history.push("patch rejected");
+          return false;
+        }
         await writeFileAtomic(join(root, "review.patch"), diff);
         await save("review");
         return true;
