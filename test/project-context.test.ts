@@ -27,3 +27,19 @@ it("rejects missing skills, unsafe instruction paths and symlink instructions", 
   await expect(projectContext(git, "head", [], { instructions: ["../outside.md"] })).rejects.toThrow("Markdown");
   await expect(projectContext(async () => "120000 blob a\tAGENTS.md\0", "head", [])).rejects.toThrow("regular");
 });
+
+it("loads only eligible skills picked by the model and rejects invented names", async () => {
+  const ctx = await projectContext(git, "head", ["a.ts"], {}, async catalog => {
+    expect(Object.keys(catalog)).toEqual(["check"]);
+    expect(catalog.check).not.toContain("Private body");
+    return '["check"]';
+  });
+  expect(ctx.guidance?.[skill]).toBe(content);
+  expect((await projectContext(git, "head", [], {}, async () => "[]")).guidance?.[skill]).toBeUndefined();
+  await expect(projectContext(git, "head", [], {}, async () => '["unknown"]')).rejects.toThrow("Unexpected skill");
+  await expect(projectContext(git, "head", [], {}, async () => "oops")).rejects.toThrow("Invalid skill");
+  const never = async () => { throw new Error("unexpected selection"); };
+  await projectContext(git, "head", [], { skills: ["check"] }, never);
+  const optedOut = async (...args: string[]) => (await git(...args)).replace("name: check", "name: check\ndisable-model-invocation: true");
+  expect((await projectContext(optedOut, "head", [], {}, never)).guidance?.[skill]).toBeUndefined();
+});
