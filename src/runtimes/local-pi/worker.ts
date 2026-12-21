@@ -39,7 +39,7 @@ export async function proposeLocalEdits(run: Runner, worktree: WorktreeGit, conf
   }
   const started = Date.now();
   const ask = (prompt: string, selected?: Awaited<ReturnType<typeof projectContext>>) => askLocal(run, config, {
-    prompt, model: null, timeoutMs: 600000, idleTimeout: true,
+    prompt, model: null, ...(config.server === "rec" ? {firstUpdateMs: 1800000} : {}), timeoutMs: 600000, idleTimeout: true,
     env: Object.fromEntries(Object.entries(env).filter((kv): kv is [string, string] => typeof kv[1] === "string")),
   }).catch(error => {
     const details = error instanceof ProposalFailure ? error.diagnostic : { reason: "inference_failed" };

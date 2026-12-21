@@ -66,3 +66,23 @@ it("times out stalled Pi streams despite empty updates and status events", async
   expect(result).toMatchObject({ code: 124, stdout: "" });
   expect(trace.failed(result.code).diagnostic.updates).toBe(1);
 });
+
+it("separates first update allowance from subsequent idle time", async () => {
+  const update = 'console.log(JSON.stringify({type:"message_update",assistantMessageEvent:{type:"text_delta",delta:"x"}}))';
+  const options = {idleTimeout:true,firstUpdateMs:3000,timeoutMs:400};
+  const late = await runProcess(process.execPath, ["-e", "setTimeout(()=>"+update+",750)"],
+    {...options,keepLine:piTrace().keepLine});
+  expect(late.code).toBe(0);
+  const stalled = await runProcess(process.execPath, ["-e",update+";setTimeout(()=>{},1200)"],
+    {...options,keepLine:piTrace().keepLine});
+  expect(stalled.code).toBe(124);
+});
+
+it("counts Pi retries and errors without disclosing provider output", () => {
+  const trace = piTrace();
+  trace.keepLine('{"type":"auto_retry_start","errorMessage":"private"}');
+  trace.keepLine('{"type":"message_end","message":{"stopReason":"error","errorMessage":"private"}}');
+  const diagnostic = trace.failed(0).diagnostic;
+  expect(diagnostic).toMatchObject({retries:1,errors:1,updates:0});
+  expect(JSON.stringify(diagnostic)).not.toContain("private");
+});

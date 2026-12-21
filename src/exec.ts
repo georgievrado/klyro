@@ -12,6 +12,8 @@ export interface RunOptions {
   readonly keepLine?: (line: string, progress?: () => void) => boolean;
   /** Only line protocols that explicitly report progress can refresh the timeout. */
   readonly idleTimeout?: boolean;
+  /** Optional initial wait before the first real update in an idle-timed stream. */
+  readonly firstUpdateMs?: number;
   readonly timeoutMs?: number;
   readonly env?: NodeJS.ProcessEnv;
   /** Written to the program's standard input, which is then closed; without it stdin stays open. */
@@ -61,8 +63,16 @@ function runLines(program: string, args: readonly string[], options: RunOptions,
     });
     let tail = "", stdout = "", bytes = 0, failed = false;
     // A harness may leave a descendant holding its stdout open after it exits.
-    const timer = setTimeout(() => abort(124), options.timeoutMs ?? 30000);
-    const progress = options.idleTimeout ? () => { timer.refresh(); } : undefined;
+    const idleMs = options.timeoutMs ?? 30000;
+    let waiting = options.idleTimeout && options.firstUpdateMs !== undefined;
+    let timer = setTimeout(() => abort(124), waiting ? options.firstUpdateMs : idleMs);
+    const progress = options.idleTimeout ? () => {
+      if (failed) return;
+      if (!waiting) return void timer.refresh();
+      waiting = false;
+      clearTimeout(timer);
+      timer = setTimeout(() => abort(124), idleMs);
+    } : undefined;
     function abort(code: number) {
       if (failed) return;
       failed = true;
