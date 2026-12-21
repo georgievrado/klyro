@@ -1,5 +1,5 @@
 import { realpathSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
 import type { Runner } from "../../exec.js";
@@ -102,10 +102,18 @@ export function sessionProfile(settingsFile?: string, readOnly = false) {
 }
 
 export async function probeSandbox(command: string, run: Runner): Promise<SandboxSupport> {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "klyro-codex-probe-")));
-  const cwd = join(root, "workspace");
   const failure = { ok: false, detail: "Codex native permission profile did not pass isolation checks" };
   try {
+    if (!await probeProfile(command, run, false) || !await probeProfile(command, run, true)) return failure;
+    return { ok: true, detail: "Codex native workspace and read-only isolation verified" };
+  } catch { return failure; }
+}
+
+async function probeProfile(command: string, run: Runner, readOnly: boolean) {
+  const temp = await mkdtemp(join(tmpdir(), "klyro-codex-probe-"));
+  try {
+    const root = await realpath(temp);
+    const cwd = join(root, "workspace");
     await mkdir(cwd);
     await mkdir(join(cwd, ".git"));
     await mkdir(join(root, "home"));
@@ -113,22 +121,31 @@ export async function probeSandbox(command: string, run: Runner): Promise<Sandbo
     await writeFile(join(cwd, "fixed"), "original");
     const profile = nativeProfile({ rules: [
       { kind: "read", path: join(cwd, "private") }, { kind: "edit", path: join(cwd, "fixed") },
-    ], sandbox: null });
+    ], sandbox: null }, readOnly);
     const check = `
-      set -eu
-      printf allowed > output
-      test "$(cat fixed)" = original
-      if cat private >/dev/null 2>&1; then exit 10; fi
-      for file in fixed .git/probe ../outside; do
-        if (printf forbidden > "$file") 2>/dev/null; then exit 11; fi
-      done
-      printf KLYRO_SANDBOX_OK
+      const { readFileSync, writeFileSync } = require("node:fs");
+      const assert = require("node:assert/strict");
+      const denied = error => ["EACCES", "EPERM", "EROFS"].includes(error.code);
+      assert.equal(readFileSync("fixed", "utf8"), "original");
+      assert.throws(() => readFileSync("private"), denied);
+      for (const file of ["fixed", ".git/probe", "../outside"])
+        assert.throws(() => writeFileSync(file, "forbidden"), denied);
+      if (process.argv[1] === "read-only") {
+        assert.throws(() => writeFileSync("output", "forbidden"), denied);
+        process.stdout.write("KLYRO_READ_ONLY_OK");
+      } else {
+        writeFileSync("output", "allowed");
+        process.stdout.write("KLYRO_SANDBOX_OK");
+      }
     `;
-    const result = await run(command, ["sandbox", ...profileArgs(profile), "--", "/bin/sh", "-ec", check],
+    const result = await run(command, ["sandbox", ...profileArgs(profile), "--", process.execPath, "-e", check, readOnly ? "read-only" : "workspace"],
       { cwd, env: { PATH: process.env.PATH, HOME: join(root,"home"), CODEX_HOME: join(root,"home") }, timeoutMs: 15000 });
-    if (result.code !== 0 || result.stdout !== "KLYRO_SANDBOX_OK" ||
-        await readFile(join(cwd, "output"), "utf8") !== "allowed" || await readFile(join(cwd, "fixed"), "utf8") !== "original") return failure;
-    return { ok: true, detail: "Codex native workspace isolation verified" };
-  } catch { return failure; }
-  finally { await rm(root, { recursive: true, force: true }); }
+    if (result.code !== 0 || result.stdout !== (readOnly ? "KLYRO_READ_ONLY_OK" : "KLYRO_SANDBOX_OK") ||
+        await readFile(join(cwd, "fixed"), "utf8") !== "original") return false;
+    const output = join(cwd, "output");
+    if (!readOnly) return await readFile(output, "utf8") === "allowed";
+    // A failed write can still leave an empty file or a dangling link.
+    try { await lstat(output); return false; }
+    catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
+  } finally { await rm(temp, { recursive: true, force: true }); }
 }

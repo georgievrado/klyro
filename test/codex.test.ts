@@ -21,6 +21,7 @@ it("requires a signed-in Codex CLI with hooks", async () => {
   const ready = await codexReadiness(async (_, args, options) => {
     if (args[0] !== "sandbox") return { code: 0, stdout: cli(args), stderr: "" };
     expect(args).toContain('default_permissions="klyro"');
+    if (args.join(" ").includes('extends=":read-only"')) return { code: 0, stdout: "KLYRO_READ_ONLY_OK", stderr: "" };
     await writeFile(join(options!.cwd!, "output"), "allowed");
     return { code: 0, stdout: "KLYRO_SANDBOX_OK", stderr: "" };
   });

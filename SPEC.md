@@ -903,6 +903,8 @@ Each phase ends with something that works end to end on a real repo.
 
 ### Codex CLI adapter
 
+Doctor checks workspace and read-only profiles in separate disposable directories. Both must read an ordinary file and refuse a protected read. Only the workspace profile may create a file. A failed check prevents a successful readiness report.
+
 The optional `codex` kind takes a command on PATH or an absolute path. Its one-shot operation uses an ephemeral read-only process in a fresh directory, disables shell tools, apps, memories, subagents and web search, and requires one final answer without tool events. It uses the existing blind-pick trigger, timeout and stop rule. There is no additional scheduled model call.
 
 The adapter also defines launch and resume arguments, terminal observations, lifecycle hooks and usage records. Native workspace-write and tool hooks alone do not cover the complete Klyro file-deny policy or every tool. Session start and restore therefore refuse this runtime, including when sandbox fallback is configured. Folder trust requires the owner. Enabling interactive roles requires the security and runtime contract work in #260, #390 and #264.

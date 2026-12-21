@@ -19,7 +19,7 @@ With `null`, Klyro passes no model override. Codex runs once in a temporary dire
 
 ## Verify and review hooks
 
-Run `klyro doctor`. Look for `codex cx` reporting sign-in and `Codex native workspace isolation verified`. Doctor tests file permissions with disposable files. To verify an actual answer, check the next eligible decision in the inbox for a second pick and reason.
+Run `klyro doctor`. Look for `codex cx` reporting sign-in and `Codex native workspace and read-only isolation verified`. Doctor tests both profiles with disposable files. To verify an actual answer, check the next eligible decision in the inbox for a second pick and reason.
 
 A warning about pending interactive hooks means readiness checks passed but hook trust is unconfirmed. The hooks are specific to Klyro's launch flags. A standalone Codex session may not list them. If reviewing them in a Klyro session, open `/hooks` and compare each command with your Node executable and Klyro's installed `dist/bin.js` followed by the command below.
 
