@@ -1,3 +1,4 @@
+import { piTrace } from "../../proposal-json.js";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -88,10 +89,11 @@ export async function askLocal(run: Runner, config: LocalSettings, input: AskInp
       await writeFile(join(cwd, "models.json"), JSON.stringify({ providers: { local: provider } }), { mode: 0o600, flag: "wx" });
       flags.push("--provider", "local", "--model", local.model);
     }
+    const trace = piTrace();
     const result = await run(local.server === "rec" ? "rec" : "pi", flags,
-      { cwd, env, input: input.prompt, timeoutMs: remaining(), keepLine: line => JSON.parse(line).type !== "message_update" });
-    if (result.code !== 0) throw new Error("Pi exited " + result.code);
-    return readReply(result.stdout, local);
+      { cwd, env, input: input.prompt, timeoutMs: remaining(), keepLine: trace.keepLine });
+    if (result.code !== 0) throw trace.failed(result.code);
+    try { return readReply(result.stdout, local); } catch { throw trace.failed(0); }
   } finally { await rm(cwd, { force: true, recursive: true }); }
 }
 

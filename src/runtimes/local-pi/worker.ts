@@ -1,4 +1,4 @@
-import { proposalFailure } from "../../proposal-json.js";
+import { ProposalFailure, proposalFailure } from "../../proposal-json.js";
 import { projectContext, projectPolicy, selectionPrompt, type ProjectOptions } from "../../project-context.js";
 import { z } from "zod";
 import type { Runner } from "../../exec.js";
@@ -36,10 +36,15 @@ export async function proposeLocalEdits(run: Runner, worktree: WorktreeGit, conf
   // Share one ten-minute budget across selection and generation on local hardware.
   const started = Date.now();
   const deadline = started + 600000;
-  const ask = (prompt: string) => askLocal(run, config, {
+  const ask = (prompt: string, selected?: Awaited<ReturnType<typeof projectContext>>) => askLocal(run, config, {
     prompt, model: null, timeoutMs: deadline - Date.now(),
     env: Object.fromEntries(Object.entries(env).filter((kv): kv is [string, string] => typeof kv[1] === "string")),
-  }).catch(() => { throw new Error("Local inference failed. Check the configured model with klyro doctor."); });
+  }).catch(error => {
+    const details = error instanceof ProposalFailure ? error.diagnostic : { reason: Date.now() >= deadline ? "timeout" : "inference_failed" };
+    throw new ProposalFailure({ ...details, head, model: config.model, ok: false, applied: false, elapsedMs: Date.now() - started,
+      stage: selected ? "generation" : "selection", skillSelection: selected?.skillSelection, guidance: Object.keys(selected?.guidance ?? {}) },
+      details.reason === "timeout" ? "Local Pi timed out. No changes applied." : "Local inference failed. Check the configured model with klyro doctor.");
+  });
   let selectionUsage: Awaited<ReturnType<typeof ask>>["usage"] | undefined;
   const context = await projectContext(git, head, paths, options, async (catalog, routing) => {
     const selection = await ask(selectionPrompt(task, paths, catalog, routing));
@@ -53,7 +58,7 @@ export async function proposeLocalEdits(run: Runner, worktree: WorktreeGit, conf
     "Copy before exactly from a supplied file. Use non-overlapping replacements. Preserve the final newline without adding blank lines at EOF. Emit exactly one JSON object. No commentary, markdown or repeated objects.",
     JSON.stringify({ task, files: Object.fromEntries(files), guidance: context.guidance }),
   ].join("\n");
-  const result = await ask(prompt);
+  const result = await ask(prompt, context);
   if (selectionUsage) {
     for (const key of Object.keys(selectionUsage) as (keyof typeof selectionUsage)[])
       result.usage[key] += selectionUsage[key];

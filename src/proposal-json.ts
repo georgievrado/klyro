@@ -25,3 +25,28 @@ export function proposalFailure(error: unknown, reply: string, metadata: Record<
   return new ProposalFailure({ ...metadata, ok: false, applied: false, stage: "proposal", ...reason,
     responseBytes: Buffer.byteLength(reply) }, "Invalid edit proposal. No changes applied.");
 }
+
+/** Capture only the session identifier and counters, even if the runner discards stdout. */
+export function piTrace() {
+  let session: string | undefined;
+  let events = 0;
+  let malformed = false;
+  function keepLine(line: string) {
+    try {
+      const event = JSON.parse(line);
+      events++;
+      if (events === 1 && event.type === "session" && typeof event.id === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(event.id))
+        session = event.id;
+      return event.type !== "message_update";
+    } catch {
+      malformed = true;
+      throw new Error("Invalid Pi event");
+    }
+  }
+  function failed(code: number, metadata: Record<string, unknown> = {}) {
+    const reason = code === 124 ? "timeout" : malformed ? "invalid_event" : code === 0 ? "invalid_response" : "process_exit";
+    return new ProposalFailure({ ...metadata, ok: false, applied: false, reason, exitCode: code, session, events },
+      code === 124 ? "Local Pi timed out. No changes applied." : "Local Pi failed. No changes applied.");
+  }
+  return { keepLine, failed };
+}
