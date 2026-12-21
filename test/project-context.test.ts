@@ -1,0 +1,29 @@
+import { expect, it } from "vitest";
+import { projectContext } from "../src/project-context.js";
+
+const skill = ".agents/skills/check/SKILL.md";
+const content = "---\nname: check\ndescription: Check output\n---\nPrivate body";
+const files = new Map([["AGENTS.md", "root"], ["CLAUDE.md", "fallback"], ["src/CLAUDE.md", "nested"],
+  ["src/lib/AGENTS.override.md", "specific"], ["src/lib/AGENTS.md", "hidden"], ["other/AGENTS.md", "unrelated"], [skill, content]]);
+const git = async (...args: string[]) => {
+  const snapshot = [...files];
+  if (args[0] === "cat-file") return snapshot[Number(args[2])]![1];
+  expect(args.slice(0, 4)).toEqual(["ls-tree", "-rz", "head", "--"]);
+  return snapshot.map(([path], index) => args.slice(4).some(p => path === p || path.startsWith(p + "/"))
+    ? "100644 blob " + index + "\t" + path + "\0" : "").join("");
+};
+
+it("resolves Pi precedence by subtree and reveals full skills on selection", async () => {
+  const ctx = await projectContext(git, "head", ["src/lib/a.ts", "src/b.ts"]);
+  expect(ctx.guidance).toEqual({ "AGENTS.md": "root", "src/CLAUDE.md": "nested", "src/lib/AGENTS.override.md": "specific" });
+  expect(ctx.skillMetadata?.[skill]).toContain("description: Check output");
+  expect(JSON.stringify(ctx)).not.toContain("Private body");
+  const selected = await projectContext(git, "head", ["a.ts"], { skills: ["check"] });
+  expect(selected.guidance).toEqual({ "AGENTS.md": "root", [skill]: content });
+});
+
+it("rejects missing skills, unsafe instruction paths and symlink instructions", async () => {
+  await expect(projectContext(git, "head", [], { skills: ["unknown"] })).rejects.toThrow("Missing project skill");
+  await expect(projectContext(git, "head", [], { instructions: ["../outside.md"] })).rejects.toThrow("Markdown");
+  await expect(projectContext(async () => "120000 blob a\tAGENTS.md\0", "head", [])).rejects.toThrow("regular");
+});

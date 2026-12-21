@@ -19,6 +19,7 @@ function fixture(mode = "100644", text = "return a-b;", last = head) {
       first = false;
       return ok(current);
     }
+    if (args[2] === "-rz") return ok("");
     if (args[1] === "ls-tree") {
       expect(args.slice(2)).toEqual(["-z", head, "--", file]);
       return ok(mode + " blob " + "b".repeat(40) + "\t" + file + "\0");
@@ -40,7 +41,7 @@ const run: Runner = async (_, args, options) => {
 
 it("returns a proposal bound to the committed files with local usage", async () => {
   expect(await proposeLocalEdits(run, fixture(), local, "fix add", [file], {}))
-    .toEqual({ head, edits: [edit], usage, model: "flint", costUsd: 0 });
+    .toEqual({ head, guidance: [], skills: [], edits: [edit], usage, model: "flint", costUsd: 0 });
 });
 
 it("discards a stale proposal", async () => {
