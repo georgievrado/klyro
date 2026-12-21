@@ -1,6 +1,6 @@
 import { createSessionService, type ContextDeps } from "./context.js";
 import { createHash } from "node:crypto";
-import { readFile, rm } from "node:fs/promises";
+import { readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { Command } from "commander";
 import { z } from "zod";
@@ -173,7 +173,17 @@ export async function work(run: Runner, stateDir: string, job: Job, escalate: bo
           s.skills ? undefined : (catalog, routing) => ask(selectionPrompt(job.task, job.files, catalog, routing), false));
         s.skills = context.skillSelection.names;
         const excerpts = job.files.map(file => ({file, ranges: (job.focus.length ? job.focus : [1]).map(line => excerpt(files.get(file)!, line))}));
-        const input = JSON.stringify({ task: job.task, manager: s.manager, files: excerpts, guidance: context.guidance, feedback: s.feedback });
+        // Rec replays the transcript. Only send observations after the first complete turn.
+        // Codex fallback calls are ephemeral and need their own complete context.
+        const continuing = model === "flint" && s.steps > 0 && await stat(join(root, "pi.jsonl"))
+          .then(info => info.isFile() && info.size > 0, err => {
+            if (!isNotFound(err)) throw err;
+            return false;
+          });
+        const input = JSON.stringify({
+          task: job.task, manager: s.manager, feedback: s.feedback,
+          ...(continuing ? { files: job.files, remainingTurns: 12 - s.steps } : { files: excerpts, guidance: context.guidance }),
+        });
         stage = "inference";
         const reply = await ask(rules + "\n" + input);
         stage = "action";

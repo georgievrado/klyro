@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -47,6 +47,7 @@ function fixture(results: number[], replies: string[]) {
     }
     calls.push("flint");
     sessions.push(args[args.indexOf("--session")+1]!);
+    await writeFile(sessions.at(-1)!, "fixture transcript");
     const message = {role:"assistant",provider:"rec",model:"flint",stopReason:"stop",content:[{type:"text",text}],
       usage:{input:1,output:1,totalTokens:2,cacheRead:0,cacheWrite:0}};
     return ok([{type:"session",id:"same"}, {type:"message_end",message}, {type:"agent_end"}].map(e=>JSON.stringify(e)).join("\n"));
@@ -63,6 +64,8 @@ it("retests, repairs in the same session and only produces a passing review patc
     const result = await start();
     expect(result.tests).toEqual([1,1,0]);
     expect(f.prompts[1]).toContain("expected fixed");
+    expect(f.prompts[0]).toContain("firstLine");
+    expect(f.prompts[1]).not.toContain("firstLine");
     expect(f.sessions[0]).toMatch(/pi.jsonl$/);
     expect(f.sessions[0]).toBe(f.sessions[1]);
     expect(f.docker[0]).toEqual(expect.arrayContaining(["--network=none","--read-only","--cap-drop=ALL","--security-opt=no-new-privileges"]));
