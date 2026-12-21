@@ -66,3 +66,18 @@ it("reports an extra blank line where a replacement meets the original final new
   const proposal = await proposeLocalEdits(trailing, fixture("100644", "return a-b;\n"), local, "fix", [file], {});
   expect(proposal.warnings).toEqual(["Check for a new blank line at EOF in " + file]);
 });
+
+it("reports the failing proposal phase without disclosing generated text", async () => {
+  const malformed: Runner = async (command, args, opts) => {
+    const result = await run(command, args, opts);
+    if (args[0] === "status") return result;
+    const events = result.stdout.split("\n").map(line => JSON.parse(line));
+    events[0].id = "session-1";
+    events[1].message.content[0].text = "{}".padEnd(2076) + "private source";
+    return ok(events.map(event => JSON.stringify(event)).join("\n"));
+  };
+  const error = await proposeLocalEdits(malformed, fixture(), local, "fix", [file], {}).catch(e => e);
+  expect(error.diagnostic).toMatchObject({ stage: "proposal", reason: "trailing_content", position: 2076,
+    session: "session-1", applied: false, head, model: "flint", skillSelection: { mode: "none" }, usage });
+  expect(JSON.stringify(error)).not.toContain("private source");
+});

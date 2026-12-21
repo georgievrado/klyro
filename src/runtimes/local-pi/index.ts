@@ -56,7 +56,9 @@ export function readReply(stdout: string, local: LocalSettings) {
   const reply = result.content.map(part => part.type === "text" ? part.text : "").join("").trim();
   if (!reply || result.model !== local.model || result.provider !== (local.server === "rec" ? "rec" : "local"))
     throw new Error("Unexpected model or empty reply");
-  return { ok: true as const, model: result.model, reply, usage: result.usage, costUsd: 0 };
+  const session = events[0].id;
+  return { ...(typeof session === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(session) ? { session } : {}),
+    ok: true as const, model: result.model, reply, usage: result.usage, costUsd: 0 };
 }
 
 export async function askLocal(run: Runner, config: LocalSettings, input: AskInput, clock: Pick<Clock, "now"> = systemClock) {

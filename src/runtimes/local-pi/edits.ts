@@ -1,3 +1,4 @@
+import { proposalJSON } from "../../proposal-json.js";
 import { z } from "zod";
 
 const text = z.string().regex(/^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]*$/u);
@@ -6,13 +7,7 @@ const proposal = z.strictObject({ edits: z.array(edit).min(1).max(32) });
 
 export function validatedEdits(files: ReadonlyMap<string, string>, reply: string): z.infer<typeof edit>[] {
   const invalid = new Error("Invalid edit proposal.");
-  let value: unknown;
-  try {
-    value = JSON.parse(reply);
-  } catch {
-    throw invalid;
-  }
-  const parsed = proposal.safeParse(value);
+  const parsed = proposal.safeParse(proposalJSON(reply));
   if (!parsed.success) throw invalid;
 
   const ranges = new Map<string, { start: number; end: number }[]>();
