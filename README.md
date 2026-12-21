@@ -315,6 +315,8 @@ Klyro is released under the [MIT License](LICENSE).
 
 ### Codex CLI preview
 
+See the [Codex setup guide](docs/runtimes/codex.md) for verification, hook review, troubleshooting and rollback.
+
 Claude Code remains the default. To try the existing one-shot blind pick with a signed-in Codex CLI, merge these keys into your configuration and run `klyro doctor`.
 
 ```json
