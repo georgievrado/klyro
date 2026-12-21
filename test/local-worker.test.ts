@@ -41,7 +41,7 @@ const run: Runner = async (_, args, options) => {
 
 it("returns a proposal bound to the committed files with local usage", async () => {
   expect(await proposeLocalEdits(run, fixture(), local, "fix add", [file], {}))
-    .toEqual({ head, guidance: [], skills: [], edits: [edit], usage, model: "flint", costUsd: 0 });
+    .toEqual({ head, skillSelection: { mode: 'none', names: [] }, guidance: [], skills: [], edits: [edit], usage, model: "flint", costUsd: 0 });
 });
 
 it("discards a stale proposal", async () => {

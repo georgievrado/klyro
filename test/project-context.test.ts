@@ -43,3 +43,15 @@ it("loads only eligible skills picked by the model and rejects invented names", 
   const optedOut = async (...args: string[]) => (await git(...args)).replace("name: check", "name: check\ndisable-model-invocation: true");
   expect((await projectContext(optedOut, "head", [], {}, never)).guidance?.[skill]).toBeUndefined();
 });
+
+it("passes scoped routing rules to automatic selection before loading skill bodies", async () => {
+  const scoped = async (...args: string[]) => (await git(...args)).replace("nested", "Unrelated notes\n\nUse check for API edits.");
+  const ctx = await projectContext(scoped, "head", ["src/a.ts"], {}, async (_, routing) => {
+    expect(routing).toEqual({ "src/CLAUDE.md": "Use check for API edits." });
+    return '["check"]';
+  });
+  expect(ctx.skillSelection).toEqual({ mode: "automatic", names: ["check"] });
+  expect(ctx.guidance?.[skill]).toBe(content);
+  const forced = await projectContext(scoped, "head", [], { skills: ["check"] });
+  expect(forced.skillSelection).toEqual({ mode: "explicit", names: ["check"] });
+});

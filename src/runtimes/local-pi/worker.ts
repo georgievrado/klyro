@@ -38,8 +38,8 @@ export async function proposeLocalEdits(run: Runner, worktree: WorktreeGit, conf
     env: Object.fromEntries(Object.entries(env).filter((kv): kv is [string, string] => typeof kv[1] === "string")),
   }).catch(() => { throw new Error("Local inference failed. Check the configured model with klyro doctor."); });
   let selectionUsage: Awaited<ReturnType<typeof ask>>["usage"] | undefined;
-  const context = await projectContext(git, head, paths, options, async catalog => {
-    const selection = await ask(selectionPrompt(task, paths, catalog));
+  const context = await projectContext(git, head, paths, options, async (catalog, routing) => {
+    const selection = await ask(selectionPrompt(task, paths, catalog, routing));
     selectionUsage = selection.usage;
     return selection.reply;
   });
@@ -57,5 +57,5 @@ export async function proposeLocalEdits(run: Runner, worktree: WorktreeGit, conf
   }
   const edits = validatedEdits(files, result.reply);
   if ((await git("rev-parse", "--verify", "HEAD")).trim() !== head) throw new Error("HEAD changed. Retry with the current revision.");
-  return { head, guidance: Object.keys(context.guidance ?? {}), skills: Object.keys(context.skillMetadata ?? {}), model: result.model, edits, usage: result.usage, costUsd: result.costUsd };
+  return { head, skillSelection: context.skillSelection, guidance: Object.keys(context.guidance ?? {}), skills: Object.keys(context.skillMetadata ?? {}), model: result.model, edits, usage: result.usage, costUsd: result.costUsd };
 }
