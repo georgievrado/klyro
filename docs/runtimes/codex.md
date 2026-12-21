@@ -44,3 +44,7 @@ Even a clean check leaves interactive managers, workers, triage and helpers unav
 ## Roll back
 
 Restore the previous `inbox.blindPickRuntime` and `inbox.blindPickModel`, removing keys that were absent. An unset runtime uses `defaultRuntime`. Remove only the runtime entry you added once nothing references it. Rerun `klyro doctor` and confirm the removed entry is gone.
+
+## Project instructions
+
+Interactive sessions start in the assigned directory. Codex loads its native AGENTS.override.md and AGENTS.md hierarchy with a 128 KiB project document budget and CLAUDE.md or CLAUDE.MD fallback. It discovers .agents/skills by description. Workers check for closer guidance before editing nested files. Klyro permissions and review gates still apply. Isolated blind picks keep project discovery disabled.

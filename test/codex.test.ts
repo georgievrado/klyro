@@ -42,6 +42,10 @@ it("uses the role rules, lifecycle hooks and native approval policy", async () =
   expect(runtime.parseLaunchArgs(args.map(a => a.replace("enabled=false","enabled=true")))).toBeUndefined();
   expect(args.join(" ")).toContain("Klyro");
   expect(args.join(" ")).toContain("owner additions");
+  expect(args).toContain("project_doc_max_bytes=131072");
+  expect(args).toContain('project_doc_fallback_filenames=["CLAUDE.md","CLAUDE.MD"]');
+  expect(args.join(" ")).toContain("AGENTS.override.md");
+  expect(args.join(" ")).toContain(".agents/skills");
   expect(args.join(" ")).toContain("hook guard-codex");
   expect(args.join(" ")).not.toContain("bypass-approvals");
 });
