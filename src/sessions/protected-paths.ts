@@ -15,6 +15,8 @@ import { codeOf, nodeSafeFileSystem, readVerified, type SafeFileHandle, type Saf
  * it.
  */
 
+export const PROTECTED_WRITES: readonly string[] = ["~/.npmrc", "~/.yarnrc.yml", "~/.gitconfig", "~/.config/git"];
+
 /** Credential locations under the home directory, kept from every session's file tools and from sandboxed commands. */
 export const CREDENTIAL_PATHS: readonly string[] = [
   "~/.ssh",

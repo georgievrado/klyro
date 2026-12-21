@@ -1,8 +1,8 @@
-import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { mkdir, realpath, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { parseConfig } from "../src/config.js";
-import { codexReadiness } from "../src/runtimes/codex/cli.js";
+import { codexProbe, codexReadiness } from "../src/runtimes/codex/cli.js";
 import { resolveRuntime } from "../src/runtimes/index.js";
 import { codexTranscripts, usageLines } from "../src/runtimes/codex/transcripts.js";
 import { tempDir } from "./helpers.js";
@@ -12,8 +12,19 @@ it("keeps Claude as the default and rejects unknown runtime values", () => {
   expect(() => parseConfig({ sessions: { runtime: "other" } })).toThrow();
 });
 it("requires a signed-in Codex CLI with hooks", async () => {
-  expect((await codexReadiness(async () => ({ code: 0, stdout: "hooks stable false", stderr: "" }))).ok).toBe(false);
-  expect((await codexReadiness(async () => ({ code: 0, stdout: "hooks stable true", stderr: "" }))).ok).toBe(true);
+  const cli = (args: readonly string[]) => args[0] === "--version" ? "codex-cli 0.177.4" :
+    args[0] === "login" ? "Logged in using ChatGPT" : "hooks stable true";
+  for (const enabled of [false,true]) {
+    const status = await codexReadiness(async (_, args) => ({ code: 0, stdout: cli(args).replace("true", String(enabled)), stderr: "" }));
+    expect(status.ok).toBe(false);
+  }
+  const ready = await codexReadiness(async (_, args, options) => {
+    if (args[0] !== "sandbox") return { code: 0, stdout: cli(args), stderr: "" };
+    expect(args).toContain('default_permissions="klyro"');
+    await writeFile(join(options!.cwd!, "output"), "allowed");
+    return { code: 0, stdout: "KLYRO_SANDBOX_OK", stderr: "" };
+  });
+  expect(ready.ok).toBe(true);
 });
 it("uses the role rules, lifecycle hooks and native approval policy", async () => {
   const runtime = resolveRuntime(parseConfig({ runtimes: { cx: { kind: "codex" } } }), "cx");
@@ -22,7 +33,12 @@ it("uses the role rules, lifecycle hooks and native approval policy", async () =
   expect(runtime.parseLaunchArgs(args)).toMatchObject(input);
   expect(runtime.parseLaunchArgs([...args, "--extra"])).toBeUndefined();
   expect(runtime.capabilities.has("file-deny-rules")).toBe(false);
-  expect(args.slice(0, 5)).toEqual(["codex", "--sandbox", "workspace-write", "--ask-for-approval", "on-request"]);
+  expect(args).toContain('default_permissions="klyro"');
+  expect(args.join(" ")).toContain('extends=":workspace"');
+  expect(args.join(" ")).toContain("network={enabled=false}");
+  expect(args.join(" ")).toContain("--ask-for-approval on-request");
+  expect(args).not.toContain("--sandbox");
+  expect(runtime.parseLaunchArgs(args.map(a => a.replace("enabled=false","enabled=true")))).toBeUndefined();
   expect(args.join(" ")).toContain("Klyro");
   expect(args.join(" ")).toContain("owner additions");
   expect(args.join(" ")).toContain("hook guard-codex");
@@ -65,7 +81,7 @@ it("uses a separate read-only one-shot process and rejects any tool activity", a
   const runtime = resolveRuntime(parseConfig({ runtimes: { cx: { kind: "codex" } } }), "cx");
   const ask = (tool: boolean) => runtime.ask(async (_, args, opts) => {
     expect(args).toContain("--ephemeral");
-    expect(args).toContain("read-only");
+    expect(args.join(" ")).toContain('extends=":read-only"');
     expect(opts?.input).toBe("question");
     const events = [{ type: "thread.started" }, { type: "turn.started" },
       ...(tool ? [{ type: "item.started", item: { type: "command_execution" } }] : []),
@@ -136,4 +152,44 @@ it("guards the entire Codex patch, including move destinations, before any write
   ]) {
     expect(JSON.parse(output).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "deny" });
   }
+});
+
+it("renders native path protection for #260 policies and refuses lossy command translations", async () => {
+  const { nativeProfile, profileArgs } = await import("../src/runtimes/codex/sandbox.js");
+  const base = await tempDir();
+  const secret = join(base, "private");
+  const alias = join(base, "alias");
+  await mkdir(secret);
+  await symlink(secret, alias, "dir");
+  const rules = [
+    { kind: "read", path: alias + "/**" },
+    { kind: "edit", path: secret + "/file" },
+    { kind: "edit", path: base + "/repos/*/*/.git/config" },
+  ] as const;
+  const profile = nativeProfile({ rules, sandbox: { writable: [join(base, "cache")] } });
+  expect(profile.filesystem[alias]).toBe("deny");
+  expect(profile.filesystem[await realpath(secret)]).toBe("deny");
+  expect(profile.filesystem[secret + "/file"]).toBeUndefined();
+  expect(profile.filesystem[base + "/repos"]).toBe("read");
+  expect(profile.filesystem[base + "/cache"]).toBe("write");
+  expect(() => nativeProfile({ rules, sandbox: { writable: [secret] } })).toThrow(/overlaps/);
+  expect(() => nativeProfile({ rules: null, sandbox: null })).toThrow();
+  expect(() => nativeProfile({ rules: [{ kind: "read", path: "relative" }], sandbox: null })).toThrow();
+  expect(() => profileArgs(nativeProfile({ rules: [{kind: "command", pattern: "restricted"}], sandbox: null }))).toThrow();
+});
+
+it("never marks the native probe ready for a fake success marker without file evidence", async () => {
+  const { probeSandbox } = await import("../src/runtimes/codex/sandbox.js");
+  expect((await probeSandbox("codex", async () => ({code: 0, stdout: "KLYRO_SANDBOX_OK", stderr: ""}))).ok).toBe(false);
+});
+
+it("reports parsed readiness without returning account details or inferring sign-in from exit alone", async () => {
+  const probe = (message: string) => codexProbe("codex", async (_, args) => ({
+    code: 0, stdout: args[0] === "--version" ? "codex-cli 0.177.4" : "", stderr: args[0] === "login" ? message : "",
+  }));
+  expect(await probe("Logged in using ChatGPT alice@example.org")).toEqual({
+    installed: true, version: "0.177.4", versionOk: true, requirement: null, signedIn: true,
+  });
+  expect((await probe("unrecognized")).signedIn).toBeNull();
+  expect((await probe("Not logged in")).signedIn).toBe(false);
 });

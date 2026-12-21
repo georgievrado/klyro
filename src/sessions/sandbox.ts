@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { repoAccess } from "../codehost/access.js";
 import type { Runner } from "../exec.js";
 import type { RemoteControl } from "../web/shared.js";
-import { CREDENTIAL_PATHS, klyroSecretPaths } from "./protected-paths.js";
+import { CREDENTIAL_PATHS, klyroSecretPaths, PROTECTED_WRITES } from "./protected-paths.js";
 import type { Role } from "./registry.js";
 
 /**
@@ -108,9 +108,6 @@ import type { Role } from "./registry.js";
 export const MIN_CLAUDE_VERSION: readonly [number, number, number] = [2, 1, 314];
 
 export { CREDENTIAL_PATHS };
-
-/** Files a worker may read but must never change: a token in them reaches every later build. */
-const PROTECTED_WRITES: readonly string[] = ["~/.npmrc", "~/.yarnrc.yml", "~/.gitconfig", "~/.config/git"];
 
 /**
  * Files in the shared `.git` of Klyro's clones (`<state>/repos/<owner>/<repo>`)

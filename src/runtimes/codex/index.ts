@@ -1,3 +1,4 @@
+import { profileArgs, sessionProfile } from "./sandbox.js";
 import { codexHooksAdapter } from "./hooks.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -6,12 +7,16 @@ import { z } from "zod";
 import { CLONE_ROOT } from "../../root.js";
 import type { AgentRuntime, RuntimeCapability } from "../types.js";
 import { codexScreen as screen } from "./screen.js";
-import { launch } from "./cli.js";
+import { codexProbe, launch } from "./cli.js";
 import { codexTranscripts, UUID } from "./transcripts.js";
 
 export const CODEX_CATALOG = { models: [], acceptsOtherModels: true, effortLevels: ["low", "medium", "high", "xhigh"] };
 export const CODEX_CAPABILITIES: ReadonlySet<RuntimeCapability> = new Set(["resume", "transcripts-with-usage"]);
-export interface CodexRuntime extends AgentRuntime { readonly kind: "codex" }
+export interface CodexRuntime extends AgentRuntime { readonly kind: "codex";
+  readonly installHint: string;
+  readonly signInArgs: readonly string[];
+  probe(run: Parameters<typeof codexProbe>[1]): ReturnType<typeof codexProbe>;
+}
 
 const metadata = z.strictObject({
   name: z.string().min(1), settingsFile: z.string().min(1), pluginDir: z.literal(join(CLONE_ROOT, "plugin")),
@@ -21,6 +26,9 @@ const metadata = z.strictObject({
 export function codexRuntime(id: string, { command }: { command: string }): CodexRuntime {
   return {
     id, kind: "codex", command, displayName: "Codex CLI", catalog: CODEX_CATALOG, capabilities: CODEX_CAPABILITIES,
+    installHint: "Install Codex CLI from https://developers.openai.com/codex/cli/",
+    signInArgs: ["login"],
+    probe: run => codexProbe(command, run),
     screen, transcripts: codexTranscripts,
     hooks: codexHooksAdapter,
     delivery: {
@@ -52,7 +60,7 @@ export function codexRuntime(id: string, { command }: { command: string }): Code
     async ask(run, input) {
       const cwd = await mkdtemp(join(tmpdir(), "klyro-codex-"));
       try {
-        const result = await run(command, ["exec", "--ephemeral", "--ignore-user-config", "--sandbox", "read-only",
+        const result = await run(command, ["exec", "--ephemeral", "--ignore-user-config", ...profileArgs(sessionProfile(undefined, true)),
           "--skip-git-repo-check", "--json", "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "apps",
           "--disable", "memories", "--disable", "multi_agent", "--disable", "multi_agent_v2",
           "-c", 'web_search="disabled"', "-c", "project_doc_max_bytes=0",

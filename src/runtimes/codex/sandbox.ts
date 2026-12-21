@@ -1,0 +1,118 @@
+import { realpathSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
+import type { Runner } from "../../exec.js";
+import { resolvePaths } from "../../paths.js";
+import { CREDENTIAL_PATHS, klyroSecretPaths, PROTECTED_WRITES } from "../../sessions/protected-paths.js";
+import type { SandboxSupport } from "../../sessions/sandbox.js";
+
+// Structural subset of #260. Until its policy builder lands, use the same
+// credential, protected-write and state locations as the session settings.
+type Rule = { readonly kind: "read" | "edit"; readonly path: string } | { readonly kind: "command"; readonly pattern: string };
+type Policy = { readonly rules: readonly Rule[] | null; readonly sandbox: { readonly writable: readonly string[] } | null };
+
+function absolute(path: string) {
+  const full = path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
+  if (!isAbsolute(full) || full === "/" || normalize(full) !== full || /[\x00-\x1f*?\[\]]/.test(full))
+    throw new Error("Unsupported Codex policy path");
+  return full;
+}
+
+// Keep both spellings of a protected path, including a symlinked parent
+// whose protected child does not exist yet.
+function aliases(path: string) {
+  let parent = path;
+  for (;;) {
+    try { return new Set([path, join(realpathSync(parent), relative(parent, path))]); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === "/") throw error;
+      parent = dirname(parent);
+    }
+  }
+}
+
+export function nativeProfile(policy: Policy, readOnly = false) {
+  if (!policy.rules) throw new Error("Codex requires file protection rules");
+  const filesystem: Record<string, "deny" | "read" | "write"> = {};
+  const commands: string[] = [];
+  for (const rule of policy.rules) {
+    if (rule.kind === "command") { commands.push(rule.pattern); continue; }
+    // Codex grants read access for an edit denial. A read denial must win,
+    // including over a more specific read-only child.
+    const path = rule.path.replace(/\/\*\*$/, "").replace(/\/repos\/\*\/\*\/\.git\/.+$/, "/repos");
+    for (const entry of aliases(absolute(path))) {
+      if (filesystem[entry] !== "deny") filesystem[entry] = rule.kind === "read" ? "deny" : "read";
+    }
+  }
+  const denied = Object.keys(filesystem).filter(path => filesystem[path] === "deny");
+  for (const [path, access] of Object.entries(filesystem)) {
+    if (access === "read" && [...aliases(path)].some(entry => denied.some(p => entry === p || entry.startsWith(p + sep))))
+      delete filesystem[path];
+  }
+  if (!readOnly) for (const writable of policy.sandbox?.writable ?? []) {
+    for (const path of aliases(absolute(writable))) {
+      if (Object.keys(filesystem).some(p => path === p || path.startsWith(p + sep) || p.startsWith(path + sep)))
+        throw new Error("Codex writable path overlaps a protected location");
+      filesystem[path] = "write";
+    }
+  }
+  // No direct egress or unconfined command exceptions. A command rule cannot
+  // be translated to a filesystem permission. Keep it visible to the caller.
+  return { extends: readOnly ? ":read-only" : ":workspace", filesystem, network: { enabled: false }, commands };
+}
+
+export function profileArgs(profile: ReturnType<typeof nativeProfile>) {
+  if (profile.commands.length) throw new Error("Codex cannot enforce native command exclusions");
+  const files = Object.entries(profile.filesystem).map(([key,mode]) => JSON.stringify(key) + "=" + JSON.stringify(mode));
+  return ["-c", 'default_permissions="klyro"', "-c",
+    'permissions.klyro={extends=' + JSON.stringify(profile.extends) + ',filesystem={' + files.join(",") + '},network={enabled=false}}'];
+}
+
+export function sessionProfile(settingsFile?: string, readOnly = false) {
+  const { configDir, stateDir } = resolvePaths();
+  const states = new Set([stateDir]);
+  if (settingsFile && dirname(dirname(settingsFile)).endsWith("/sessions")) states.add(dirname(dirname(dirname(settingsFile))));
+  const rules: Rule[] = [
+    ...CREDENTIAL_PATHS.map(path => ({ kind: "read" as const, path })),
+    ...PROTECTED_WRITES.map(path => ({ kind: "edit" as const, path })),
+  ];
+  for (const state of states) {
+    for (const secret of klyroSecretPaths(state, configDir)) rules.push({ kind: "read", path: secret.path });
+    for (const name of ["overlaps.json", "runner-waits.json", "memory", "role-plugin", "repos"])
+      rules.push({ kind: "edit", path: join(state, name) });
+  }
+  return nativeProfile({ rules, sandbox: null }, readOnly);
+}
+
+export async function probeSandbox(command: string, run: Runner): Promise<SandboxSupport> {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "klyro-codex-probe-")));
+  const cwd = join(root, "workspace");
+  const failure = { ok: false, detail: "Codex native permission profile did not pass isolation checks" };
+  try {
+    await mkdir(cwd);
+    await mkdir(join(cwd, ".git"));
+    await mkdir(join(root, "home"));
+    await writeFile(join(cwd, "private"), "synthetic");
+    await writeFile(join(cwd, "fixed"), "original");
+    const profile = nativeProfile({ rules: [
+      { kind: "read", path: join(cwd, "private") }, { kind: "edit", path: join(cwd, "fixed") },
+    ], sandbox: null });
+    const check = `
+      set -eu
+      printf allowed > output
+      test "$(cat fixed)" = original
+      if cat private >/dev/null 2>&1; then exit 10; fi
+      for file in fixed .git/probe ../outside; do
+        if (printf forbidden > "$file") 2>/dev/null; then exit 11; fi
+      done
+      printf KLYRO_SANDBOX_OK
+    `;
+    const result = await run(command, ["sandbox", ...profileArgs(profile), "--", "/bin/sh", "-ec", check],
+      { cwd, env: { PATH: process.env.PATH, HOME: join(root,"home"), CODEX_HOME: join(root,"home") }, timeoutMs: 15000 });
+    if (result.code !== 0 || result.stdout !== "KLYRO_SANDBOX_OK" ||
+        await readFile(join(cwd, "output"), "utf8") !== "allowed" || await readFile(join(cwd, "fixed"), "utf8") !== "original") return failure;
+    return { ok: true, detail: "Codex native workspace isolation verified" };
+  } catch { return failure; }
+  finally { await rm(root, { recursive: true, force: true }); }
+}
