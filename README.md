@@ -312,3 +312,22 @@ Klyro is heavily influenced by Devflow, an internal project at Payhawk created b
 ## License
 
 Klyro is released under the [MIT License](LICENSE).
+
+### Local one-shot inference with Pi
+
+Install Pi and start the model server before checking it. Merge one or both examples into your configuration, using an exact model ID from your own server.
+
+```json
+{
+  "runtimes": {
+    "flint": { "kind": "local-pi", "local": { "server": "rec", "model": "flint" } },
+    "desk": { "kind": "local-pi", "local": { "server": "openai-compatible", "baseUrl": "http://127.0.0.1:11434/v1", "model": "qwen2.5-coder:7b" } }
+  }
+}
+```
+
+With Rec, provision Pi once through Rec and start Flint before use. Rec manages credentials and the harness version. For a compatible server such as Ollama or LM Studio use a trusted loopback service without authentication. Doctor checks Rec readiness or looks for the model in the server's model list. A listed model may still need loading.
+
+Run `klyro doctor`, then `printf '%s\n' 'Summarize this test failure ...' | klyro local-ask flint`. Each prompt goes to a fresh Pi process with tools, extensions, context-file discovery and session persistence disabled. The JSON answer includes input, output and cache tokens and zero billed model cost. The server may keep logs. Only use a server you control that performs inference locally.
+
+Use this for bounded questions or an optional blind pick through `inbox.blindPickRuntime`. Verify answers against the source. Session roles, helper execution and autonomous edits remain unavailable pending sandbox and guard coverage. No minimum model size for those roles has been established.

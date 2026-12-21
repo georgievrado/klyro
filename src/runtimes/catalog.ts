@@ -1,3 +1,4 @@
+import { catalog, capabilities } from "./local-pi/index.js";
 /**
  * Each runtime kind's models, effort levels and capabilities, and the checks
  * that keep a config within them (SPEC "AI runtime", Binding). It imports
@@ -11,11 +12,13 @@ import { DEFAULT_RUNTIME_ID, type RuntimeCapability, type RuntimeCatalog, type R
 /** Each runtime kind's models and effort levels. */
 export const RUNTIME_CATALOGS: Readonly<Record<RuntimeKind, RuntimeCatalog>> = {
   "claude-code": CLAUDE_CODE_CATALOG,
+  "local-pi": catalog,
 };
 
 /** Each runtime kind's capabilities, the same set its runtime declares. */
 export const RUNTIME_CAPABILITY_SETS: Readonly<Record<RuntimeKind, ReadonlySet<RuntimeCapability>>> = {
   "claude-code": CLAUDE_CODE_CAPABILITIES,
+  "local-pi": capabilities,
 };
 
 /** What a catalog check needs to know of the runtime under an id. */

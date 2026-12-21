@@ -1,0 +1,103 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
+import type { Runner } from "../../exec.js";
+import type { AgentRuntime, AskInput, RuntimeCapability } from "../types.js";
+import { DEFAULT_SCREEN_READER } from "../default-screen.js";
+
+const endpoint = z.string().regex(/^http:\/\/(?:127\.0\.0\.1|\[::1\]):[1-9]\d{0,4}\/v1$/)
+  .refine(value => URL.canParse(value), "Expected an explicit loopback port and /v1");
+export const settings = z.discriminatedUnion("server", [
+  z.strictObject({ server: z.literal("rec"), model: z.literal("flint") }),
+  z.strictObject({ server: z.literal("openai-compatible"), model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/), baseUrl: endpoint }),
+]);
+export type LocalSettings = z.infer<typeof settings>;
+export const catalog = { models: [], acceptsOtherModels: true, effortLevels: [] };
+export const capabilities: ReadonlySet<RuntimeCapability> = new Set();
+
+export async function checkLocal(run: Runner, config: LocalSettings, request = fetch) {
+  const local = settings.parse(config);
+  if (local.server === "rec") {
+    const status = await run("rec", ["status"], { timeoutMs: 10000 });
+    if (status.code !== 0) throw new Error("Rec is unavailable");
+    const server = z.object({ ready: z.literal(true), model: z.literal("flint"), endpoint, context: z.number().int().positive() })
+      .parse(JSON.parse(status.stdout));
+    return server.context;
+  }
+  const pi = await run("pi", ["--version"], { timeoutMs: 10000 });
+  if (pi.code !== 0) throw new Error("Pi is unavailable");
+  const response = await request(local.baseUrl + "/models", { redirect: "error", signal: AbortSignal.timeout(10000) });
+  if (!response.ok) throw new Error("Local model list unavailable");
+  const list = z.object({ data: z.array(z.object({ id: z.string() })) }).parse(await response.json());
+  if (!list.data.some(m => m.id === local.model)) throw new Error("Local server does not list the configured model");
+  return undefined;
+}
+
+const count = z.number().int().nonnegative();
+const message = z.object({
+  role: z.literal("assistant"), stopReason: z.literal("stop"), provider: z.string(), model: z.string(),
+  content: z.array(z.discriminatedUnion("type", [
+    z.object({ type: z.literal("thinking") }), z.object({ type: z.literal("text"), text: z.string() }),
+  ])),
+  usage: z.object({ input: count, output: count, cacheRead: count, cacheWrite: count, totalTokens: count }),
+});
+
+export function readReply(stdout: string, local: LocalSettings) {
+  const events = stdout.trim().split("\n").map(line => JSON.parse(line));
+  // Pi 1.10 emits a final settlement event after agent_end. Rec pins an earlier build.
+  if (events.at(-1)?.type === "agent_settled") events.pop();
+  const replies = events.filter(e => e.type === "message_end" && e.message?.role === "assistant");
+  if (events[0]?.type !== "session" || events.at(-1)?.type !== "agent_end" || replies.length !== 1 ||
+      events.some(e => !["session", "agent_start", "turn_start", "message_start", "message_update", "message_end", "turn_end", "agent_end"].includes(e.type)))
+    throw new Error("Expected one complete tool-free Pi response");
+  const result = message.parse(replies[0].message);
+  const reply = result.content.map(part => part.type === "text" ? part.text : "").join("").trim();
+  if (!reply || result.model !== local.model || result.provider !== (local.server === "rec" ? "rec" : "local"))
+    throw new Error("Unexpected model or empty reply");
+  return { ok: true as const, model: result.model, reply, usage: result.usage, costUsd: 0 };
+}
+
+export async function askLocal(run: Runner, config: LocalSettings, input: AskInput) {
+  const local = settings.parse(config);
+  if ((input.model !== null && input.model !== local.model) || !input.prompt.trim()) throw new Error("Expected a prompt and the configured model");
+  const context = await checkLocal(run, local);
+  if (Buffer.byteLength(input.prompt) > Math.min(160000, (context ?? 80000) * 2)) throw new Error("Local prompt too large");
+  const cwd = await mkdtemp(join(tmpdir(), "klyro-pi-"));
+  try {
+    const flags = ["--offline", "--no-tools", "--no-extensions", "--no-skills", "--no-context-files",
+      "--no-prompt-templates", "--no-session", "--mode", "json", "--print"];
+    const env: NodeJS.ProcessEnv = { PATH: input.env.PATH, TMPDIR: cwd };
+    if (local.server === "rec") {
+      env.HOME = input.env.HOME;
+      if (input.env.XDG_DATA_HOME) env.XDG_DATA_HOME = input.env.XDG_DATA_HOME;
+      flags.unshift("launch", "pi", "--");
+    } else {
+      env.HOME = cwd;
+      env.PI_CODING_AGENT_DIR = cwd;
+      const provider = { baseUrl: local.baseUrl, api: "openai-completions", apiKey: "local", models: [{ id: local.model }] };
+      await writeFile(join(cwd, "models.json"), JSON.stringify({ providers: { local: provider } }), { mode: 0o600, flag: "wx" });
+      flags.push("--provider", "local", "--model", local.model);
+    }
+    const result = await run(local.server === "rec" ? "rec" : "pi", flags,
+      { cwd, env, input: input.prompt, timeoutMs: input.timeoutMs });
+    if (result.code !== 0) throw new Error("Pi exited " + result.code);
+    return readReply(result.stdout, local);
+  } finally { await rm(cwd, { force: true, recursive: true }); }
+}
+
+function unsupported(): never { throw new Error("Local Pi supports one-shot requests only"); }
+export interface LocalRuntime extends AgentRuntime { readonly kind: "local-pi" }
+export function localRuntime(id: string, config: LocalSettings): LocalRuntime {
+  return {
+    id, kind: "local-pi", displayName: "Local Pi", command: config.server === "rec" ? "rec" : "pi",
+    catalog, capabilities, screen: DEFAULT_SCREEN_READER,
+    hooks: { event: unsupported, reply: unsupported },
+    delivery: { rulesAppendix: null, plan: unsupported, prepare: unsupported },
+    launchArgs: unsupported, launchOptions: unsupported, promptArgs: unsupported, parseLaunchArgs: () => undefined,
+    async ask(run, input) {
+      try { return await askLocal(run, config, input); }
+      catch { return { ok: false, error: "Local Pi unavailable or result invalid. Check the configured model with klyro doctor." }; }
+    },
+  };
+}

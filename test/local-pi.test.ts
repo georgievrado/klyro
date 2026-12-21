@@ -1,0 +1,62 @@
+import { expect, it } from "vitest";
+import { parseConfig } from "../src/config.js";
+import { resolveRuntime } from "../src/runtimes/index.js";
+import { askLocal, checkLocal, readReply, settings } from "../src/runtimes/local-pi/index.js";
+import type { Runner } from "../src/exec.js";
+import { stat } from "node:fs/promises";
+
+const local = { server: "rec", model: "flint" } as const;
+const runtimes = { offline: { kind: "local-pi", local } };
+const input = { model: null, prompt: "Which test?", env: { HOME: "/user", PATH: "/bin", GH_TOKEN: "fixture" }, timeoutMs: 2000 };
+const ok = (stdout: string) => ({ code: 0, stdout, stderr: "" });
+const status = JSON.stringify({ ready: true, model: "flint", endpoint: "http://127.0.0.1:11500/v1", context: 262144 });
+const message = { role: "assistant", provider: "rec", model: "flint", content: [{ type: "text", text: "answer" }],
+  stopReason: "stop", usage: { input: 5, output: 1, totalTokens: 6, cacheRead: 0, cacheWrite: 0 } };
+const output = [{ type: "session" }, { type: "message_end", message }, { type: "agent_end" }].map(e => JSON.stringify(e)).join("\n");
+
+it("only permits explicit one-shot use with the configured model", () => {
+  const config = parseConfig({ runtimes, inbox: { blindPickRuntime: "offline" } });
+  const rt = resolveRuntime(config, "offline");
+  expect(rt.kind).toBe("local-pi");
+  expect(rt.capabilities.size).toBe(0);
+  expect(() => parseConfig({ runtimes, defaultRuntime: "offline" })).toThrow("one-shot");
+  expect(() => parseConfig({ runtimes, sessions: { worker: { runtime: "offline" } } })).toThrow("one-shot");
+  expect(() => parseConfig({ runtimes, inbox: { blindPickRuntime: "offline", blindPickModel: "other" } })).toThrow("match");
+});
+
+it("checks Rec before launching a tool-free Pi in a disposable directory", async () => {
+  let directory = "";
+  const run: Runner = async (command, args, options) => {
+    expect(command).toBe("rec");
+    if (args[0] === "status") return ok(status);
+    expect(args).toEqual(expect.arrayContaining(["launch", "pi", "--offline", "--no-tools", "--no-extensions", "--no-context-files", "--no-session"]));
+    expect(options?.input).toBe(input.prompt);
+    expect(options?.env?.GH_TOKEN).toBeUndefined();
+    directory = options!.cwd!;
+    expect((await stat(directory)).isDirectory()).toBe(true);
+    return ok(output);
+  };
+  expect(await askLocal(run, local, input)).toMatchObject({ reply: "answer", usage: { totalTokens: 6 }, costUsd: 0 });
+  await expect(stat(directory)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(askLocal(async () => ok(status.replace("true", "false")), local, input)).rejects.toThrow();
+});
+
+it("accepts Pi settlement but rejects tools, model changes, partial answers and missing usage", () => {
+  expect(readReply(output + '\n{"type":"agent_settled"}', local).reply).toBe("answer");
+  for (const bad of [output.replace("flint", "other"), output.replace("usage", "missing"), output.replace("agent_end", "error"),
+    output.replace("stop", "interrupted"), output.replace("message_end", "tool_execution_start"), output + "\n" + output])
+    expect(() => readReply(bad, local)).toThrow();
+});
+
+it("checks the exact loopback model and forbids redirects", async () => {
+  const config = { server: "openai-compatible", model: "fixture", baseUrl: "http://127.0.0.1:11434/v1" } as const;
+  const run: Runner = async () => ok("1.10.0");
+  await checkLocal(run, config, async (url, opts) => {
+    expect(url).toBe(config.baseUrl + "/models");
+    expect(opts?.redirect).toBe("error");
+    return Response.json({ data: [{ id: "fixture" }] });
+  });
+  await expect(checkLocal(run, config, async () => Response.json({ data: [] }))).rejects.toThrow("does not list");
+  for (const baseUrl of ["https://example.com/v1", "http://127.0.0.1:99999/v1", "http://127.0.0.1:1234/v1?token=x"])
+    expect(settings.safeParse({ ...config, baseUrl }).success).toBe(false);
+});

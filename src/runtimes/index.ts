@@ -1,5 +1,6 @@
+import { localRuntime, type LocalRuntime } from "./local-pi/index.js";
 import { type KlyroConfig, runtimeEntries } from "../config.js";
-import { CLAUDE_CODE_INHERITED_ENV_PREFIXES, type ClaudeCodeRuntime, type ClaudeCodeSettings, claudeCodeRuntime } from "./claude-code/index.js";
+import { CLAUDE_CODE_INHERITED_ENV_PREFIXES, type ClaudeCodeRuntime, claudeCodeRuntime } from "./claude-code/index.js";
 import { inboxBlindPickRuntime, sessionRoleRuntime } from "./catalog.js";
 import type { Env } from "../paths.js";
 import type { AgentRuntime, RuntimeKind, RuntimeScreen, ScreenReader, TranscriptSource } from "./types.js";
@@ -29,16 +30,18 @@ export {
 export type { HookAdapter, HookEvent, HookReply, NotificationNeed, ToolCall } from "./types.js";
 
 /** A runtime of any kind Klyro has. Each kind's own fields stay on its type. */
-export type KnownRuntime = ClaudeCodeRuntime;
+export type KnownRuntime = ClaudeCodeRuntime | LocalRuntime;
 
 /** Each runtime kind's constructor, keyed by kind, as `CODECS` keys ref codecs by provider (src/refs.ts). */
-export const RUNTIMES: Readonly<Record<RuntimeKind, (id: string, settings: ClaudeCodeSettings) => KnownRuntime>> = {
+export const RUNTIMES = {
+  "local-pi": localRuntime,
   "claude-code": claudeCodeRuntime,
 };
 
 /** Each runtime kind's variable-name prefixes a session must not inherit, keyed as `RUNTIMES` is. */
 const INHERITED_ENV_BY_KIND: Readonly<Record<RuntimeKind, readonly string[]>> = {
   "claude-code": CLAUDE_CODE_INHERITED_ENV_PREFIXES,
+  "local-pi": [],
 };
 
 /** The prefixes no session inherits: the union over every kind Klyro has, whatever the config names. */
@@ -53,6 +56,7 @@ export const INHERITED_ENV_PREFIXES: readonly string[] = [
 export function resolveRuntime(config: KlyroConfig, id: string): KnownRuntime {
   const entry = runtimeEntries(config)[id];
   if (entry === undefined) throw new Error(`unknown runtime "${id}"`);
+  if (entry.kind === "local-pi") return RUNTIMES[entry.kind](id, entry.local);
   const { kind, ...settings } = entry;
   return RUNTIMES[kind](id, settings);
 }

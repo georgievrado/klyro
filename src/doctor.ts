@@ -1,3 +1,4 @@
+import { checkLocal } from "./runtimes/local-pi/index.js";
 import { randomBytes } from "node:crypto";
 import { lstat, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -171,6 +172,16 @@ export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
       : []),
     guard("auto update", () => checkAutoUpdate(deps)),
     guard("triage", () => checkTriage(deps)),
+    ...Object.entries(config?.runtimes ?? {}).flatMap(([id, entry]) => {
+      const local = entry.local;
+      if (!local) return [];
+      return [guard("local " + id, async () => {
+        try {
+          const context = await checkLocal(deps.run, local);
+          return { status: "ok", detail: local.model + (context ? " ready, context " + context : " listed by local server") };
+        } catch { return { status: "fail", detail: "Check the local endpoint, model and harness" }; }
+      })];
+    }),
     guard("sandbox", () => checkSandbox(deps)),
     guard("disk", () => checkDisk(deps)),
     guard("sessions", () => checkRestore(deps)),

@@ -1,3 +1,4 @@
+import { askLocal } from "./runtimes/local-pi/index.js";
 import { writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -112,6 +113,17 @@ export function buildProgram(deps: ProgramDeps = defaultDeps()): Command {
       });
       deps.out(`${options.json ? JSON.stringify(results, null, 2) : formatReport(results)}\n`);
       if (results.some((r) => r.status === "fail")) deps.fail();
+    });
+
+  program.command("local-ask <runtime>")
+    .description("Send one prompt from stdin to a configured local Pi model and report token usage")
+    .action(async (id: string) => {
+      const entry = (await loadConfig(paths.configFile)).config.runtimes[id];
+      if (entry?.kind !== "local-pi" || !entry.local) throw new Error("Expected a configured local-pi runtime");
+      const prompt = await (deps.stdin ?? readStdin)();
+      const env = Object.fromEntries(Object.entries(deps.env).filter((kv): kv is [string, string] => typeof kv[1] === "string"));
+      const result = await askLocal(deps.run, entry.local, { prompt, model: null, env, timeoutMs: 300000 });
+      deps.out(JSON.stringify(result) + "\n");
     });
 
   const config = program.command("config").description("Read and change Klyro's settings");

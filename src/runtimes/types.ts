@@ -2,7 +2,7 @@ import type { ApiErrorWord } from "../sessions/api-errors.js";
 
 /**
  * The AI runtime seam (SPEC "AI runtime"): what runs every session, helper
- * agent and one-shot model call. Claude Code is the only kind; each later
+ * agent and one-shot model call. Claude Code is the default kind; each later
  * piece of Claude Code coupling moves behind `AgentRuntime` one operation at
  * a time, so this file names only what every runtime is today.
  */
@@ -11,7 +11,7 @@ import type { Runner } from "../exec.js";
 import type { Env } from "../paths.js";
 
 /** The runtime kinds Klyro has, as a `runtimes.<id>.kind` names them. */
-export const RUNTIME_KINDS = ["claude-code"] as const;
+export const RUNTIME_KINDS = ["claude-code", "local-pi"] as const;
 export type RuntimeKind = (typeof RUNTIME_KINDS)[number];
 
 /** The id that always resolves, with or without a `runtimes` entry of its own, and the default runtime. */

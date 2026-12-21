@@ -6,7 +6,7 @@ This document records what v1 is and why. It is the source of truth for scope. A
 
 ## Goals
 
-- One person and their repos. Klyro works through three providers (see "Providers"): a tracker, where tracks and tickets live, a code host, where branches, changes, checks and reviews live, and an AI runtime, which runs every session, helper agent and one-shot model call. GitHub Issues is the only tracker implementation, GitHub the only code host implementation and Claude Code the only AI runtime implementation.
+- One person and their repos. Klyro works through three providers (see "Providers"): a tracker, where tracks and tickets live, a code host, where branches, changes, checks and reviews live, and an AI runtime, which runs every session, helper agent and one-shot model call. GitHub Issues is the only tracker implementation, GitHub the only code host implementation and Claude Code the default AI runtime implementation.
 - Written in TypeScript only. No Python, anywhere.
 - Runs on macOS or on a Linux box, through one platform adapter (see "Platform layer").
 - Cheap to leave running: shell-level waiting and checking, not model calls.
@@ -38,11 +38,11 @@ This document records what v1 is and why. It is the source of truth for scope. A
 
 ## Providers
 
-Klyro reaches the outside world through three providers. The rest of this document describes what Klyro does in their terms; "GitHub model" describes the only implementation of the tracker and the code host, and "AI runtime" describes Claude Code, the only AI runtime implementation.
+Klyro reaches the outside world through three providers. The rest of this document describes what Klyro does in their terms; "GitHub model" describes the only implementation of the tracker and the code host, and "AI runtime" describes Claude Code, the default AI runtime implementation.
 
 - **Tracker:** where tracks and tickets live. GitHub Issues is the only implementation.
 - **Code host:** where branches, changes, checks, reviews and branch protection live. GitHub is the only implementation.
-- **AI runtime** ("runtime" for short): what runs every manager, worker and triage session, every helper agent and every one-shot model call. Claude Code is the only implementation. "Agent" stays the word for the manager and worker roles, and "helper agent" for `plugin/agents/*.md`.
+- **AI runtime** ("runtime" for short): what runs every manager, worker and triage session, every helper agent and every one-shot model call. Claude Code is the default implementation. "Agent" stays the word for the manager and worker roles, and "helper agent" for `plugin/agents/*.md`.
 
 **Where each is chosen.** The tracker is chosen per track: a track lives in exactly one tracker, and all its tickets live there too. The code host is chosen per repo: each repo Klyro works in has exactly one code host. Config names them. `providers.tracker` is the tracker of every track (default `github`). `providers.codeHost` is the code host of every repo (default `github`). `providers.repoCodeHosts` maps a repo, as lowercase owner/repo, to its own code host, so one track may hold repos on different code hosts. An id Klyro has no provider for is refused when the config loads. `klyro doctor` and the Health page show a `providers` check that names each provider in use. Each provider's own check (today `github`) says whether it is reachable and signed in. Unless the API points are low, the `github` check also reads up to 10 track repos with `GET /repos/{owner}/{repo}` and warns, naming the repo, when a classic token (one GitHub answers with an `X-OAuth-Scopes` header) lacks the `repo` scope (`public_repo` is enough for a public repo), when the token cannot push to the repo, or when the read is refused or rate limited; it never prints the token, the header or GitHub's error text. The AI runtime is chosen per role, with an install-wide default for every role that names none (see "AI runtime", Binding).
 
@@ -50,7 +50,7 @@ Klyro reaches the outside world through three providers. The rest of this docume
 
 **Mixed providers.** Any pairing of a tracker and a code host is allowed, such as GitHub Issues with GitHub, or a future Jira tracker with a GitHub code host. Every ticket resolves to exactly one repo: the repo its change is opened in. With GitHub Issues that is the issue's own repo. A tracker whose tickets do not live in a repo must give each ticket a repo; how it does so is that tracker's own design. Linking a change back to its ticket is the code host's job (today `Closes owner/repo#n` in the pull request body). Where the code host cannot close the ticket when the change merges, Klyro sets the ticket's state to done after the merge.
 
-**No speculation.** This document specifies no field, API, auth scheme or setting of any provider other than GitHub Issues, GitHub and Claude Code until an implementation of it exists. Jira, GitLab and Azure DevOps are named here only as examples of what the interfaces make possible, and so are other AI runtimes such as Codex, Gemini, LM Studio and Ollama.
+**No speculation.** This document specifies no field, API, auth scheme or setting of any provider other than GitHub Issues, GitHub, local Pi and Claude Code until an implementation of it exists. Jira, GitLab and Azure DevOps are named here only as examples of what the interfaces make possible, and so are other AI runtimes such as Codex and Gemini.
 
 ### Tracker
 
@@ -100,7 +100,7 @@ Guarantees Klyro relies on:
 
 ### AI runtime
 
-The AI runtime runs every model step Klyro takes: each manager, worker and triage session, each helper agent and each one-shot model call. Claude Code is the only implementation; "Today: …" below says what it does.
+The AI runtime runs every model step Klyro takes: each manager, worker and triage session, each helper agent and each one-shot model call. Claude Code is the default implementation; "Today: …" below says what it does.
 
 | Operation | Semantics |
 | --- | --- |
@@ -124,7 +124,7 @@ The AI runtime runs every model step Klyro takes: each manager, worker and triag
 The configuration (src/config.ts; the registry in src/runtimes/):
 
 - `defaultRuntime`: the install-wide default runtime id, `claude-code` unless set.
-- `runtimes.<id>`: a configured runtime, keyed by an id of a lowercase letter and up to 31 lowercase letters, digits or `-`, holding its `kind` and that kind's settings. The only kind is `claude-code`, whose optional settings are `command` (the CLI to run, default `claude` on PATH), `permissionMode` (passed as `--permission-mode`, default none) and `plugin` (load Klyro's plugin, default on). The id `claude-code` always exists: with no entry it is `{ "kind": "claude-code" }`. A kind Klyro has no runtime for is refused when the config loads.
+- `runtimes.<id>`: a configured runtime, keyed by an id of a lowercase letter and up to 31 lowercase letters, digits or `-`, holding its `kind` and that kind's settings. The default kind is `claude-code`, whose optional settings are `command` (the CLI to run, default `claude` on PATH), `permissionMode` (passed as `--permission-mode`, default none) and `plugin` (load Klyro's plugin, default on). The id `claude-code` always exists: with no entry it is `{ "kind": "claude-code" }`. A kind Klyro has no runtime for is refused when the config loads.
 - `sessions.manager.runtime`, `sessions.worker.runtime` and `sessions.triage.runtime`: a session role's runtime id, or null for `defaultRuntime`. The triage's null uses the manager's runtime, as its null model and effort use the manager's. A small worker runs on the worker's runtime.
 - `inbox.blindPickRuntime`: the blind pick's runtime id, or null for `defaultRuntime`.
 
@@ -900,3 +900,7 @@ Each phase ends with something that works end to end on a real repo.
 7. **Web UI.** Now, Decisions, Shipped, Settings.
 8. **Extras.** Away and night mode, remote access over Tailscale, self-improvement loop, snapshots.
 9. **Linux.** systemd adapter and install path.
+
+### Local Pi one-shot runtime
+
+The optional local-pi kind accepts either an existing Rec Flint server or a configured model at a loopback OpenAI-compatible /v1 endpoint. It takes no interactive roles and grants no tool capabilities. It may answer an existing blind pick, or one explicit local-ask request on standard input. Each local-ask invocation reports token usage and zero billed model cost. It stops on the first completed response, invalid stream, failure or five-minute timeout. No timer invokes inference and no unavailable model falls back to a hosted model.
