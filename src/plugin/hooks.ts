@@ -2,9 +2,11 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import type { GhSubcommand } from "../github/budget.js";
 import type { Env } from "../paths.js";
 import { readHeredocs, readHeredocsExactly } from "./heredocs.js";
 import { readSubstitutions } from "./substitutions.js";
+import { CLAUDE_CODE_CONTEXT_LIMIT, CLAUDE_CODE_RULES_APPENDIX } from "../runtimes/claude-code/rules.js";
 
 export { readHeredocs, readHeredocsExactly, type HeredocBody, type HeredocResult } from "./heredocs.js";
 export { readSubstitutions } from "./substitutions.js";
@@ -14,26 +16,27 @@ export function pluginDir(): string {
   return fileURLToPath(new URL("../../plugin", import.meta.url));
 }
 
-/** Claude Code caps the context a SessionStart hook may add. */
-const CONTEXT_LIMIT = 10_000;
-
 export interface SessionStartInput {
   /** startup, resume, clear or compact. */
   readonly source?: string;
 }
 
 /**
- * What a Klyro session learns when it starts or resumes: the rules, its role,
- * its issue, and which playbook skill to load. It reads only the environment
- * Klyro set and the rules file, so it is fast and needs no network.
+ * What a Klyro session learns when it starts or resumes: the shared rules,
+ * Claude Code's appendix to them, its role, its issue, and which playbook
+ * skill to load. This is Claude Code's plugin hook, so its appendix and cap
+ * come from src/runtimes/claude-code/rules.ts, which imports nothing: it
+ * reads no config. It reads only the environment Klyro set and the two
+ * rules files, so it is fast and needs no network.
  */
 export async function sessionStartContext(
   env: Env,
   input: SessionStartInput,
   rulesFile = join(pluginDir(), "rules", "KLYRO-RULES.md"),
   away = false,
+  appendixFile = join(pluginDir(), "rules", CLAUDE_CODE_RULES_APPENDIX),
 ): Promise<string> {
-  const rules = await readFile(rulesFile, "utf8");
+  const rules = `${(await readFile(rulesFile, "utf8")).trim()}\n\n${(await readFile(appendixFile, "utf8")).trim()}`;
   const role = env.KLYRO_ROLE === "manager" ? "manager" : env.KLYRO_ROLE === "triage" ? "triage" : "worker";
   const ref = env.KLYRO_REF ?? "(unknown)";
   const lines = [
@@ -45,7 +48,7 @@ export async function sessionStartContext(
     role === "manager" ? `- Track: ${ref}.` : role === "triage" ? "- You triage the friction log." : `- Ticket: ${ref}.`,
     `- Before anything else, load the \`klyro:${role}\` skill and follow it.`,
   ];
-  if (away) lines.push("- The owner is away now: never ask in chat. Decide where the evidence decides it, and post anything else to the decision inbox.");
+  if (away) lines.push("- The owner is away now: never ask in chat. Decide what the evidence decides, and post the rest to the decision inbox.");
   if (input.source === "compact") {
     lines.push(
       role === "manager"
@@ -54,19 +57,7 @@ export async function sessionStartContext(
     );
   }
   const text = lines.join("\n");
-  return text.length > CONTEXT_LIMIT ? `${text.slice(0, CONTEXT_LIMIT - 40)}\n\n(rules cut short at the size limit)` : text;
-}
-
-export interface GuardInput {
-  readonly tool_name?: string;
-  readonly tool_input?: {
-    readonly command?: unknown;
-    readonly dangerouslyDisableSandbox?: unknown;
-    readonly file_path?: unknown;
-    readonly notebook_path?: unknown;
-  };
-  /** The session's current folder, as Claude Code sends it to every hook. */
-  readonly cwd?: unknown;
+  return text.length > CLAUDE_CODE_CONTEXT_LIMIT ? `${text.slice(0, CLAUDE_CODE_CONTEXT_LIMIT - 40)}\n\n(rules cut short at the size limit)` : text;
 }
 
 /** Where the guard resolves paths: the owner's home, Klyro's state, and the folder the session started in. */
@@ -192,6 +183,9 @@ function substitutionTexts(command: string): string[] | undefined {
   return texts;
 }
 
+/** The separators between the parts of a chain, pipe or background `&`, captured so they stay at odd indexes (see checkReading). */
+const PART_SEPARATORS = /(&&|\|\||(?<!>)\|&|;|(?<!>)\||\n|(?<![<>])&(?!>))/;
+
 /** The checks guardBash runs on one reading (`stripped`) of the command. */
 function checkReading(command: string, stripped: string, role: string | undefined, context: GuardContext): string | undefined {
   // Free text in a call that runs outside the worker's sandbox: checked first,
@@ -207,13 +201,18 @@ function checkReading(command: string, stripped: string, role: string | undefine
   // withoutQuoted is a real redirect.
   // The separators are kept (odd indexes), so each part knows whether a pipe
   // feeds its stdin: `|` or `|&`, never `||`.
-  const pieces = stripped.split(/(&&|\|\||(?<!>)\|&|;|(?<!>)\||\n|(?<![<>])&(?!>))/);
+  const pieces = stripped.split(PART_SEPARATORS);
+  // Polling GitHub by hand, in every role: a `gh` call in a loop, read over
+  // the parts in order, then a fast check watch in each part.
+  const loopReason = ghInLoopReason(stripped, role);
+  if (loopReason !== undefined) return loopReason;
   for (let i = 0; i < pieces.length; i += 2) {
     const part = pieces[i] ?? "";
     const separator = pieces[i - 1];
     const afterPipe = separator === "|" || separator === "|&";
     const reason =
       guardOne(part.trim(), role) ??
+      ghWatchReason(part, role) ??
       guardPaths(part, context) ??
       (role === "worker" ? (ghFileReason(part.trim(), context) ?? ghResultReason(command, stripped, part.trim(), afterPipe, context)) : undefined);
     if (reason !== undefined) return reason;
@@ -280,10 +279,10 @@ function pathReason(raw: string, context: GuardContext): string | undefined {
   if (CREDENTIAL_SEGMENT.test(path)) return CREDENTIAL_REASON;
   const atHome = home !== undefined && isAbsolute(path) ? resolve(path) : undefined;
   if (atHome !== undefined && home !== undefined && relative(home, atHome).match(HOME_CREDENTIAL) !== null) return CREDENTIAL_REASON;
-  if (/(?:^|\/)klyro\/(?:decisions(?:\/|$)|passkey\.json$|remote-(?:keys|enroll)\.json$|github-app\.pem$)/.test(path)) return CREDENTIAL_REASON;
+  if (/(?:^|\/)klyro\/(?:decisions(?:\/|$)|identity(?:\/|$)|passkey\.json$|remote-(?:keys|enroll)\.json$|github-app\.pem$)/.test(path)) return CREDENTIAL_REASON;
   if (context.stateDir !== undefined && isAbsolute(path)) {
     const inState = relative(context.stateDir, resolve(path));
-    if (/^(?:decisions(?:\/|$)|passkey\.json$|remote-(?:keys|enroll)\.json$)/.test(inState)) return CREDENTIAL_REASON;
+    if (/^(?:decisions(?:\/|$)|identity(?:\/|$)|passkey\.json$|remote-(?:keys|enroll)\.json$)/.test(inState)) return CREDENTIAL_REASON;
   }
   if (context.configDir !== undefined && isAppKey(path, context)) return CREDENTIAL_REASON;
   const name = path.split("/").at(-1) ?? "";
@@ -420,6 +419,16 @@ export function onlyPlainText(command: string): boolean {
 
 const GIT = String.raw`${START}git(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+`;
 
+/**
+ * `klyro identity` anywhere in a part, as FREE_TEXT_CALL is read: after a
+ * wrapper (`npx`, `env -u …`, `timeout`, `script`, `xargs`) and inside a
+ * quoted `sh -c` string, whose spaces withoutQuoted turned into "·".
+ */
+const IDENTITY_CALL = /(?<![A-Za-z0-9_.-])(?:klyro|dist\/bin\.js)[\s\u00b7]+identity(?![A-Za-z0-9_-])/;
+/** `klyro config set identity` anywhere in a part. An option holds no space or "·", so a long run of them has one reading and cannot backtrack exponentially. */
+const IDENTITY_CONFIG = /(?<![A-Za-z0-9_.-])(?:klyro|dist\/bin\.js)[\s\u00b7]+config[\s\u00b7]+set(?:[\s\u00b7]+-[^\s\u00b7]*)*[\s\u00b7]+["']?identity(?=[.\s\u00b7]|$)/i;
+const IDENTITY_REASON = "Sign-in to Klyro's web app is the owner's: only they run `klyro identity` or change `identity` settings, in their own terminal.";
+
 const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [new RegExp(`${START}gh\\s+pr\\s+merge\\b`), "The clerk merges PRs; no session runs `gh pr merge`."],
   [new RegExp(`${START}gh\\s+api\\b.*\\/pulls\\/\\d+\\/merge\\b`), "The clerk merges PRs; no session calls the merge API."],
@@ -429,6 +438,8 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [new RegExp(`${GIT}push\\b.*(?:\\s--force(?=\\s|$)|\\s-f(?=\\s|$)|\\s\\+\\S)`), "Force-push only with `--force-with-lease`."],
   [new RegExp(`${START}klyro\\s+decision\\s+answer\\b`), "Only the owner answers decisions."],
   [new RegExp(`${START}klyro\\s+passkey\\b`), "The passkey is the owner's."],
+  [IDENTITY_CALL, IDENTITY_REASON],
+  [IDENTITY_CONFIG, IDENTITY_REASON],
   [new RegExp(`${START}(?:(?:npx|pnpm\\s+dlx|pnpm\\s+exec|yarn|bunx)\\s+)?(?:\\S*\\/)?(?:klyro|(?:\\S+\\s+)?\\S*dist\\/bin\\.js)\\s+role\\s+(?:set|prompt)\\b`), "Only the owner changes a role's settings or prompt additions, in the terminal or on the Settings page."],
   [
     new RegExp(
@@ -457,8 +468,8 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
     "A session never starts Claude Code with its own permissions or settings: that would leave Klyro's sandbox and deny rules behind.",
   ],
   [
-    new RegExp(`${START}(?:curl|wget|http|xh)\\b.*\\/api\\/(?:v\\d+\\/)?(?:decisions\\/[^\\s/]+\\/(?:answer|challenge|withdraw)|passkey|sign\\/|settings|updates\\/run|admin\\/|health\\/run|tracks\\/|sessions\\/(?:start|stop|send|choose|peek)(?=[^A-Za-z0-9_.-]|$)|tickets\\/|findings\\/|memory\\/forget|jobs\\/|away(?=[^A-Za-z0-9_.-]|$)|roles(?=[^A-Za-z0-9_.-]|$))`),
-    "Only the owner answers decisions, changes settings and roles, runs maintenance and takes the page's actions on tracks, sessions, tickets, findings, jobs and away mode, and retires repo memory facts there, on the inbox page.",
+    new RegExp(`${START}(?:curl|wget|http|xh)\\b.*\\/api\\/(?:v\\d+\\/)?(?:decisions\\/[^\\s/]+\\/(?:answer|challenge|withdraw)|passkey|sign\\/|settings|updates\\/run|admin\\/|health\\/run|tracks\\/|sessions\\/(?:start|stop|send|choose|peek)(?=[^A-Za-z0-9_.-]|$)|tickets\\/|findings\\/|memory\\/(?:forget|ruling)|jobs\\/|away(?=[^A-Za-z0-9_.-]|$)|roles(?=[^A-Za-z0-9_.-]|$))`),
+    "Only the owner answers decisions, changes settings and roles, runs maintenance and takes the page's actions on tracks, sessions, tickets, findings, jobs and away mode, and retires repo memory facts there, on the inbox page; owner rulings are signed only on the Memory page, with the owner's passkey.",
   ],
   [new RegExp(`${START}gh\\s+api\\b.*\\/statuses\\/`), "Klyro's quality gate statuses are set only by `klyro check report`, from a checked findings file."],
   [
@@ -624,7 +635,7 @@ const WORKER_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [new RegExp(`${START}klyro\\s+decision\\s+(?:post|withdraw)\\b`), "A worker asks through its manager: `klyro worker ask '<question>'`."],
   [new RegExp(`${START}klyro\\s+session\\s+(?:choose|send)\\b`), "A worker never answers another session's prompts; its manager does."],
   [
-    new RegExp(`${START}klyro\\s+(?:track\\s+(?:add|remove|set)|finding\\s+(?:dismiss|promote)|overlaps|config|away|remote|install|uninstall|update|decision|passkey|ticket|session|runner|clerk|role|janitor|hook|repo-trust)\\b`),
+    new RegExp(`${START}klyro\\s+(?:track\\s+(?:add|remove|set)|finding\\s+(?:dismiss|promote)|overlaps|config|away|remote|install|uninstall|update|decision|passkey|identity|ticket|session|runner|clerk|role|janitor|hook|repo-trust)\\b`),
     "A worker runs only `klyro worker`, `klyro brief show`, `klyro events`, `klyro friction`, `klyro finding add`, `klyro remember`, `klyro recall`, `klyro forget`, `klyro check` and `klyro track list`; switches, away mode, remote access, the jobs, decisions, standing folder-trust approvals and dismissing or promoting a finding are the owner's and the manager's.",
   ],
 ];
@@ -633,4 +644,264 @@ function guardOne(part: string, role: string | undefined): string | undefined {
   for (const [pattern, reason] of RULES) if (pattern.test(part)) return reason;
   if (role === "worker") for (const [pattern, reason] of WORKER_RULES) if (pattern.test(part)) return reason;
   return undefined;
+}
+
+/** Why polling GitHub by hand is refused: the worker waits with wait-review, every other session with its track's events. */
+export function ghPollReason(role: string | undefined): string {
+  const wait =
+    role === "worker"
+      ? "run `klyro worker wait-review` in the background, which ends when a review lands and the head's checks finish, then end your turn."
+      : "wait with `klyro events wait <track>` in the background, then handle what it prints.";
+  return `Polling GitHub from a session spends the owner's API budget for every Klyro job. Do not watch checks or call gh in a loop: ${wait} For a one-off batch, run each gh call as its own command. \`gh pr checks <n> --watch --interval 60\` or longer is allowed.`;
+}
+
+/** A part whose command starts with a gh subcommand the GitHub budget record counts. */
+const GH_COUNTED = /^gh\s+(api|pr|issue|run|search)(?:\s|$)/;
+
+/**
+ * The command's counted gh parts, read as guardBash reads parts: quoted text
+ * made one word, the command split on PART_SEPARATORS, and each part's command
+ * start. Yields each part's subcommand and the words after it. The one split
+ * ghCallCounts and ghReadCount share.
+ */
+function* ghParts(command: string): Generator<{ readonly sub: string; readonly words: () => string[] }> {
+  const parts = withoutQuoted(command).split(PART_SEPARATORS);
+  for (let i = 0; i < parts.length; i += 2) {
+    const start = commandStart(parts[i] ?? "");
+    const match = GH_COUNTED.exec(start);
+    if (match === null) continue;
+    const rest = start.slice(match[0].length);
+    yield { sub: match[1] ?? "", words: () => rest.split(/\s+/).filter((w) => w !== "") };
+  }
+}
+
+/**
+ * How many parts of the command start with each gh subcommand the GitHub
+ * budget record counts (`gh api`, `gh pr`, `gh issue`, `gh run`,
+ * `gh search`), read as guardBash reads parts: quoted text made one word, the
+ * command split on PART_SEPARATORS, and each part's command start. A measure,
+ * not an enforcement point: other forms are not counted. Never throws.
+ */
+export function ghCallCounts(command: string): Partial<Record<GhSubcommand, number>> {
+  const counts: Partial<Record<GhSubcommand, number>> = {};
+  try {
+    for (const { sub } of ghParts(command)) {
+      const key = `gh ${sub}` as GhSubcommand;
+      counts[key] = (counts[key] ?? 0) + 1;
+    }
+  } catch {
+    return {};
+  }
+  return counts;
+}
+
+/** `gh pr`, `gh issue` and `gh run` subcommands that write; every other one reads. */
+const GH_WRITES: Readonly<Record<string, ReadonlySet<string>>> = {
+  pr: new Set(["create", "comment", "edit", "merge", "ready", "close", "reopen", "review", "update-branch", "lock", "unlock"]),
+  // `gh issue develop` is left out: with `--list` it only reads.
+  issue: new Set(["create", "comment", "edit", "close", "reopen", "delete", "lock", "unlock", "pin", "unpin", "transfer"]),
+  run: new Set(["rerun", "cancel", "delete"]),
+};
+/** gh flags that take a value, so the next word is not a subcommand. */
+const GH_VALUE_FLAGS: ReadonlySet<string> = new Set(["-R", "--repo"]);
+
+/**
+ * How many parts of the command are `gh` reads, split by ghParts as
+ * ghCallCounts splits them. Every part ghCallCounts counts is a read except a write: the
+ * `gh pr`, `gh issue` and `gh run` subcommands in GH_WRITES, and a `gh api`
+ * call that names a method other than GET, or carries fields with no method.
+ * `gh api graphql` is a read in every form, and a part whose subcommand
+ * cannot be read counts as a read. Linear in the command's length; never throws.
+ */
+export function ghReadCount(command: string): number {
+  let reads = 0;
+  try {
+    for (const { sub, words } of ghParts(command)) if (!ghWrites(sub, words())) reads += 1;
+  } catch {
+    return reads;
+  }
+  return reads;
+}
+
+/** Whether a counted gh part, its subcommand `sub` and the words after it, is one of the writes ghReadCount lets through. */
+function ghWrites(sub: string, words: readonly string[]): boolean {
+  if (sub === "api") return ghApiWrites(words);
+  const writes = GH_WRITES[sub];
+  if (writes === undefined) return false;
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i] ?? "";
+    if (GH_VALUE_FLAGS.has(word)) {
+      i += 1;
+      continue;
+    }
+    if (word.startsWith("-")) continue;
+    return writes.has(word);
+  }
+  return false;
+}
+
+/** `gh api` short flags that take a value, attached or as the next word. */
+const API_SHORT_VALUE = new Set(["X", "f", "F", "H", "p", "q", "t"]);
+/** `gh api` long flags that take a value. */
+const API_LONG_VALUE = new Set(["--method", "--field", "--raw-field", "--input", "--header", "--preview", "--jq", "--template", "--hostname", "--cache"]);
+const API_FIELD_LONG = new Set(["--field", "--raw-field", "--input"]);
+
+/**
+ * Whether a `gh api` call writes: a method other than GET, in any of gh's
+ * spellings (`-X M`, `-XM`, `-X=M`, `--method M`, `--method=M`, inside a
+ * cluster of short flags), or fields (`-f`, `-F`, `--field`, `--raw-field`,
+ * `--input`) with no method given. `gh api graphql`, as a name, a path or a URL, never writes here.
+ */
+function ghApiWrites(words: readonly string[]): boolean {
+  let method: string | undefined;
+  let fields = false;
+  let endpoint: string | undefined;
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i] ?? "";
+    if (word.startsWith("--")) {
+      const eq = word.indexOf("=");
+      const name = eq === -1 ? word : word.slice(0, eq);
+      let value: string | undefined = eq === -1 ? undefined : word.slice(eq + 1);
+      if (API_LONG_VALUE.has(name) && value === undefined) {
+        value = words[i + 1];
+        i += 1;
+      }
+      if (name === "--method") method = value;
+      if (API_FIELD_LONG.has(name)) fields = true;
+      continue;
+    }
+    if (word.startsWith("-") && word.length > 1) {
+      // A cluster of short flags: the first one that takes a value takes the rest, or the next word.
+      for (let j = 1; j < word.length; j += 1) {
+        const flag = word.charAt(j);
+        if (!API_SHORT_VALUE.has(flag)) continue;
+        let value = word.slice(j + 1);
+        if (value.startsWith("=")) value = value.slice(1);
+        if (value === "") {
+          value = words[i + 1] ?? "";
+          i += 1;
+        }
+        if (flag === "X") method = value;
+        if (flag === "f" || flag === "F") fields = true;
+        break;
+      }
+      continue;
+    }
+    endpoint ??= word;
+  }
+  // `graphql`, `/graphql` and a full URL ending in `/graphql` all reach GitHub's GraphQL endpoint.
+  if (endpoint !== undefined && /^(?:\/|https?:\/\/[^/]+\/)?graphql$/i.test(endpoint)) return false;
+  if (method !== undefined) return method.toUpperCase() !== "GET";
+  return fields;
+}
+
+/** Keywords and openers dropped from the start of a part before its command word, each only as a whole word. */
+const START_KEYWORDS: readonly string[] = ["do", "then", "else", "elif", "if", "time"];
+/** A leading `VAR=value` word. */
+const ASSIGNMENT = /[A-Za-z_][A-Za-z0-9_]*=\S*/y;
+
+/**
+ * A part's command: without leading `(`, `{`, `!`, the keywords `do`, `then`,
+ * `else`, `elif`, `if` and `time`, and `VAR=value` words, as many as there
+ * are, and without a trailing `)` or `}`. One pass over the part, by index,
+ * so a long run of keywords costs linear time.
+ */
+export function commandStart(part: string): string {
+  let i = 0;
+  for (;;) {
+    while (i < part.length && /\s/.test(part.charAt(i))) i += 1;
+    const c = part.charAt(i);
+    if (c === "(" || c === "{" || c === "!") {
+      i += 1;
+      continue;
+    }
+    const keyword = START_KEYWORDS.find((k) => part.startsWith(k, i) && (i + k.length === part.length || /\s/.test(part.charAt(i + k.length))));
+    if (keyword !== undefined) {
+      i += keyword.length;
+      continue;
+    }
+    ASSIGNMENT.lastIndex = i;
+    if (ASSIGNMENT.test(part)) {
+      i = ASSIGNMENT.lastIndex;
+      continue;
+    }
+    break;
+  }
+  let end = part.length;
+  while (end > i && /\s/.test(part.charAt(end - 1))) end -= 1;
+  if (end > i && (part.charAt(end - 1) === ")" || part.charAt(end - 1) === "}")) end -= 1;
+  return part.slice(i, end);
+}
+
+/** The first word of a command: up to whitespace or `)`, `}`, `<`, `>` or `;`. */
+function firstWord(command: string): string {
+  return /^[^\s)}<>;]*/.exec(command)?.[0] ?? "";
+}
+
+/** `gh` standing as a command word anywhere in a part: after `$(`, a backtick, a wrapper, or in double quotes (whose spaces are "·"). */
+const GH_WORD = /(?<![A-Za-z0-9_./-])gh[\s·]/;
+
+/**
+ * Why a `gh` call in a loop is refused, or undefined. Walks the parts of one
+ * reading (`stripped`) in order, split as checkReading splits it, and keeps
+ * a loop depth: `for` and `select` open a loop whose header, at depth 0, is
+ * not read; `while` and `until` open one whose condition is read; `done`
+ * closes one. Any part read
+ * while a loop is open that calls `gh` is refused. Linear in the command's length.
+ */
+export function ghInLoopReason(stripped: string, role: string | undefined): string | undefined {
+  const parts = stripped.split(PART_SEPARATORS);
+  let depth = 0;
+  for (let i = 0; i < parts.length; i += 2) {
+    const command = commandStart(parts[i] ?? "");
+    const word = firstWord(command);
+    if (word === "for" || word === "select") {
+      depth += 1;
+      if (depth === 1) continue;
+    } else if (word === "while" || word === "until") {
+      depth += 1;
+      if (GH_WORD.test(commandStart(command.slice(word.length)))) return ghPollReason(role);
+      continue;
+    } else if (word === "done") {
+      depth = Math.max(0, depth - 1);
+    }
+    if (depth > 0 && GH_WORD.test(command)) return ghPollReason(role);
+  }
+  return undefined;
+}
+
+/** `--watch=<value>` values that turn watch mode off. */
+const WATCH_OFF = new Set(["0", "f", "F", "false", "FALSE", "False"]);
+/** The shortest interval, in seconds, a check watch may poll at. */
+const MIN_WATCH_INTERVAL = 60;
+
+/**
+ * Why a check watch is refused, or undefined: `gh pr checks` in watch mode, or
+ * `gh run watch`, with an interval missing or under 60 seconds. The last
+ * `--watch` and the last interval flag count. Linear in the part's length.
+ */
+export function ghWatchReason(part: string, role: string | undefined): string | undefined {
+  const command = commandStart(part);
+  const checks = /^gh\s+pr\s+checks(?=\s|$)/.test(command);
+  const runWatch = !checks && /^gh\s+run\s+watch(?=\s|$)/.test(command);
+  if (!checks && !runWatch) return undefined;
+  const words = command.split(/\s+/);
+  let watch = false;
+  let interval: string | undefined;
+  for (let i = 3; i < words.length; i += 1) {
+    const word = words[i] ?? "";
+    if (word === "--watch") watch = true;
+    else if (word.startsWith("--watch=")) watch = !WATCH_OFF.has(word.slice("--watch=".length));
+    else if (word === "--interval" || word === "-i") {
+      i += 1;
+      interval = words[i] ?? "";
+    }
+    else if (word.startsWith("--interval=")) interval = word.slice("--interval=".length);
+    else if (word.startsWith("-i=")) interval = word.slice(3);
+    else if (word.startsWith("-i")) interval = word.slice(2);
+  }
+  // `gh run watch` always watches; its --watch flags mean nothing.
+  if (!runWatch && !watch) return undefined;
+  const ok = interval !== undefined && /^\d+$/.test(interval) && Number(interval) >= MIN_WATCH_INTERVAL;
+  return ok ? undefined : ghPollReason(role);
 }

@@ -6,15 +6,32 @@ import {
   getConfigValue,
   loadConfig,
   parseConfig,
+  providersInUse,
   saveConfig,
   setConfigValue,
 } from "../src/config.js";
 import { buildProgram } from "../src/cli.js";
 import { configChangeSigned } from "../src/web/shared-admin.js";
+import { SETTINGS_HELP } from "../src/web/shared-settings-help.js";
+import { DEFAULT_GUARD_PERCENT, MAX_GUARD_PERCENT } from "../src/github/budget-guard.js";
 import { explainSetting, levenshtein, suggestSettings } from "../src/settings-explain.js";
 import { FakeClock, tempPaths } from "./helpers.js";
 
 describe("config", () => {
+  it("defaults github.budgetGuardPercent to 20, takes 0 to 50, and refuses -1, 51 and 20.5", () => {
+    expect(parseConfig({}).github.budgetGuardPercent).toBe(20);
+    for (const value of [0, 50]) expect(parseConfig({ github: { budgetGuardPercent: value } }).github.budgetGuardPercent).toBe(value);
+    for (const value of [-1, 51, 20.5]) expect(() => parseConfig({ github: { budgetGuardPercent: value } }), String(value)).toThrow(ConfigError);
+  });
+
+  it("shows the budget guard's default and range in its help as the schema and the hook's fallback hold them", () => {
+    const help = SETTINGS_HELP["github.budgetGuardPercent"];
+    expect(help?.range).toEqual({ min: 0, max: MAX_GUARD_PERCENT });
+    expect(help?.default).toBe(`${DEFAULT_GUARD_PERCENT} percent.`);
+    expect(parseConfig({}).github.budgetGuardPercent).toBe(DEFAULT_GUARD_PERCENT);
+    expect(() => parseConfig({ github: { budgetGuardPercent: MAX_GUARD_PERCENT + 1 } })).toThrow(ConfigError);
+  });
+
   it("uses defaults when no file exists", async () => {
     const paths = await tempPaths();
     const loaded = await loadConfig(paths.configFile);
@@ -64,6 +81,65 @@ describe("config", () => {
     for (const id of [0, -1, 1.5, "abc"]) expect(() => parseConfig({ github: { checksApp: { id } } }), String(id)).toThrow(ConfigError);
   });
 
+  it("defaults every provider to github, with no repo on its own code host", () => {
+    const defaults = { tracker: "github", codeHost: "github", repoCodeHosts: {} };
+    expect(parseConfig({}).providers).toEqual(defaults);
+    expect(parseConfig({ maxWorkingSessions: 2 }).providers).toEqual(defaults);
+    expect(providersInUse(parseConfig({}))).toEqual(["github"]);
+    expect(providersInUse(parseConfig({ providers: { repoCodeHosts: { "o/a": "github" } } }))).toEqual(["github"]);
+  });
+
+  it("refuses a provider Klyro does not have, naming the key", () => {
+    const cases: Array<[unknown, string]> = [
+      [{ providers: { tracker: "jira" } }, "providers.tracker"],
+      [{ providers: { codeHost: "__proto__" } }, "providers.codeHost"],
+      [{ providers: { repoCodeHosts: { "o/r": "constructor" } } }, "providers.repoCodeHosts"],
+    ];
+    for (const [raw, path] of cases) {
+      const error = configError(() => parseConfig(raw));
+      expect(error.message, path).toContain("must be a provider Klyro has: github");
+      expect(error.message, path).toContain(path);
+    }
+  });
+
+  it("takes only a lowercase owner/repo as a repo's code host key", () => {
+    for (const key of ["../x", "O/R", "o", "constructor"]) {
+      expect(configError(() => parseConfig({ providers: { repoCodeHosts: { [key]: "github" } } })).message, key).toContain(
+        "must be owner/repo in lowercase, such as klyro-sh/klyro",
+      );
+    }
+    for (const key of ["o/r", "klyro-sh/klyro.sh"]) {
+      expect(parseConfig({ providers: { repoCodeHosts: { [key]: "github" } } }).providers.repoCodeHosts).toEqual({ [key]: "github" });
+    }
+  });
+
+  it("refuses an own __proto__ key anywhere in the config, naming the object that holds it", async () => {
+    const cases: Array<[string, string]> = [
+      ['{"providers":{"repoCodeHosts":{"__proto__":"github"}}}', 'providers.repoCodeHosts holds a "__proto__" key, which no setting may use'],
+      ['{"sessions":{"agents":{"__proto__":"opus"}}}', 'sessions.agents holds a "__proto__" key'],
+      ['{"__proto__":{}}', 'config holds a "__proto__" key'],
+      ['{"qualityGate":{"requiredScanners":[{"__proto__":1}]}}', 'qualityGate.requiredScanners.0 holds a "__proto__" key'],
+    ];
+    for (const [text, message] of cases) expect(configError(() => parseConfig(JSON.parse(text))).message, text).toContain(message);
+    const paths = await tempPaths();
+    await mkdir(dirname(paths.configFile), { recursive: true });
+    await writeFile(paths.configFile, cases[0]?.[0] ?? "");
+    const error = await loadConfig(paths.configFile).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(error).toBeInstanceOf(ConfigError);
+    expect((error as Error).message.startsWith(paths.configFile)).toBe(true);
+  });
+
+  it("sets the providers with klyro config set, and refuses an unknown provider or a __proto__ repo", () => {
+    expect(setConfigValue({}, "providers.repoCodeHosts", '{"o/r":"github"}')).toEqual({ providers: { repoCodeHosts: { "o/r": "github" } } });
+    expect(configError(() => setConfigValue({}, "providers.codeHost", "gitlab")).message).toContain("must be a provider Klyro has: github");
+    expect(configError(() => setConfigValue({}, "providers.repoCodeHosts", '{"__proto__":"github"}')).message).toContain(
+      'providers.repoCodeHosts holds a "__proto__" key',
+    );
+  });
+
   it("rejects unknown keys, so a typo is not silently ignored", () => {
     expect(() => parseConfig({ maxWorkingSesions: 4 })).toThrow(ConfigError);
   });
@@ -103,7 +179,7 @@ describe("config", () => {
       sessions: { worker: { model: "opus", effort: "high", autoCompactPercent: 80, small: { model: "haiku" } } },
     });
     expect((await loadConfig(paths.configFile)).config.sessions.worker).toEqual({
-      model: "opus", effort: "high", autoCompactPercent: 80, remoteControl: "off", small: { model: "haiku", effort: null },
+      runtime: null, model: "opus", effort: "high", autoCompactPercent: 80, remoteControl: "off", small: { model: "haiku", effort: null },
     });
   });
 
@@ -165,10 +241,20 @@ describe("config", () => {
     expect(most).toContain("Range: 1 to 20");
     expect(most).toContain("Takes effect: now");
 
+    const guard = await explain("github.budgetGuardPercent");
+    expect(failed).toBe(0);
+    expect(guard).toContain("github.budgetGuardPercent: Budget guard");
+    expect(guard).toContain("Default: 20 percent.");
+    expect(guard).toContain("Range: 0 to 50");
+
     const merge = await explain("track.autoMerge");
     expect(failed).toBe(0);
     expect(merge).toContain("Confirmation (asked when set to true): The clerk will merge this track's approved PRs without asking you. Turn it on?");
     expect(merge).toContain("Risk: high");
+
+    const codeHost = explainSetting("providers.codeHost").text;
+    expect(codeHost).toContain("Risk: high");
+    expect(codeHost).toContain("Confirmation: Klyro will open, check and merge the changes of every repo not listed per repo on this code host. Change it?");
 
     const nope = await explain("nope");
     expect(failed).toBe(1);
@@ -256,3 +342,43 @@ describe("config", () => {
     expect(await readFile(paths.configFile, "utf8")).toBe(before);
   });
 });
+
+describe("config against the runtime catalog", () => {
+  const load = (sessions: Record<string, unknown>) => parseConfig({ timeZone: "UTC", sessions });
+
+  it("refuses an effort or a helper agent's model claude-code does not list", () => {
+    expect(configError(() => load({ worker: { effort: "turbo" } })).message).toContain('sessions.worker.effort: "turbo" is not an effort level of runtime claude-code (low, medium, high, xhigh, max)');
+    expect(configError(() => load({ agents: { "klyro-lookup": "gpt" } })).message).toContain('sessions.agents.klyro-lookup: "gpt" is not a model of runtime claude-code (haiku, sonnet, opus, fable)');
+  });
+
+  it("loads what it loaded before: a full model id, and a triage on the manager's effort", () => {
+    expect(load({ manager: { model: "claude-opus-5-5" } }).sessions.manager.model).toBe("claude-opus-5-5");
+    expect(load({ triage: { effort: null }, manager: { effort: "max" } }).sessions.manager.effort).toBe("max");
+    expect(load({ worker: { effort: "xhigh", small: { effort: "low" } }, agents: { "klyro-lookup": "fable" } }).sessions.agents).toEqual({ "klyro-lookup": "fable" });
+  });
+
+  it("refuses in the schema a model or effort that could add frontmatter keys", () => {
+    for (const sessions of [{ agents: { "klyro-lookup": "opus\ntools: Bash" } }, { worker: { effort: "high\nx" } }, { worker: { small: { effort: "high x" } } }]) {
+      expect(configError(() => load(sessions)).message).toContain("must be letters, digits, ., _ or - only");
+    }
+  });
+
+  it("keeps the file byte for byte when a save names a value the catalog refuses", async () => {
+    const paths = await tempPaths();
+    await saveConfig(paths.configFile, { sessions: { worker: { effort: "high" } } });
+    const before = await readFile(paths.configFile);
+    await expect(saveConfig(paths.configFile, { sessions: { worker: { effort: "turbo" } } })).rejects.toThrow("is not an effort level of runtime claude-code");
+    expect(await readFile(paths.configFile)).toEqual(before);
+  });
+});
+
+/** The ConfigError `fn` throws; fails the test when it throws nothing or something else. */
+function configError(fn: () => unknown): ConfigError {
+  try {
+    fn();
+  } catch (error) {
+    expect(error).toBeInstanceOf(ConfigError);
+    return error as ConfigError;
+  }
+  throw new Error("expected a ConfigError, but nothing was thrown");
+}

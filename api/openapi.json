@@ -1897,7 +1897,7 @@
     "/memory/forget": {
       "post": {
         "operationId": "postMemoryForget",
-        "summary": "Retire a fact that is wrong or stale (`klyro forget`)",
+        "summary": "Retire a fact that is wrong or stale (`klyro forget`); an owner ruling only with the passkey's signature over its retire challenge",
         "description": "Refused over Tailscale unless `remote.full` is on.",
         "x-klyro-remote": "local-only",
         "requestBody": {
@@ -1917,6 +1917,126 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ActionResult"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/memory/forget/challenge": {
+      "post": {
+        "operationId": "postMemoryForgetChallenge",
+        "summary": "Passkey options to retire one owner ruling, and the exact content signed; only for a fact whose ruling verifies",
+        "description": "Refused over Tailscale unless `remote.full` is on.",
+        "x-klyro-remote": "local-only",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemoryForgetChallengeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryRetireChallenge"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/memory/ruling/challenge": {
+      "post": {
+        "operationId": "postMemoryRulingChallenge",
+        "summary": "Passkey options to make a fact an owner ruling, and the exact content signed: a live fact the text repeats, or a new one",
+        "description": "Refused over Tailscale unless `remote.full` is on.",
+        "x-klyro-remote": "local-only",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemoryRulingChallengeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryRulingChallenge"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/memory/ruling": {
+      "post": {
+        "operationId": "postMemoryRuling",
+        "summary": "Store an owner ruling signed with the passkey on the localhost page; no CLI command writes one",
+        "description": "Refused over Tailscale unless `remote.full` is on.",
+        "x-klyro-remote": "local-only",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemoryRulingRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryRulingResult"
                 }
               }
             }
@@ -2596,6 +2716,13 @@
           "settled": {
             "type": "boolean"
           },
+          "related": {
+            "description": "What this decision links to. GET /decisions always sets it; the answer routes leave it out.",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelatedLink"
+            }
+          },
           "told": {
             "type": "boolean"
           }
@@ -2895,6 +3022,17 @@
             "type": "integer",
             "minimum": -9007199254740991,
             "maximum": 9007199254740991
+          },
+          "prUrl": {
+            "type": "string",
+            "format": "starts_with",
+            "pattern": "^https:\\/\\/.*"
+          },
+          "related": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelatedLink"
+            }
           }
         },
         "required": [
@@ -3462,6 +3600,13 @@
           },
           "settled": {
             "type": "boolean"
+          },
+          "related": {
+            "description": "What this decision links to. GET /decisions always sets it; the answer routes leave it out.",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelatedLink"
+            }
           }
         },
         "required": [
@@ -3784,6 +3929,12 @@
             "type": "array",
             "items": {
               "type": "string"
+            }
+          },
+          "related": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelatedLink"
             }
           }
         },
@@ -4289,6 +4440,24 @@
               "reason"
             ],
             "additionalProperties": false
+          },
+          "ruling": {
+            "description": "Set only on a live owner ruling whose passkey signature verifies.",
+            "type": "object",
+            "properties": {
+              "at": {
+                "type": "string",
+                "description": "ISO 8601 time"
+              }
+            },
+            "required": [
+              "at"
+            ],
+            "additionalProperties": false
+          },
+          "rulingProblem": {
+            "description": "Why a stored owner ruling does not verify; the fact counts as an ordinary one.",
+            "type": "string"
           }
         },
         "required": [
@@ -4299,6 +4468,31 @@
           "lastSeenAt",
           "lastSeenBy",
           "seen"
+        ],
+        "additionalProperties": false
+      },
+      "MemoryForgetChallengeRequest": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^M-[0-9a-f]{6}$"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "description": "At most 240 characters once runs of whitespace are one space, counted as `klyro forget` counts them."
+          }
+        },
+        "required": [
+          "repo",
+          "id",
+          "reason"
         ],
         "additionalProperties": false
       },
@@ -4318,6 +4512,18 @@
             "type": "string",
             "minLength": 1,
             "description": "At most 240 characters once runs of whitespace are one space, counted as `klyro forget` counts them."
+          },
+          "at": {
+            "description": "For an owner ruling: the time the retire challenge named.",
+            "type": "string"
+          },
+          "assertion": {
+            "description": "For an owner ruling: the passkey's assertion over the retire challenge.",
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
           }
         },
         "required": [
@@ -4370,6 +4576,162 @@
             "additionalProperties": false
           }
         ]
+      },
+      "MemoryRetireChallenge": {
+        "type": "object",
+        "properties": {
+          "options": {
+            "$ref": "#/components/schemas/WebAuthnOptions"
+          },
+          "retire": {
+            "$ref": "#/components/schemas/MemoryRetireContent"
+          }
+        },
+        "required": [
+          "options",
+          "retire"
+        ],
+        "additionalProperties": false
+      },
+      "MemoryRetireContent": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string",
+            "description": "ISO 8601 time"
+          }
+        },
+        "required": [
+          "repo",
+          "id",
+          "reason",
+          "at"
+        ],
+        "additionalProperties": false
+      },
+      "MemoryRulingChallenge": {
+        "type": "object",
+        "properties": {
+          "options": {
+            "$ref": "#/components/schemas/WebAuthnOptions"
+          },
+          "ruling": {
+            "$ref": "#/components/schemas/MemoryRulingContent"
+          }
+        },
+        "required": [
+          "options",
+          "ruling"
+        ],
+        "additionalProperties": false
+      },
+      "MemoryRulingChallengeRequest": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "description": "At most 240 characters once runs of whitespace are one space, counted as `klyro remember` counts them."
+          }
+        },
+        "required": [
+          "repo",
+          "text"
+        ],
+        "additionalProperties": false
+      },
+      "MemoryRulingContent": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string",
+            "description": "ISO 8601 time"
+          }
+        },
+        "required": [
+          "repo",
+          "id",
+          "text",
+          "at"
+        ],
+        "additionalProperties": false
+      },
+      "MemoryRulingRequest": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^M-[0-9a-f]{6}$"
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 960
+          },
+          "at": {
+            "type": "string",
+            "description": "ISO 8601 time"
+          },
+          "assertion": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          }
+        },
+        "required": [
+          "repo",
+          "id",
+          "text",
+          "at",
+          "assertion"
+        ],
+        "additionalProperties": false
+      },
+      "MemoryRulingResult": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text"
+        ],
+        "additionalProperties": false
       },
       "MemoryView": {
         "type": "object",
@@ -4426,11 +4788,47 @@
             "items": {
               "$ref": "#/components/schemas/OwnerAction"
             }
+          },
+          "parts": {
+            "$ref": "#/components/schemas/NeedParts"
+          },
+          "related": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelatedLink"
+            }
           }
         },
         "required": [
           "kind",
           "text"
+        ],
+        "additionalProperties": false
+      },
+      "NeedParts": {
+        "type": "object",
+        "properties": {
+          "before": {
+            "type": "string"
+          },
+          "ref": {
+            "type": "string"
+          },
+          "after": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "before",
+          "ref",
+          "after",
+          "reason"
         ],
         "additionalProperties": false
       },
@@ -4654,6 +5052,39 @@
         ],
         "additionalProperties": false
       },
+      "RelatedLink": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "track",
+              "ticket",
+              "worker-session",
+              "manager-session",
+              "change",
+              "decision",
+              "finding",
+              "ci-run",
+              "commit"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "href": {
+            "type": "string"
+          },
+          "missing": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "label"
+        ],
+        "additionalProperties": false
+      },
       "RemoteView": {
         "type": "object",
         "properties": {
@@ -4739,6 +5170,46 @@
         ],
         "additionalProperties": false
       },
+      "RoleChoices": {
+        "type": "object",
+        "properties": {
+          "runtime": {
+            "type": "string"
+          },
+          "models": {
+            "readOnly": true,
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "acceptsOtherModels": {
+            "type": "boolean"
+          },
+          "effortLevels": {
+            "readOnly": true,
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "autoCompact": {
+            "type": "boolean"
+          },
+          "remoteControl": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "runtime",
+          "models",
+          "acceptsOtherModels",
+          "effortLevels",
+          "autoCompact",
+          "remoteControl"
+        ],
+        "additionalProperties": false
+      },
       "RoleSetRequest": {
         "type": "object",
         "properties": {
@@ -4821,13 +5292,17 @@
               "off",
               "owner"
             ]
+          },
+          "choices": {
+            "$ref": "#/components/schemas/RoleChoices"
           }
         },
         "required": [
           "model",
           "effort",
           "autoCompactPercent",
-          "remoteControl"
+          "remoteControl",
+          "choices"
         ],
         "additionalProperties": false
       },
@@ -4881,6 +5356,9 @@
           "tools": {
             "type": "string"
           },
+          "choices": {
+            "$ref": "#/components/schemas/RoleChoices"
+          },
           "shipped": {
             "type": "string"
           },
@@ -4892,6 +5370,7 @@
           "name",
           "kind",
           "model",
+          "choices",
           "shipped",
           "additions"
         ],
@@ -4999,6 +5478,12 @@
           },
           "track": {
             "type": "string"
+          },
+          "related": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelatedLink"
+            }
           }
         },
         "required": [
@@ -5526,12 +6011,102 @@
               ],
               "additionalProperties": false
             }
+          },
+          "defaults": {
+            "type": "object",
+            "properties": {
+              "config": {
+                "type": "object",
+                "properties": {
+                  "maxWorkingSessions": {
+                    "type": "string"
+                  },
+                  "timeZone": {
+                    "type": "string"
+                  },
+                  "awayHours": {
+                    "type": "string"
+                  },
+                  "sessions.manager.model": {
+                    "type": "string"
+                  },
+                  "sessions.manager.effort": {
+                    "type": "string"
+                  },
+                  "sessions.manager.autoCompactPercent": {
+                    "type": "string"
+                  },
+                  "sessions.manager.remoteControl": {
+                    "type": "string"
+                  },
+                  "sessions.worker.model": {
+                    "type": "string"
+                  },
+                  "sessions.worker.effort": {
+                    "type": "string"
+                  },
+                  "sessions.worker.autoCompactPercent": {
+                    "type": "string"
+                  },
+                  "sessions.worker.remoteControl": {
+                    "type": "string"
+                  },
+                  "sessions.worker.small.model": {
+                    "type": "string"
+                  },
+                  "sessions.worker.small.effort": {
+                    "type": "string"
+                  },
+                  "sessions.triage.model": {
+                    "type": "string"
+                  },
+                  "sessions.triage.effort": {
+                    "type": "string"
+                  },
+                  "sessions.triage.autoCompactPercent": {
+                    "type": "string"
+                  },
+                  "sessions.triage.remoteControl": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "maxWorkingSessions",
+                  "timeZone",
+                  "awayHours",
+                  "sessions.manager.model",
+                  "sessions.manager.effort",
+                  "sessions.manager.autoCompactPercent",
+                  "sessions.manager.remoteControl",
+                  "sessions.worker.model",
+                  "sessions.worker.effort",
+                  "sessions.worker.autoCompactPercent",
+                  "sessions.worker.remoteControl",
+                  "sessions.worker.small.model",
+                  "sessions.worker.small.effort",
+                  "sessions.triage.model",
+                  "sessions.triage.effort",
+                  "sessions.triage.autoCompactPercent",
+                  "sessions.triage.remoteControl"
+                ],
+                "additionalProperties": false
+              },
+              "switches": {
+                "$ref": "#/components/schemas/SwitchValues"
+              }
+            },
+            "required": [
+              "config",
+              "switches"
+            ],
+            "additionalProperties": false
           }
         },
         "required": [
           "settings",
           "tracks",
-          "log"
+          "log",
+          "defaults"
         ],
         "additionalProperties": false
       },
@@ -5556,6 +6131,12 @@
           },
           "detail": {
             "type": "string"
+          },
+          "related": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelatedLink"
+            }
           }
         },
         "required": [
@@ -5854,6 +6435,12 @@
           },
           "heldReason": {
             "type": "string"
+          },
+          "related": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelatedLink"
+            }
           }
         },
         "required": [
@@ -6163,9 +6750,6 @@
             "minimum": -9007199254740991,
             "maximum": 9007199254740991
           },
-          "repoUrl": {
-            "type": "string"
-          },
           "blocked": {
             "type": "string"
           },
@@ -6258,6 +6842,9 @@
               "owner"
             ]
           },
+          "choices": {
+            "$ref": "#/components/schemas/RoleChoices"
+          },
           "small": {
             "$ref": "#/components/schemas/SmallWorkerValues"
           }
@@ -6267,6 +6854,7 @@
           "effort",
           "autoCompactPercent",
           "remoteControl",
+          "choices",
           "small"
         ],
         "additionalProperties": false

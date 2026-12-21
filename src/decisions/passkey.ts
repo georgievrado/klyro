@@ -17,6 +17,7 @@ import { isNotFound, writeFileAtomic } from "../fsutil.js";
 import type { AdminAction } from "../web/shared-admin.js";
 import { type AnswerSignature, BATCH_MAX, canonicalJson, type Decision, digestOf, isTrustDecision } from "./model.js";
 import { MAX_REMOTE_KEYS, type RemoteKeyStore } from "./remote-keys.js";
+import { ownerKeyFile, passkeyFile } from "../paths.js";
 
 /**
  * Passkey signing for "ask first" answers (SPEC "Decision inbox"). The
@@ -55,9 +56,64 @@ export class SignatureError extends Error {
   }
 }
 
-/** The owner's one passkey, in `<state>/passkey.json`. */
+// Both paths are spelt once, in paths.ts; re-exported for the key code's callers.
+export { ownerKeyFile, passkeyFile };
+
+const ownerKeySchema = z.strictObject({ version: z.literal(1), id: z.string().min(1), publicKey: z.string().min(1) });
+
+/** The owner's passkey as an owner ruling is checked against: its id and public key only. */
+export interface OwnerKey {
+  readonly id: string;
+  /** COSE public key, base64url. */
+  readonly publicKey: string;
+}
+
+/** The key owner rulings are checked against, or why there is none: no passkey is registered, or it cannot be read. */
+export type RulingKey = { readonly key: OwnerKey } | { readonly none: "missing" | "unreadable" };
+
+async function readOwnerKeyCopy(file: string): Promise<OwnerKey | undefined> {
+  try {
+    const parsed = ownerKeySchema.safeParse(JSON.parse(await readFile(file, "utf8")));
+    return parsed.success ? { id: parsed.data.id, publicKey: parsed.data.publicKey } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The owner's key for checking rulings. `passkey.json` first; where it cannot
+ * be read for permission (a session's deny rules, a worker's sandbox), the
+ * public copy in `memory/owner-key.json`. No `passkey.json` means no key, even
+ * with a copy left behind.
+ */
+export async function rulingKey(stateDir: string): Promise<RulingKey> {
+  let text: string;
+  try {
+    text = await readFile(passkeyFile(stateDir), "utf8");
+  } catch (error) {
+    if (isNotFound(error)) return { none: "missing" };
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== "EPERM" && code !== "EACCES") return { none: "unreadable" };
+    const copy = await readOwnerKeyCopy(ownerKeyFile(stateDir));
+    return copy === undefined ? { none: "unreadable" } : { key: copy };
+  }
+  try {
+    const record = recordSchema.parse(JSON.parse(text));
+    return { key: { id: record.id, publicKey: record.publicKey } };
+  } catch {
+    return { none: "unreadable" };
+  }
+}
+
+/**
+ * The owner's one passkey, in `<state>/passkey.json`. With `copyFile`, it also
+ * keeps the public copy owner rulings are checked against (`ownerKeyFile`).
+ */
 export class PasskeyStore {
-  constructor(private readonly file: string) {}
+  constructor(
+    private readonly file: string,
+    private readonly copyFile?: string,
+  ) {}
 
   async read(): Promise<PasskeyRecord | undefined> {
     let text: string;
@@ -72,12 +128,48 @@ export class PasskeyStore {
 
   async save(record: PasskeyRecord): Promise<void> {
     await writeFileAtomic(this.file, `${JSON.stringify(record, null, 2)}\n`);
+    // Every signature saves its counter here: a copy that cannot be written must not fail it. The server's
+    // `syncOwnerKey` writes the copy again, and logs it, at its next start or ruling challenge.
+    await this.writeCopy(record).catch(() => false);
   }
 
-  async remove(): Promise<boolean> {
-    const had = (await this.read().catch(() => undefined)) !== undefined;
+  /** Removes the passkey and its public copy; returns the record it removed, or undefined when none was readable. */
+  async remove(): Promise<PasskeyRecord | undefined> {
+    const had = await this.read().catch(() => undefined);
     await rm(this.file, { force: true });
+    if (this.copyFile !== undefined) await rm(this.copyFile, { force: true });
     return had;
+  }
+
+  /**
+   * Brings the public copy in line with `passkey.json`: rewritten when it is
+   * missing or differs, deleted when no passkey is registered. Returns a line
+   * saying what changed, or undefined when nothing did. A `passkey.json` that
+   * cannot be read leaves the copy as it is.
+   */
+  async syncOwnerKey(): Promise<string | undefined> {
+    if (this.copyFile === undefined) return undefined;
+    let record: PasskeyRecord | undefined;
+    try {
+      record = await this.read();
+    } catch {
+      return undefined;
+    }
+    if (record === undefined) {
+      if ((await readFile(this.copyFile).catch(() => undefined)) === undefined) return undefined;
+      await rm(this.copyFile, { force: true });
+      return `Removed ${this.copyFile}: no passkey is registered.`;
+    }
+    return (await this.writeCopy(record)) ? `Rewrote ${this.copyFile} from ${this.file}: it was missing or held another key.` : undefined;
+  }
+
+  /** Writes the public copy when it does not hold the record's id and key; true when it wrote. */
+  private async writeCopy(record: PasskeyRecord): Promise<boolean> {
+    if (this.copyFile === undefined) return false;
+    const copy = await readOwnerKeyCopy(this.copyFile);
+    if (copy?.id === record.id && copy.publicKey === record.publicKey) return false;
+    await writeFileAtomic(this.copyFile, `${JSON.stringify({ version: 1, id: record.id, publicKey: record.publicKey }, null, 2)}\n`);
+    return true;
   }
 }
 
@@ -149,6 +241,55 @@ export function promptChallenge(nonce: Uint8Array, role: string, text: string): 
   return out;
 }
 
+/** What the owner signs to make a fact an owner ruling: the repo (`parseRepoName`), the fact's id and exact text, and the time the server chose. */
+export interface RulingContent {
+  readonly repo: string;
+  readonly id: string;
+  readonly text: string;
+  readonly at: string;
+}
+
+/** What the owner signs to retire an owner ruling. */
+export interface RulingRetireContent {
+  readonly repo: string;
+  readonly id: string;
+  readonly reason: string;
+  readonly at: string;
+}
+
+/** A passkey signature as repo memory stores it with a ruling or a ruling's retirement. */
+export interface RulingSignature {
+  readonly credentialId: string;
+  /** The challenge's nonce, base64url. */
+  readonly nonce: string;
+  readonly assertion: Record<string, unknown>;
+}
+
+function boundChallenge(nonce: Uint8Array, prefix: string, content: unknown): Uint8Array<ArrayBuffer> {
+  const bound = createHash("sha256").update(`${prefix}\0${canonicalJson(content)}`).digest();
+  const out = new Uint8Array(nonce.length + bound.length);
+  out.set(nonce, 0);
+  out.set(bound, nonce.length);
+  return out;
+}
+
+/** The bytes the owner signs to make a fact an owner ruling. Its prefix differs from every other challenge's. */
+export function rulingChallenge(nonce: Uint8Array, content: RulingContent): Uint8Array<ArrayBuffer> {
+  const { repo, id, text, at } = content;
+  return boundChallenge(nonce, "klyro-ruling", { repo, id, text, at });
+}
+
+/** The bytes the owner signs to retire an owner ruling. Its prefix differs from every other challenge's. */
+export function rulingRetireChallenge(nonce: Uint8Array, content: RulingRetireContent): Uint8Array<ArrayBuffer> {
+  const { repo, id, reason, at } = content;
+  return boundChallenge(nonce, "klyro-ruling-retire", { repo, id, reason, at });
+}
+
+/** Why a ruling cannot be signed on a page other than the localhost one. */
+export const RULING_LOCAL_ONLY = "an owner ruling is signed only on the localhost page";
+/** Why a ruling cannot be signed before a passkey exists. */
+export const RULING_NEEDS_PASSKEY = "an owner ruling needs your passkey; register one under Passkey in Settings first";
+
 /** An action other than a decision answer that a remote device signs: a settings change, starting an update, or away mode on or off. */
 export type SignedAction =
   | { readonly kind: "settings"; readonly change: Readonly<Record<string, unknown>> }
@@ -183,9 +324,22 @@ export function actionChallenge(nonce: Uint8Array, origin: string, action: Signe
   return out;
 }
 
+/** The bytes a passkey signs to sign in on the page at `origin`. Its prefix differs from every other challenge's, so no other signature passes as a sign-in. */
+export function signInChallenge(nonce: Uint8Array, origin: string): Uint8Array<ArrayBuffer> {
+  const bound = createHash("sha256").update(`klyro-sign-in\0${origin}`).digest();
+  const out = new Uint8Array(nonce.length + bound.length);
+  out.set(nonce, 0);
+  out.set(bound, nonce.length);
+  return out;
+}
+
 type Issued =
-  /** `replace`: issued after the current passkey signed its own replacement. */
-  | { readonly kind: "register"; readonly expires: number; readonly replace?: true }
+  /**
+   * `replace`: issued after the current passkey signed its own replacement.
+   * `codeTaken`: issued after the server took a one-time enrollment code.
+   */
+  | { readonly kind: "register"; readonly expires: number; readonly replace?: true; readonly codeTaken?: true }
+  | { readonly kind: "sign-in"; readonly expires: number }
   | { readonly kind: "prompt"; readonly expires: number; readonly role: string; readonly text: string }
   | {
       readonly kind: "answer";
@@ -197,6 +351,8 @@ type Issued =
       readonly nonce: string;
     }
   | { readonly kind: "action"; readonly expires: number; readonly action: string }
+  /** `content`: the canonical JSON of the signed ruling or retirement. */
+  | { readonly kind: "ruling" | "ruling-retire"; readonly expires: number; readonly content: string; readonly nonce: string }
   | { readonly kind: "batch"; readonly expires: number; readonly list: readonly BatchEntry[]; readonly nonce: string };
 
 /** A public key that signs on one page. */
@@ -281,13 +437,13 @@ export class Signer {
    * Tailscale page takes up to MAX_REMOTE_KEYS, each only after the server
    * took a one-time enrollment code.
    */
-  async registrationOptions(): Promise<PublicKeyCredentialCreationOptionsJSON> {
+  async registrationOptions(options: { readonly codeTaken?: boolean } = {}): Promise<PublicKeyCredentialCreationOptionsJSON> {
     const existing = await this.keys();
     if (this.local && existing.length > 0) throw new SignatureError("a passkey is already registered; replace it in Settings, or remove it with `klyro passkey remove` in a terminal");
     if (!this.local && (await this.deps.remoteKeys?.list() ?? []).length >= MAX_REMOTE_KEYS) {
       throw new SignatureError(`at most ${MAX_REMOTE_KEYS} remote passkeys; remove one on Klyro's local Settings page first`);
     }
-    return this.newRegistration(existing.map((k) => ({ id: k.id })), false);
+    return this.newRegistration(existing.map((k) => ({ id: k.id })), false, options.codeTaken === true);
   }
 
   /**
@@ -298,11 +454,11 @@ export class Signer {
   async replaceOptions(): Promise<PublicKeyCredentialCreationOptionsJSON> {
     if (!this.local) throw new SignatureError("the passkey is replaced only on the localhost page");
     if (!(await this.registered())) throw new SignatureError("no passkey is registered; register one instead");
-    return this.newRegistration([], true);
+    return this.newRegistration([], true, false);
   }
 
   /** One set of registration rules for a first passkey and a replacement alike. */
-  private async newRegistration(exclude: Array<{ id: string }>, replace: boolean): Promise<PublicKeyCredentialCreationOptionsJSON> {
+  private async newRegistration(exclude: Array<{ id: string }>, replace: boolean, codeTaken: boolean): Promise<PublicKeyCredentialCreationOptionsJSON> {
     const options = await generateRegistrationOptions({
       rpName: "Klyro",
       rpID: this.rpId,
@@ -313,14 +469,25 @@ export class Signer {
       // The inventory, not the library's default, decides what Klyro offers (docs/security/crypto-policy.md).
       supportedAlgorithmIDs: [...WEBAUTHN_ALGORITHM_IDS],
     });
-    this.remember(options.challenge, { kind: "register", expires: this.deps.clock.now() + CHALLENGE_TTL_MS, ...(replace ? { replace: true } : {}) });
+    this.remember(options.challenge, {
+      kind: "register",
+      expires: this.deps.clock.now() + CHALLENGE_TTL_MS,
+      ...(replace ? { replace: true } : {}),
+      ...(codeTaken ? { codeTaken: true } : {}),
+    });
     return options;
   }
 
-  async register(response: RegistrationResponseJSON, label = "remote passkey"): Promise<{ id: string }> {
+  /**
+   * Registers a passkey with options this signer issued. Returns its id,
+   * whether its options were issued after an enrollment code was taken, and,
+   * after a replacement, the id of the local passkey it replaced.
+   */
+  async register(response: RegistrationResponseJSON, label = "remote passkey"): Promise<{ id: string; codeTaken: boolean; replaced?: string }> {
     const challenge = clientChallenge(response.response.clientDataJSON);
     const issued = this.take(challenge, "register");
     const replacing = issued.kind === "register" && issued.replace === true;
+    const codeTaken = issued.kind === "register" && issued.codeTaken === true;
     if (this.local && !replacing && (await this.registered())) throw new SignatureError("a passkey is already registered");
     let verification;
     try {
@@ -341,7 +508,9 @@ export class Signer {
     const at = new Date(this.deps.clock.now()).toISOString();
     const transports = credential.transports !== undefined ? { transports: [...credential.transports] } : {};
     const publicKey = Buffer.from(credential.publicKey).toString("base64url");
+    let replaced: string | undefined;
     if (this.local) {
+      if (replacing) replaced = (await this.deps.passkeys?.read().catch(() => undefined))?.id;
       await this.deps.passkeys?.save({ id: credential.id, publicKey, counter: credential.counter, ...transports, registeredAt: at });
     } else {
       // A remote key never takes the local passkey's id: a stored signature names its key by id alone.
@@ -362,7 +531,29 @@ export class Signer {
         throw new SignatureError(`the passkey was not registered: ${(error as Error).message}`);
       }
     }
-    return { id: credential.id };
+    return { id: credential.id, codeTaken, ...(replaced !== undefined ? { replaced } : {}) };
+  }
+
+  /** Options to sign in on this page with its passkey: a fresh nonce bound to this origin, good once for two minutes. */
+  async signInOptions(): Promise<PublicKeyCredentialRequestOptionsJSON> {
+    const keys = await this.keys();
+    if (keys.length === 0) throw new SignatureError(this.local ? "no passkey is registered yet; register one on the inbox page" : "no passkey is registered for this page yet");
+    const options = await this.requestOptions(keys, signInChallenge(randomBytes(16), this.deps.origin));
+    this.remember(options.challenge, { kind: "sign-in", expires: this.deps.clock.now() + CHALLENGE_TTL_MS });
+    return options;
+  }
+
+  /** Checks a sign-in assertion against a challenge issued for sign-in on this page; returns the key that signed. */
+  verifySignIn(assertion: AuthenticationResponseJSON): Promise<{ credentialId: string }> {
+    return this.serial(async () => {
+      const challenge = clientChallenge(assertion.response.clientDataJSON);
+      const issued = this.take(challenge, "sign-in");
+      if (issued.kind !== "sign-in") throw new SignatureError("that challenge was not issued for sign-in");
+      const key = await this.keyFor(assertion);
+      const verified = await verifyAssertion(assertion, challenge, this.deps.origin, this.rpId, key, key.counter);
+      await this.saveCounter(key, verified.newCounter);
+      return { credentialId: key.id };
+    });
   }
 
   /** Options to sign one answer. The page passes them to the browser's passkey prompt. */
@@ -528,6 +719,62 @@ export class Signer {
     return next;
   }
 
+  /** Options to sign one owner ruling: exactly this repo, fact id, text and time. Only on the localhost page. */
+  rulingOptions(content: RulingContent): Promise<PublicKeyCredentialRequestOptionsJSON> {
+    const { repo, id, text, at } = content;
+    return this.ownerOptions("ruling", { repo, id, text, at }, (nonce) => rulingChallenge(nonce, content));
+  }
+
+  /** Options to sign the retirement of one owner ruling. Only on the localhost page. */
+  rulingRetireOptions(content: RulingRetireContent): Promise<PublicKeyCredentialRequestOptionsJSON> {
+    const { repo, id, reason, at } = content;
+    return this.ownerOptions("ruling-retire", { repo, id, reason, at }, (nonce) => rulingRetireChallenge(nonce, content));
+  }
+
+  /** Checks a signed ruling against the challenge issued for exactly this content; returns what the fact stores. */
+  verifyRuling(content: RulingContent, assertion: AuthenticationResponseJSON): Promise<RulingSignature> {
+    const { repo, id, text, at } = content;
+    return this.verifyOwner("ruling", { repo, id, text, at }, (nonce) => rulingChallenge(nonce, content), assertion);
+  }
+
+  /** Checks a signed retirement of a ruling against the challenge issued for exactly this content. */
+  verifyRulingRetire(content: RulingRetireContent, assertion: AuthenticationResponseJSON): Promise<RulingSignature> {
+    const { repo, id, reason, at } = content;
+    return this.verifyOwner("ruling-retire", { repo, id, reason, at }, (nonce) => rulingRetireChallenge(nonce, content), assertion);
+  }
+
+  private async ownerOptions(kind: "ruling" | "ruling-retire", content: object, challengeOf: (nonce: Uint8Array) => Uint8Array<ArrayBuffer>): Promise<PublicKeyCredentialRequestOptionsJSON> {
+    // A ruling reaches every later session of its repo: only the localhost page signs one.
+    if (!this.local) throw new SignatureError(RULING_LOCAL_ONLY);
+    const key = await this.deps.passkeys?.read();
+    if (key === undefined) throw new SignatureError(RULING_NEEDS_PASSKEY);
+    const nonce = randomBytes(16);
+    const options = await this.requestOptions([key], challengeOf(nonce));
+    this.remember(options.challenge, { kind, expires: this.deps.clock.now() + CHALLENGE_TTL_MS, content: canonicalJson(content), nonce: nonce.toString("base64url") });
+    return options;
+  }
+
+  private verifyOwner(
+    kind: "ruling" | "ruling-retire",
+    content: object,
+    challengeOf: (nonce: Uint8Array) => Uint8Array<ArrayBuffer>,
+    assertion: AuthenticationResponseJSON,
+  ): Promise<RulingSignature> {
+    return this.serial(async () => {
+      if (!this.local) throw new SignatureError(RULING_LOCAL_ONLY);
+      const key = await this.deps.passkeys?.read();
+      if (key === undefined) throw new SignatureError(RULING_NEEDS_PASSKEY);
+      const challenge = clientChallenge(assertion.response.clientDataJSON);
+      const issued = this.take(challenge, kind);
+      if (issued.kind !== kind || issued.content !== canonicalJson(content)) throw new SignatureError("the signature is for another ruling");
+      // The challenge is rebuilt from the issued nonce, so a signature over any other nonce is refused too.
+      if (Buffer.from(challengeOf(Buffer.from(issued.nonce, "base64url"))).toString("base64url") !== challenge) throw new SignatureError("the signature is for another ruling");
+      const verified = await verifyAssertion(assertion, challenge, this.deps.origin, this.rpId, key, key.counter);
+      await this.saveCounter(key, verified.newCounter);
+      return { credentialId: key.id, nonce: issued.nonce, assertion: assertion as unknown as Record<string, unknown> };
+    });
+  }
+
   private remember(challenge: string, issued: Issued): void {
     const now = this.deps.clock.now();
     for (const [c, i] of this.issued) if (i.expires <= now) this.issued.delete(c);
@@ -637,6 +884,38 @@ export async function checkSignedAnswer(decision: Decision, passkeys: PasskeySto
     return { state: "signed" };
   } catch (error) {
     return { state: "invalid", why: (error as Error).message };
+  }
+}
+
+/** A fact as `checkSignedRuling` reads it: its id, its exact text and any stored ruling. */
+export interface RulingFact {
+  readonly id: string;
+  readonly text: string;
+  readonly ruling?: (RulingSignature & { readonly at: string }) | undefined;
+}
+
+/**
+ * Checks a fact's stored owner ruling from the files alone: the challenge is
+ * rebuilt from the repo, the fact's id and text as they are now and the
+ * ruling's time, so a ruling whose fact changed no longer verifies. Only the
+ * owner's local passkey, on the localhost page, counts.
+ */
+export async function checkSignedRuling(repo: string, fact: RulingFact, key: OwnerKey | undefined): Promise<SignatureCheck> {
+  const ruling = fact.ruling;
+  if (ruling === undefined) return { state: "unsigned" };
+  if (key === undefined) return { state: "invalid", why: "no passkey is registered" };
+  if (key.id !== ruling.credentialId) return { state: "invalid", why: "signed with another passkey than the registered one" };
+  try {
+    const assertion = ruling.assertion as unknown as AuthenticationResponseJSON;
+    const origin = clientOrigin(assertion.response.clientDataJSON);
+    if (!ORIGIN.test(origin)) return { state: "invalid", why: "not signed on the localhost page" };
+    const nonce = Buffer.from(ruling.nonce, "base64url");
+    const challenge = Buffer.from(rulingChallenge(nonce, { repo, id: fact.id, text: fact.text, at: ruling.at })).toString("base64url");
+    // The counter was checked when the ruling was signed; here only the signature itself is.
+    await verifyAssertion(assertion, challenge, origin, RP_ID, { id: key.id, publicKey: key.publicKey, counter: 0 }, 0);
+    return { state: "signed" };
+  } catch {
+    return { state: "invalid", why: "the signature does not verify over this fact" };
   }
 }
 

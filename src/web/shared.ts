@@ -1,16 +1,17 @@
 /**
  * Types and helpers shared by the server and the web app. This file imports
- * only the import-free shared-actions.ts, so the browser bundle can use it as it is.
+ * only the import-free shared-actions.ts and src/runtimes/choices.ts, so the
+ * browser bundle can use it as it is.
  */
 
+import type { RoleChoices } from "../runtimes/choices.js";
 import type { OwnerAction } from "./shared-actions.js";
+
+export type { RoleChoices };
 
 export type CheckStatus = "ok" | "warn" | "fail";
 export const TICKET_STATUSES = ["new", "ready", "working", "review", "held", "done"] as const;
 export type TicketStatusName = (typeof TICKET_STATUSES)[number];
-export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
-/** Models a helper agent can be switched to; "default" keeps its file's. */
-export const AGENT_MODEL_CHOICES = ["haiku", "sonnet", "opus", "fable"] as const;
 /** A session role's `remoteControl`: "owner" leaves Claude Code's Remote Control to the owner's own setting. */
 export const REMOTE_CONTROL = ["off", "owner"] as const;
 export type RemoteControl = (typeof REMOTE_CONTROL)[number];
@@ -23,6 +24,14 @@ export interface HealthItem {
   readonly actions?: readonly OwnerAction[];
 }
 
+/** A clerk Needs-you item split for layout: a header (`before`, then the short PR ref the page links, then `after`), then its reason, one sentence per entry. */
+export interface NeedParts {
+  readonly before: string;
+  readonly ref: string;
+  readonly after: string;
+  readonly reason: readonly string[];
+}
+
 /** One thing that waits for the owner, with where to deal with it. */
 export interface NeedItem {
   readonly kind: "decision" | "held" | "session" | "ticket" | "health";
@@ -33,6 +42,20 @@ export interface NeedItem {
   readonly command?: string;
   /** Buttons that deal with it on the page. */
   readonly actions?: readonly OwnerAction[];
+  /** Set on the clerk's review-stuck and failed-question items only; `text` is then `before + ref + after`, a space, and the reason joined by spaces. */
+  readonly parts?: NeedParts;
+  /** What this item links to; the Now view always sets it. */
+  readonly related?: readonly RelatedLink[];
+}
+
+/** One thing a ticket, session, decision, finding, Needs-you item, shipped item or changelog entry links to, such as a failed CI run, or why that link is missing. */
+export interface RelatedLink {
+  readonly kind: "track" | "ticket" | "worker-session" | "manager-session" | "change" | "decision" | "finding" | "ci-run" | "commit";
+  readonly label: string;
+  /** A Klyro route (starts with one `/`) or an https URL from the tracker or code host. Exactly one of `href` and `missing` is set. */
+  readonly href?: string;
+  /** Why there is no `href`. Exactly one of `href` and `missing` is set. */
+  readonly missing?: string;
 }
 
 export interface TicketCard {
@@ -46,6 +69,8 @@ export interface TicketCard {
   readonly activity?: ActivityJson;
   /** For a held ticket: why it is held, when Klyro knows. */
   readonly heldReason?: string;
+  /** What this ticket links to; the Now view always sets it. */
+  readonly related?: readonly RelatedLink[];
 }
 
 export interface TrackBoard {
@@ -124,6 +149,8 @@ export interface SessionRow {
   readonly activity?: ActivityJson;
   /** The track it works for, as `owner/repo#n`: a manager's own ref, a worker's track when the runner started it. */
   readonly track?: string;
+  /** What this session links to; the Now and Sessions views always set it. */
+  readonly related?: readonly RelatedLink[];
 }
 
 export interface NowView {
@@ -142,6 +169,8 @@ export interface ShippedItem {
   readonly pr?: string;
   readonly at: string;
   readonly detail: string;
+  /** What this merge links to; the Shipped view always sets it. */
+  readonly related?: readonly RelatedLink[];
 }
 
 export interface ShippedView {
@@ -170,6 +199,8 @@ export interface RoleValues {
   readonly autoCompactPercent: number | null;
   /** Claude Code's Remote Control at start; "owner" follows the owner's own setting. */
   readonly remoteControl: RemoteControl;
+  /** What the page offers this role, from its runtime; `worker.small` uses the worker's. */
+  readonly choices: RoleChoices;
 }
 
 /** The model and effort of a worker started on a `size: small` brief; null uses the worker's. */
@@ -212,6 +243,8 @@ export interface RoleView {
   readonly shippedModel?: string;
   /** Agents: the tools its file allows, shown and never editable. */
   readonly tools?: string;
+  /** What the page offers this role, from its runtime. */
+  readonly choices: RoleChoices;
   readonly shipped: string;
   readonly additions: string;
 }
@@ -261,6 +294,8 @@ export interface SettingsView {
   readonly settings: WebSettings;
   readonly tracks: ReadonlyArray<{ readonly ref: string; readonly switches: SwitchValues }>;
   readonly log: readonly SettingsLogEntry[];
+  /** Each setting's default, in the form the page sends it: config values as `klyro config set` takes them, and the track switches. */
+  readonly defaults: { readonly config: Readonly<Record<WebConfigKey, string>>; readonly switches: SwitchValues };
 }
 
 /** The config keys the page may change; the CLI can change any. */
@@ -342,6 +377,8 @@ export interface DecisionViewJson {
   readonly needsSignature: boolean;
   readonly signature: { readonly state: "signed" | "unsigned" | "invalid"; readonly why?: string };
   readonly settled: boolean;
+  /** What this decision links to; GET /decisions always sets it. */
+  readonly related?: readonly RelatedLink[];
 }
 
 export interface DecisionsResponse {
@@ -378,6 +415,10 @@ export interface ChangeEntry {
   readonly date: string;
   /** The PR's number, read from the merge commit's subject; absent for a direct push. */
   readonly pr?: number;
+  /** The PR's page on the code host; absent when origin is not the code host's repo or the entry has no PR. */
+  readonly prUrl?: string;
+  /** Its PR, or for a direct push its commit, on the code host; GET /updates always sets it, empty when origin is not the code host's repo. */
+  readonly related?: readonly RelatedLink[];
 }
 
 export type UpdateState = "running" | "succeeded" | "failed" | "interrupted";
@@ -411,8 +452,6 @@ export interface UpdatesView {
   readonly installed: readonly ChangeEntry[];
   /** Commits an update brings that left no changelog entry (older ones, or direct pushes). */
   readonly unlisted: number;
-  /** Where the PR links point, e.g. `https://github.com/owner/repo`. */
-  readonly repoUrl?: string;
   /** Why the page cannot update this clone, when it cannot. */
   readonly blocked?: string;
   readonly update?: UpdateStatus;
@@ -475,4 +514,9 @@ export interface SessionScreen {
   readonly screen: string;
   readonly ansi: boolean;
   readonly at: string;
+}
+
+/** A setting's value as the Settings page sends it: null as "null", text as it is, anything else as JSON. */
+export function sentValue(value: unknown): string {
+  return value === null ? "null" : typeof value === "string" ? value : JSON.stringify(value);
 }

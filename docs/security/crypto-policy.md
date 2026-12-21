@@ -8,7 +8,11 @@ Dependencies' own cryptography is out of this policy's reach: klyro-sh/klyro#151
 
 ### Key exchange
 
-Every network hop Klyro controls or configures negotiates the hybrid post-quantum group X25519MLKEM768 (ML-KEM-768 with X25519). **This is a target, not yet proved**: klyro-sh/klyro#176 checks it on the wire. Until then the hops are the local portal (loopback HTTP, no key exchange) and the remote portal, whose TLS is `tailscale serve`'s.
+Every network hop Klyro controls or configures negotiates the hybrid post-quantum group X25519MLKEM768 (ML-KEM-768 with X25519). Klyro terminates no TLS itself: the local portal is plain HTTP on loopback, and the remote portal's HTTPS ends in `tailscale serve`. What is proved, and how:
+
+- **Klyro's own TLS client.** Node 26's default (`tls.DEFAULT_ECDH_CURVE` is `auto`, on OpenSSL 3.5 or newer) negotiates X25519MLKEM768, and Klyro's code never narrows it. [`test/key-exchange.test.ts`](../../test/key-exchange.test.ts) runs a handshake in memory and reads the group; [`test/crypto-policy.test.ts`](../../test/crypto-policy.test.ts) refuses any file under `src/` or `web/src/` that sets `ecdhCurve` or assigns `DEFAULT_ECDH_CURVE`.
+- **The remote portal.** `klyro doctor` (and the Health page) has a `key exchange` check: it connects to the portal's ts.net endpoint with [`src/remote/key-exchange.ts`](../../src/remote/key-exchange.ts), as Node's default client, and warns when the group is not X25519MLKEM768. It shows what Node's client negotiated, not what each browser chose.
+- **GitHub.** Klyro's calls to GitHub offer the same default; GitHub chooses its own group.
 
 ### Symmetric keys, MACs and hashes
 
@@ -49,6 +53,8 @@ Every stored key and credential records its algorithm and has a way to rotate it
 | Local passkey | `passkey.json` | Only inside the stored COSE public key (its `alg`, key 3) | Replaced on the Settings page, signed by the current passkey; or removed with `klyro passkey remove` and registered again |
 | Remote passkeys | `remote-keys.json` | Only inside each stored COSE public key | `klyro remote keys remove <id>`, then enroll the device again |
 | Enrollment code | `remote-enroll.json` | Explicitly: the file holds a SHA-256 hash (`hash`), never the code | One use, 10 minutes, five tries; `klyro remote enroll` replaces it |
+| Sign-in sessions | `identity/sessions.json` | Explicitly: each session holds the SHA-256 of its token (`hash`), never the token | Signing out ends one session; `klyro identity reset` ends them all. A session ends 12 hours idle or 7 days after sign-in |
+| Sign-in code | `identity/enroll.json` | Explicitly: the file holds a SHA-256 hash (`hash`), never the code | One use, 10 minutes, five tries; `klyro identity code` and `klyro identity reset` replace it |
 
 Recording the passkey algorithm as its own field changes the stored formats; klyro-sh/klyro#179 adds it when signatures change.
 
@@ -60,6 +66,7 @@ Recording the passkey algorithm as its own field changes the stored formats; kly
 | WireGuard inside Tailscale | Curve25519 key exchange; Tailscale controls it. |
 | Release signing (Sigstore-style, klyro-sh/klyro#164) | That ecosystem has no post-quantum signing yet. |
 | GitHub's TLS and tokens | GitHub controls them. |
+| Claude Code's connections to Anthropic | Claude Code makes them in its own process; Klyro does not configure them. |
 
 ## Allowlist
 
@@ -67,11 +74,12 @@ One row per entry of [`src/crypto/inventory.ts`](../../src/crypto/inventory.ts),
 
 | Algorithm | Primitive | Used in | Quantum-safe |
 | --- | --- | --- | --- |
-| sha256 | hash | Decision digests, brief review hashes, cache keys, enrollment code hashes: `src/away.ts`, `src/decisions/model.ts`, `src/decisions/passkey.ts`, `src/decisions/remote-keys.ts`, `src/findings-promote.ts`, `src/github/search-cache.ts`, `src/pipeline/acceptance.ts`, `src/pipeline/clerk.ts`, `src/pipeline/overlaps.ts`, `src/pipeline/repo-trust.ts`, `src/pipeline/runner.ts`, `src/pipeline/trust.ts`, `src/pipeline/watchdog.ts`, `src/quality/scenario.ts`, `src/roles.ts`, `src/sessions/activity.ts`, `src/sessions/service.ts`, `src/tickets/brief.ts`, `src/tracks/service.ts` | yes |
-| CSPRNG | drbg | Passkey challenges, enrollment codes, record ids, temporary file names: `src/decisions/passkey.ts`, `src/decisions/remote-keys.ts`, `src/doctor.ts`, `src/findings.ts`, `src/friction.ts`, `src/fsutil.ts`, `src/memory.ts`, `src/roles.ts`, `src/sessions/tmux.ts` | yes |
-| timingSafeEqual | other | Comparing an enrollment code's hash: `src/decisions/remote-keys.ts` | yes |
+| sha256 | hash | Decision digests, brief review hashes, cache keys, enrollment code and sign-in token hashes: `src/away.ts`, `src/decisions/model.ts`, `src/decisions/passkey.ts`, `src/decisions/remote-keys.ts`, `src/findings-promote.ts`, `src/github/linked-cache.ts`, `src/github/search-cache.ts`, `src/identity/store.ts`, `src/pipeline/acceptance.ts`, `src/pipeline/clerk.ts`, `src/pipeline/held-findings.ts`, `src/pipeline/overlaps.ts`, `src/pipeline/repo-trust.ts`, `src/pipeline/runner.ts`, `src/pipeline/trust.ts`, `src/pipeline/watchdog.ts`, `src/quality/scenario.ts`, `src/runtimes/claude-code/plugin.ts`, `src/sessions/activity.ts`, `src/sessions/service.ts`, `src/tickets/brief.ts`, `src/tracks/service.ts` | yes |
+| CSPRNG | drbg | Passkey challenges, enrollment codes, sign-in tokens, record ids, temporary file names: `src/decisions/passkey.ts`, `src/decisions/remote-keys.ts`, `src/doctor.ts`, `src/findings.ts`, `src/friction.ts`, `src/fsutil.ts`, `src/identity/store.ts`, `src/memory.ts`, `src/runtimes/claude-code/plugin.ts`, `src/sessions/tmux.ts` | yes |
+| timingSafeEqual | other | Comparing an enrollment code's or a sign-in token's hash: `src/decisions/remote-keys.ts`, `src/identity/store.ts` | yes |
 | ML-DSA-44 | signature | Passkeys, verified only: `src/decisions/passkey.ts` | yes |
 | EdDSA | signature | Passkeys, verified only: `src/decisions/passkey.ts` | no |
 | ES256 | signature | Passkeys, verified only: `src/decisions/passkey.ts` | no |
 | RS256 | signature | Passkeys, verified only: `src/decisions/passkey.ts` | no |
 | RSA-SHA256 | signature | GitHub App JWT, signing only; GitHub sets the algorithm: `src/github/app.ts` | no |
+| X25519MLKEM768 | kem | Hybrid TLS key exchange, Node's default; doctor checks the remote portal negotiates it: `src/remote/key-exchange.ts` | yes |

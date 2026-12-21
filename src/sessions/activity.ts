@@ -1,10 +1,13 @@
 import { createHash } from "node:crypto";
-import { readdir, readFile, stat } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { z } from "zod";
 import { isNotFound, writeFileAtomic } from "../fsutil.js";
-import { lastEntryAt } from "../transcripts.js";
+import { DEFAULT_SCREEN_READER } from "../runtimes/default-screen.js";
+import type { ScreenReader } from "../runtimes/types.js";
 import type { ActivityJson } from "../web/shared.js";
+import { CLAUDE_NOTIFICATION_NEEDS } from "../runtimes/claude-code/hooks.js";
+import type { NotificationNeed } from "../runtimes/types.js";
 import { API_ERROR_WORDS, API_ERRORS, type ApiErrorWord } from "./api-errors.js";
 
 /**
@@ -42,6 +45,7 @@ const recordSchema = z.object({
   /** A `start`'s SessionStart source: startup, resume, clear or compact. Missing on records written before Klyro kept it. */
   source: z.string().optional(),
   message: z.string().optional(),
+  /** A notification's need (permission, input, idle, other); a record written before #258 holds Claude Code's type, read through notificationNeed. */
   notificationType: z.string().optional(),
   /** A worker's open question: when it was asked, carried on later records until a typed message answers it. */
   askedAt: z.iso.datetime().optional(),
@@ -52,6 +56,8 @@ const recordSchema = z.object({
   runAt: z.iso.datetime().optional(),
   /** When Klyro sends the carry-on prompt; missing when it sends none. */
   retryAt: z.iso.datetime().optional(),
+  /** A session-end's: whether the owner ended the session on purpose. Missing on records written before #258. */
+  endedByOwner: z.boolean().optional(),
 });
 export type ActivityRecord = z.infer<typeof recordSchema>;
 
@@ -66,10 +72,18 @@ export const RECORD_TOLERANCE_MS = 15_000;
 /** A retry that has not resumed the session this long after it was due is not coming: the session is stalled. */
 export const RETRY_GRACE_MS = 2 * 60_000;
 
-/** Notification types that mean a permission dialog waits for a choice. */
-const PERMISSION_TYPES: ReadonlySet<string> = new Set(["permission_prompt"]);
-/** Notification types that mean the session waits for typed input or an answer. */
-const INPUT_TYPES: ReadonlySet<string> = new Set(["elicitation_dialog", "elicitation_url_dialog", "agent_needs_input"]);
+const NOTIFICATION_NEEDS: ReadonlySet<string> = new Set<NotificationNeed>(["permission", "input", "idle", "other"]);
+
+/**
+ * A recorded notification type as a need: a need as it is, and a type a
+ * build before #258 wrote (Claude Code's own) through its mapping, so an old
+ * record reads the same. Anything else, and none, is `other`.
+ */
+export function notificationNeed(type: string | undefined): NotificationNeed {
+  if (type === undefined) return "other";
+  if (NOTIFICATION_NEEDS.has(type)) return type as NotificationNeed;
+  return (Object.hasOwn(CLAUDE_NOTIFICATION_NEEDS, type) ? CLAUDE_NOTIFICATION_NEEDS[type] : undefined) ?? "other";
+}
 
 export const ACTIVITY_STATES = [
   "working",
@@ -100,6 +114,8 @@ export interface SessionActivity {
     readonly runAt: number;
     /** A login, account or billing problem: no retry or message helps. */
     readonly ownerOnly: boolean;
+    /** The API error word, when the record has one. */
+    readonly error?: ApiErrorWord;
   };
 }
 
@@ -136,7 +152,13 @@ export interface ActivityInput {
   readonly event: ActivityEvent;
   readonly transcriptPath?: string;
   readonly message?: string;
-  readonly notificationType?: string;
+  /**
+   * A notification's need. Typed as a string so a type an older build wrote
+   * still records and reads; notificationNeed reads either.
+   */
+  readonly notificationType?: NotificationNeed | (string & {});
+  /** For a `session-end`: whether the owner ended the session on purpose. */
+  readonly endedByOwner?: boolean;
   /** For a `start`: the SessionStart source (startup, resume, clear or compact). */
   readonly source?: string;
   /** Set for a `stop-failure`; times as epoch milliseconds. */
@@ -178,7 +200,7 @@ export async function recordActivity(stateDir: string, session: string, input: A
     input.event === "notification" &&
     (previous.event === "stop-failure"
       ? !asksForSomething(input.notificationType)
-      : input.notificationType === "idle_prompt" && previous.event !== "start" && previous.event !== "prompt")
+      : notificationNeed(input.notificationType) === "idle" && previous.event !== "start" && previous.event !== "prompt")
   ) {
     record = { ...previous, ...path };
   } else if (input.event === "stop-failure" && input.failure !== undefined) {
@@ -201,6 +223,7 @@ export async function recordActivity(stateDir: string, session: string, input: A
       ...(input.message !== undefined && input.message !== "" ? { message: input.message.slice(0, 500) } : {}),
       ...(input.notificationType !== undefined ? { notificationType: input.notificationType } : {}),
       ...(input.source !== undefined ? { source: input.source } : {}),
+      ...(input.event === "session-end" && input.endedByOwner !== undefined ? { endedByOwner: input.endedByOwner } : {}),
       ...asking,
     };
   }
@@ -209,42 +232,20 @@ export async function recordActivity(stateDir: string, session: string, input: A
 }
 
 function asksForSomething(notificationType: string | undefined): boolean {
-  return notificationType !== undefined && (PERMISSION_TYPES.has(notificationType) || INPUT_TYPES.has(notificationType));
+  const need = notificationNeed(notificationType);
+  return need === "permission" || need === "input";
 }
 
 /**
- * When the session last did work in a transcript: its own, or one of its
- * subagents' (`<project>/<session id>/subagents/*.jsonl`, written while a Task
- * runs), each from `lastEntryAt`. Undefined when none can be read.
- */
-export async function transcriptWrittenAt(path: string | undefined): Promise<number | undefined> {
-  if (path === undefined) return undefined;
-  let best = await lastEntryAt(path);
-  const subagents = join(dirname(path), basename(path, ".jsonl"), "subagents");
-  const files = await readdir(subagents).catch((): string[] => []);
-  for (const file of files) {
-    if (!file.endsWith(".jsonl")) continue;
-    const full = join(subagents, file);
-    if (best !== undefined) {
-      // lastEntryAt is never later than the file's mtime, so a file not modified since cannot win.
-      const info = await stat(full).catch(() => undefined);
-      if (info === undefined || info.mtimeMs <= best) continue;
-    }
-    const at = await lastEntryAt(full);
-    if (at !== undefined && (best === undefined || at > best)) best = at;
-  }
-  return best;
-}
-
-/**
- * The screen with what changes while nothing happens taken out: the status
- * line ("esc to interrupt", its elapsed time and token count), digits and
+ * The screen with what changes while nothing happens taken out: the
+ * runtime's status line (`isStatusLine`; Claude Code's "esc to interrupt",
+ * its elapsed time and token count), digits and
  * spinner glyphs. What is left changes when the session prints something.
  */
-export function screenDigest(screen: string): string {
+export function screenDigest(screen: string, isStatusLine: (line: string) => boolean = DEFAULT_SCREEN_READER.statusLine): string {
   const kept = screen
     .split("\n")
-    .filter((line) => !/esc to interrupt/i.test(line))
+    .filter((line) => !isStatusLine(line))
     .map((line) => line.replace(/[^A-Za-z\s.,:;/_()[\]'"`-]/g, "").replace(/\s+/g, " ").trim())
     .filter((line) => line !== "")
     .join("\n");
@@ -258,9 +259,9 @@ const screenSchema = z.object({ digest: z.string(), changedAt: z.number().option
  * When the session's screen last changed, as far as Klyro saw: each look keeps
  * a digest of it. Undefined on the first look, which proves nothing yet.
  */
-export async function screenChangedAt(stateDir: string, session: string, screen: string, now: number): Promise<number | undefined> {
+export async function screenChangedAt(stateDir: string, session: string, screen: string, now: number, reader?: Pick<ScreenReader, "statusLine">): Promise<number | undefined> {
   const file = join(sessionDir(stateDir, session), "screen.json");
-  const digest = screenDigest(screen);
+  const digest = screenDigest(screen, reader?.statusLine);
   let kept: z.infer<typeof screenSchema> | undefined;
   try {
     const parsed = screenSchema.safeParse(JSON.parse(await readFile(file, "utf8")));
@@ -274,35 +275,11 @@ export async function screenChangedAt(stateDir: string, session: string, screen:
   return changedAt;
 }
 
-/**
- * The option numbers of the Claude Code menu at the bottom of a screen: the
- * last run of numbered lines in it that holds the `❯` cursor. A numbered list
- * in the session's own text has no cursor, so it never counts.
- */
-export function menuOptions(screen: string): number[] {
-  const lines = screen.trimEnd().split("\n").slice(-25);
-  let block: Array<{ n: number; cursor: boolean }> = [];
-  let last: typeof block = [];
-  for (const line of lines) {
-    const match = /^\s*(❯)?\s*(\d)\.\s/.exec(line);
-    if (match !== null) {
-      block.push({ n: Number(match[2]), cursor: match[1] !== undefined });
-      continue;
-    }
-    // A wrapped option's second line keeps the block going.
-    if (block.length > 0 && /^\s{3,}\S/.test(line)) continue;
-    if (block.some((b) => b.cursor)) last = block;
-    block = [];
-  }
-  if (block.some((b) => b.cursor)) last = block;
-  return last.map((b) => b.n);
-}
-
 export interface DeriveInput {
   /** What tmux and the screen say: running, needs-trust, needs-attention (a menu), exited or gone. */
   readonly tmux: "running" | "needs-trust" | "needs-attention" | "exited" | "gone";
   readonly record?: ActivityRecord;
-  /** When the transcript last recorded work, from transcriptWrittenAt. */
+  /** When the transcript last recorded work, from the runtime's `TranscriptSource.lastWorkAt`. */
   readonly transcriptAt?: number;
   /** When the screen last changed, from screenChangedAt; it keeps a session that prints from going quiet. */
   readonly screenChangedAt?: number;
@@ -338,12 +315,12 @@ export function deriveActivity(input: DeriveInput): SessionActivity {
   if (current && record !== undefined && recordAt !== undefined) {
     switch (record.event) {
       case "notification": {
-        const type = record.notificationType ?? "";
+        const need = notificationNeed(record.notificationType);
         // A permission prompt counts only while the screen shows its menu (handled above):
         // with no menu it was answered, and the tool it allowed may run a long time.
-        if (PERMISSION_TYPES.has(type)) break;
-        if (INPUT_TYPES.has(type)) return { state: "waiting-input", since: recordAt, ...detail };
-        if (type === "idle_prompt") return { state: "idle", since: Math.min(lastWrite, recordAt) };
+        if (need === "permission") break;
+        if (need === "input") return { state: "waiting-input", since: recordAt, ...detail };
+        if (need === "idle") return { state: "idle", since: Math.min(lastWrite, recordAt) };
         break;
       }
       case "ask":
@@ -358,6 +335,7 @@ export function deriveActivity(input: DeriveInput): SessionActivity {
           retries: record.retries ?? 0,
           runAt: record.runAt !== undefined ? Date.parse(record.runAt) : recordAt,
           ownerOnly: record.error !== undefined && API_ERRORS[record.error].group === "owner",
+          ...(record.error !== undefined ? { error: record.error } : {}),
         };
         const retrying = record.retryAt !== undefined && now < Date.parse(record.retryAt) + RETRY_GRACE_MS;
         return { state: retrying ? "retrying" : "stalled", since: recordAt, ...detail, failure };

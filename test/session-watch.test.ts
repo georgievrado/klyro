@@ -11,24 +11,25 @@ import {
   type ActivityRecord,
   activityFile,
   deriveActivity,
-  menuOptions,
   QUIET_MS,
   RECORD_TOLERANCE_MS,
   readActivity,
   recordActivity,
   screenChangedAt,
   screenDigest,
-  transcriptWrittenAt,
 } from "../src/sessions/activity.js";
+import { menuOptions } from "../src/runtimes/claude-code/screen.js";
 import { SessionRegistry } from "../src/sessions/registry.js";
 import { SessionService } from "../src/sessions/service.js";
 import type { TmuxSession } from "../src/sessions/tmux.js";
-import { parseIssueRef } from "../src/tickets/ref.js";
 import { parseTicketRef } from "../src/refs.js";
 import { TrackRegistry } from "../src/tracks/registry.js";
-import { lastEntryAt, TRANSCRIPT_SCAN_BYTES, type TranscriptFileSystem } from "../src/transcripts.js";
+import { claudeTranscripts, lastEntryAt, TRANSCRIPT_SCAN_BYTES, type TranscriptFileSystem } from "../src/runtimes/claude-code/transcripts.js";
 import { activityText, duration } from "../src/web/shared.js";
 import { FakeClock, fakeRunner, tempDir, tempPaths } from "./helpers.js";
+
+/** The Claude source's `lastWorkAt`: the session's own transcript and its helpers'. */
+const transcriptWrittenAt = (path: string) => claudeTranscripts({}, "/home/owner").lastWorkAt(path);
 
 const T0 = Date.parse("2026-12-10T12:00:00Z");
 const MIN = 60_000;
@@ -506,7 +507,7 @@ describe("activity hooks", () => {
       at: new Date(T0).toISOString(),
       transcriptPath: "/p/u.jsonl",
       message: "Claude needs your permission to use Bash",
-      notificationType: "permission_prompt",
+      notificationType: "permission",
     });
     expect(await k.run(["hook", "stop"], input({ stop_hook_active: false }))).toBe("");
     expect((await readActivity(k.paths.stateDir, "klyro-worker-a"))?.event).toBe("stop");
@@ -535,8 +536,8 @@ describe("activity hooks", () => {
 
   it("records nothing outside a Klyro session, and only for the activity hooks", async () => {
     const dir = await tempDir();
-    await runActivityHook("stop", {}, "{}", dir, T0);
-    await runActivityHook("guard-bash", { KLYRO_SESSION: "s" }, "{}", dir, T0);
+    await runActivityHook("stop", {}, "{}", dir, new FakeClock(T0));
+    await runActivityHook("guard-bash", { KLYRO_SESSION: "s" }, "{}", dir, new FakeClock(T0));
     expect(await readActivity(dir, "s")).toBeUndefined();
     expect([...ACTIVITY_HOOKS].sort()).toEqual(["notification", "session-end", "stop"]);
   });
@@ -689,7 +690,7 @@ describe("session service", () => {
       stateDir,
       clock: new FakeClock(T0),
     });
-    const view = await svc.startWorker(parseIssueRef("o/r#2"), { track: parseIssueRef("o/r#1") });
+    const view = await svc.startWorker(parseTicketRef("o/r#2"), { track: parseTicketRef("o/r#1") });
     expect(view.record.track).toBe("o/r#1");
     expect(started[0]?.KLYRO_TRACK).toBe("o/r#1");
     expect(JSON.parse(await readFile(join(stateDir, "sessions.json"), "utf8")).sessions[0].track).toBe("o/r#1");

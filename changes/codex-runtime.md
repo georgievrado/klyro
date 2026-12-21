@@ -1,4 +1,4 @@
 ---
 type: feature
 ---
-Choose Codex CLI for new manager, worker and triage sessions with sessions.runtime. Claude Code remains the default. Codex uses workspace-write, asks for command approvals and requires owner review of its hooks.
+Configure Codex CLI for isolated one-shot decisions. Doctor checks the executable and login. Interactive roles stay blocked until Klyro can enforce their full policy. Claude Code remains the default.

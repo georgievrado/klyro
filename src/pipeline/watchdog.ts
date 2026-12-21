@@ -3,14 +3,23 @@ import type { z } from "zod";
 import type { Clock } from "../clock.js";
 import { configSchema, type KlyroConfig } from "../config.js";
 import type { Inbox } from "../decisions/inbox.js";
-import { MAX_FACT, type postSchema } from "../decisions/model.js";
+import { isClerkFindingQuestion, MAX_FACT, type postSchema } from "../decisions/model.js";
 import { DecisionNotFoundError } from "../decisions/store.js";
 import type { EventBus, NewEvent } from "../events/bus.js";
+import { LockTimeoutError } from "../lock.js";
 import type { SessionActivity } from "../sessions/activity.js";
-import { plainScreen, promptBox, screenRows, undimmedRows, withoutPromptMark } from "../sessions/screen-redact.js";
-import type { SessionService, SessionState, SessionView } from "../sessions/service.js";
+import { API_ERRORS, type ApiErrorWord } from "../sessions/api-errors.js";
+import { restartPrompt, RETRY_WAITS_MS } from "../sessions/failures.js";
+import type { Role } from "../sessions/registry.js";
+import type { SessionRestore } from "../sessions/restore.js";
+import { DEFAULT_SCREEN_READER } from "../runtimes/index.js";
+import type { RuntimeScreen, ScreenReader } from "../runtimes/types.js";
+import { plainScreen, screenRows } from "../sessions/screen-redact.js";
+import type { ResumeOutcome, SessionService, SessionState, SessionView } from "../sessions/service.js";
 import { cut, safeText } from "../text.js";
 import { parseTicketRef } from "../refs.js";
+import { errorReason } from "./errors.js";
+import { findingHeadTag, parseFindingQuestionId } from "./held-findings.js";
 import type { ClerkState, StallCause, StallEntry, StallFix } from "./state.js";
 
 /**
@@ -21,7 +30,9 @@ import type { ClerkState, StallCause, StallEntry, StallFix } from "./state.js";
  * track, and records a health issue for what it cannot name. For a worker idle
  * on a review that asks for changes it sends one fixed message, within caps and
  * a stop rule, and it tells the manager of that cause and of a worker's unsent
- * line with a `stall` event. Each message, report and raise goes to the fix log
+ * line with a `stall` event. A worker stalled on a retried API error after its
+ * automatic retries is restarted once with its conversation, within the same
+ * caps. Each message, restart, report and raise goes to the fix log
  * (`stallFixes`).
  */
 
@@ -50,14 +61,16 @@ export interface StallInput {
   readonly ticket?: StallTicket | undefined;
   /** A manager's events after its cursor that are at least `MANAGER_EVENT_GRACE_MS` old. */
   readonly waiting: number;
+  /** The session's runtime's screen reader; unset, Claude Code's (`DEFAULT_SCREEN_READER`). */
+  readonly reader?: ScreenReader;
 }
 
-/** Claude Code's permission dialog. */
-const PERMISSION_PROMPT = /Do you want to (proceed|make this edit|create|allow)|needs your permission/i;
-const USAGE_LIMIT = /usage limit reached|you've hit your (usage )?limit|limit will reset at/i;
 const GH_LOGIN = /gh auth login|HTTP 401: Bad credentials|No GitHub token: set GITHUB_TOKEN/;
 /** Klyro's own refusal of an answer that must be signed (src/web/server.ts). */
 const PASSKEY = /needs your passkey/;
+
+/** Claude Code's, for a session whose runtime the caller does not name. */
+const DEFAULT_STALL_SCREEN: RuntimeScreen = { reader: DEFAULT_SCREEN_READER, runtimeName: "Claude Code" };
 
 /**
  * How long an event past a manager's cursor stands before the manager counts
@@ -66,31 +79,21 @@ const PASSKEY = /needs your passkey/;
  */
 export const MANAGER_EVENT_GRACE_MS = 5 * 60_000;
 
+/**
+ * Whether a fix log entry is a compaction. A compaction reuses the existing
+ * `unclassified` cause and `message` action, so `clerk.json`'s strict schema
+ * does not change; only the watchdog's compaction writes that pair.
+ */
+export function isCompaction(fix: Pick<StallFix, "cause" | "action">): boolean {
+  return fix.cause === "unclassified" && fix.action === "message";
+}
+
 function bottom(screen: string | undefined, n: number): string {
   return screen === undefined ? "" : screenRows(plainScreen(screen)).slice(-n).join("\n");
 }
 
 function lastNonBlank(screen: string | undefined, n: number): string {
   return screen === undefined ? "" : screenRows(plainScreen(screen)).filter((l) => l.trim() !== "").slice(-n).join("\n");
-}
-
-/**
- * The text typed and not sent in the input box, or undefined for an empty
- * box, Claude Code's placeholder, dim suggestion text or a menu option. Used
- * only to decide: it is never stored, shown or sent.
- */
-export function typedPromptText(screen: string): string | undefined {
-  const box = promptBox(screen);
-  if (box === undefined) return undefined;
-  const rows = undimmedRows(screen).slice(box.top + 1, box.bottom);
-  const first = withoutPromptMark((rows[0] ?? "").trimStart());
-  const text = [first, ...rows.slice(1)]
-    .map((l) => l.trim())
-    .filter((l) => l !== "")
-    .join(" ")
-    .trim();
-  if (text === "" || text.startsWith('Try "') || /^[0-9]\. /.test(text)) return undefined;
-  return text;
 }
 
 /** Whether the session should be working now: a worker on its ticket, or a manager with events to handle. */
@@ -111,32 +114,33 @@ function shouldWork(input: Omit<StallInput, "screen">): boolean {
 export function classifyStall(input: StallInput): Stall | undefined {
   if (!shouldWork(input)) return undefined;
   const { role, activity, screen, ticket } = input;
+  const reader = input.reader ?? DEFAULT_SCREEN_READER;
   const state = activity.state;
   if (state === "needs-trust") return { cause: "folder-trust", ownerOnly: true };
-  if (state === "waiting-permission" && (PERMISSION_PROMPT.test(bottom(screen, 25)) || /permission/i.test(activity.detail ?? ""))) {
+  if (state === "waiting-permission" && (reader.permissionPrompt(bottom(screen, 25)) || /permission/i.test(activity.detail ?? ""))) {
     return { cause: "permission-prompt", ownerOnly: true };
   }
   if (state === "waiting-permission" || state === "waiting-input") return { cause: "menu", ownerOnly: false };
   if (state === "stalled" && activity.failure?.ownerOnly === true) return { cause: "owner-error", ownerOnly: true };
   const tail = lastNonBlank(screen, 15);
-  if ((state === "stalled" || state === "idle") && USAGE_LIMIT.test(tail)) return { cause: "usage-limit", ownerOnly: true };
+  if ((state === "stalled" || state === "idle") && reader.usageLimit(tail)) return { cause: "usage-limit", ownerOnly: true };
   if (state === "stalled") return { cause: "api-error", ownerOnly: false };
   if (state === "idle") {
     if (GH_LOGIN.test(tail)) return { cause: "gh-login", ownerOnly: true };
     if (PASSKEY.test(tail)) return { cause: "passkey", ownerOnly: true };
-    if (screen !== undefined && typedPromptText(screen) !== undefined) return { cause: "unsent-prompt", ownerOnly: role === "manager" };
+    if (screen !== undefined && reader.typedText(screen) !== undefined) return { cause: "unsent-prompt", ownerOnly: role === "manager" };
     if (role === "worker" && ticket?.status === "review" && ticket.pull?.changesRequested === true) return { cause: "review-finding", ownerOnly: false };
   }
   return { cause: "unclassified", ownerOnly: false };
 }
 
-/** The owner's "Needs you" text for a cause only they can clear; fixed words, no screen text. */
-function needsYouText(cause: StallCause, session: string, minutes: number): string | undefined {
+/** The owner's "Needs you" text for a cause only they can clear; fixed words and the runtime's name, no screen text. */
+export function needsYouText(cause: StallCause, session: string, minutes: number, runtimeName: string): string | undefined {
   switch (cause) {
     case "permission-prompt":
-      return `${session} has waited ${minutes} min on a Claude Code permission prompt that only you can allow or refuse; open its terminal and answer it`;
+      return `${session} has waited ${minutes} min on a ${runtimeName} permission prompt that only you can allow or refuse; open its terminal and answer it`;
     case "usage-limit":
-      return `${session} stopped at the Claude usage limit, first seen ${minutes} min ago; once it resets, open its terminal and tell it to carry on`;
+      return `${session} stopped at the ${runtimeName} usage limit, first seen ${minutes} min ago; once it resets, open its terminal and tell it to carry on`;
     case "gh-login":
       return `${session} needs a GitHub login; run gh auth login in a terminal, then open its terminal and tell it to carry on`;
     case "passkey":
@@ -158,6 +162,16 @@ export function stallLine(entry: StallEntry, now: number): string {
   const minutes = Math.floor((now - entry.since) / 60_000);
   const cause = entry.cause === "unclassified" ? "no known cause" : entry.cause;
   return `${safeText(entry.session ?? "")}: ${role} on ${safeText(entry.ticket ?? entry.track)}, stalled ${minutes} min, ${cause}`;
+}
+
+/** The owner's "Needs you" text once restarts did not get a worker past an API error. */
+function restartedText(session: string, what: string, n: number): string {
+  return `${session} stalled on ${what} after its automatic retries, and Klyro has restarted it ${n} time(s) in the last 7 days; open its terminal to look, then tell it what to do next`;
+}
+
+/** The owner's "Needs you" text when Klyro could not restart a worker stalled on an API error. */
+function couldNotRestartText(session: string, what: string): string {
+  return `${session} stalled on ${what} after its automatic retries, and Klyro could not restart it; open its terminal to look, then tell it what to do next`;
 }
 
 /** The owner's "Needs you" text once automatic messages did not clear a review-finding. */
@@ -184,12 +198,16 @@ export interface WatchedTrack {
 }
 
 export interface WatchdogDeps {
-  readonly sessions: Pick<SessionService, "readScreen" | "send">;
+  readonly sessions: Pick<SessionService, "readScreen" | "send" | "restart" | "compact">;
+  /** Builds a worker's restart command; without it, no worker is restarted. */
+  readonly restorer?: Pick<SessionRestore, "resumeStart">;
   readonly events: Pick<EventBus, "read" | "cursor" | "append">;
-  readonly inbox?: Pick<Inbox, "post" | "store">;
+  readonly inbox?: Pick<Inbox, "post" | "store" | "viewOf">;
   readonly clock: Clock;
   readonly dryRun?: boolean;
   readonly watchdog?: KlyroConfig["watchdog"];
+  /** A role's runtime's screen reader and display name; unset, Claude Code's. */
+  readonly screens?: (role: Role) => RuntimeScreen;
 }
 
 export interface WatchdogReport {
@@ -233,8 +251,10 @@ export async function watchStalls(
   sessions: readonly SessionView[],
   tracks: readonly WatchedTrack[],
   facts: ReadonlyMap<string, TrackFacts>,
+  /** Workers the clerk's session watch sent a carry-on line or a nudge this run: no review-finding message for them this run. */
+  told: ReadonlySet<string> = new Set(),
 ): Promise<void> {
-  await new Watchdog(deps, state, report, sessions, tracks, facts).run();
+  await new Watchdog(deps, state, report, sessions, tracks, facts, told).run();
 }
 
 class Watchdog {
@@ -248,6 +268,7 @@ class Watchdog {
     private readonly sessions: readonly SessionView[],
     private readonly tracks: readonly WatchedTrack[],
     private readonly facts: ReadonlyMap<string, TrackFacts>,
+    private readonly told: ReadonlySet<string>,
   ) {
     this.settings = deps.watchdog ?? configSchema.shape.watchdog.parse(undefined);
     this.thresholdMs = this.settings.thresholdMinutes * 60_000;
@@ -259,6 +280,11 @@ class Watchdog {
 
   private get dry(): boolean {
     return this.deps.dryRun === true;
+  }
+
+  /** A role's runtime's screen reader and display name. */
+  private screenFor(role: Role): RuntimeScreen {
+    return this.deps.screens?.(role) ?? DEFAULT_STALL_SCREEN;
   }
 
   private act(line: string): void {
@@ -280,6 +306,29 @@ class Watchdog {
     for (const [key, entry] of Object.entries(this.state.watchdog)) {
       if (key.startsWith("track:") && this.track(entry.track) === undefined) await this.drop(key, entry, `${entry.track} is no longer registered`);
     }
+  }
+
+  /**
+   * Whether a held-finding question for the PR's current head waits: open, or
+   * answered with a signature and not yet acted on. An unsigned answer does
+   * not count. A failed read counts as none.
+   */
+  private async heldFindingWaits(session: string, pull: StallPull): Promise<boolean> {
+    const inbox = this.deps.inbox;
+    if (inbox === undefined) return false;
+    const tag = findingHeadTag(pull.pr, pull.head);
+    try {
+      for (const decision of await inbox.store.list({ pr: pull.pr })) {
+        if (!isClerkFindingQuestion(decision) || parseFindingQuestionId(decision.posted.id)?.headTag !== tag) continue;
+        if (decision.status === "open") return true;
+        if (decision.status !== "answered" || decision.acted !== undefined) continue;
+        const view = await inbox.viewOf(decision);
+        if (view.settled && view.signature.state === "signed") return true;
+      }
+    } catch (error) {
+      this.report.notes.push(`${session}: held-finding questions could not be read (${errorReason(error)})`);
+    }
+    return false;
   }
 
   /** Classifies one session, keeps its entry and acts once the threshold passed. Adds its key to `kept` while it has one. */
@@ -308,8 +357,11 @@ class Watchdog {
     if (!shouldWork(input)) return;
     // Read only for a session that should be working and is not.
     const screen = await this.deps.sessions.readScreen(record.name, { styles: true });
-    const stall = classifyStall({ ...input, screen });
+    const { reader, runtimeName } = this.screenFor(role);
+    const stall = classifyStall({ ...input, screen, reader });
     if (stall === undefined) return;
+    // The owner is asked about a held finding on this head: the worker waits on that answer, not on a message.
+    if (stall.cause === "review-finding" && ticket?.pull !== undefined && (await this.heldFindingWaits(record.name, ticket.pull))) return;
     kept.add(key);
     const head = stall.cause === "api-error" ? (activity.failure !== undefined ? String(activity.failure.runAt) : undefined) : ticket?.pull?.head;
     let entry = this.state.watchdog[key];
@@ -335,18 +387,28 @@ class Watchdog {
     if (this.now - entry.since < this.thresholdMs) return;
     // The Now page already shows such a manager at once.
     if (role === "manager" && MANAGER_SHOWN.has(activity.state)) return;
-    const text = stall.ownerOnly ? needsYouText(stall.cause, record.name, Math.floor((this.now - entry.since) / 60_000)) : undefined;
+    const text = stall.ownerOnly ? needsYouText(stall.cause, record.name, Math.floor((this.now - entry.since) / 60_000), runtimeName) : undefined;
     if (text !== undefined) return this.raise(entry, session, activity, text);
     if (role === "worker" && stall.cause === "review-finding" && ticket?.pull !== undefined) {
+      // The clerk typed a carry-on line or a nudge into it this run: no message and no report until the next run.
+      if (this.told.has(record.name)) return;
       // The message goes first, so the event can say whether it went out.
       const sent = await this.fixReviewFinding(entry, session, activity, ticket.pull);
       entry.fixes = this.pendingMessages(record.name).length;
       await this.reportStall(entry, record.name, ticket.pull, sent);
       return;
     }
+    if (role === "worker" && stall.cause === "api-error" && head !== undefined) {
+      await this.fixApiError(entry, session, activity, head);
+      return;
+    }
     if (role === "worker" && stall.cause === "unsent-prompt") {
       await this.reportStall(entry, record.name, undefined, false);
       return;
+    }
+    // The same tail `classifyStall` reads, computed only for an idle worker's unclassified stall.
+    if (role === "worker" && stall.cause === "unclassified" && activity.state === "idle" && reader.compactAsk(lastNonBlank(screen, 15))) {
+      if (await this.compactWorker(entry, record.name, activity)) return;
     }
     if (stall.cause === "unclassified" && entry.health === undefined) {
       entry.health = { at: this.now, state: activity.state };
@@ -380,30 +442,80 @@ class Watchdog {
   }
 
   /**
-   * Settles each review-finding message and raise still open: `ended` once
-   * its session is gone, `cleared` once its ticket is closed, out of review or
-   * no longer has changes requested. A ticket the clerk never read, or one in
-   * review whose PR this run could not read, leaves it as it is. A dry run
-   * changes nothing.
+   * Settles each open fix log entry. A review-finding message or raise:
+   * `ended` once its session is gone, `cleared` once its ticket is closed,
+   * out of review or no longer has changes requested; a ticket the clerk never
+   * read, or one in review whose PR this run could not read, leaves it as it
+   * is. An api-error restart or raise: `ended` once its session is gone,
+   * `cleared` once the session is past that run of failures; a session with no
+   * activity leaves it as it is. A dry run changes nothing.
    */
   private clearFixes(): void {
     if (this.dry) return;
     for (const fix of this.state.stallFixes) {
-      if (fix.cause !== "review-finding" || (fix.outcome !== "pending" && fix.outcome !== "raised")) continue;
-      const live = this.sessions.some((s) => s.record.name.toLowerCase() === fix.session.toLowerCase() && LIVE.has(s.state));
+      if (fix.outcome !== "pending" && fix.outcome !== "raised") continue;
+      const session = this.sessions.find((s) => s.record.name.toLowerCase() === fix.session.toLowerCase() && LIVE.has(s.state));
       let outcome: StallFix["outcome"] | undefined;
-      if (!live) outcome = "ended";
-      else {
-        const ticket = fix.ticket === undefined ? undefined : this.state.tickets[fix.ticket.toLowerCase()];
-        // A ticket in review whose PR this run could not read has no `pull`: nothing is known, so nothing changes.
-        const unread = ticket !== undefined && !ticket.closed && ticket.status === "review" && ticket.pull === undefined;
-        if (ticket !== undefined && !unread && (ticket.closed || ticket.status !== "review" || ticket.pull?.changesRequested !== true)) outcome = "cleared";
+      if (fix.cause === "review-finding") {
+        if (session === undefined) outcome = "ended";
+        else {
+          const ticket = fix.ticket === undefined ? undefined : this.state.tickets[fix.ticket.toLowerCase()];
+          // A ticket in review whose PR this run could not read has no `pull`: nothing is known, so nothing changes.
+          const unread = ticket !== undefined && !ticket.closed && ticket.status === "review" && ticket.pull === undefined;
+          if (ticket !== undefined && !unread && (ticket.closed || ticket.status !== "review" || ticket.pull?.changesRequested !== true)) outcome = "cleared";
+        }
+      } else if (isCompaction(fix) && fix.outcome === "pending") {
+        // A compaction: settled once its idle spell is over.
+        if (session === undefined) outcome = "ended";
+        else if (session.activity !== undefined && String(session.activity.since) !== fix.head) outcome = "cleared";
+      } else if (fix.cause === "api-error" && ((fix.action === "restart" && fix.outcome === "pending") || (fix.action === "raise" && fix.outcome === "raised"))) {
+        if (session === undefined) outcome = "ended";
+        else if (session.activity !== undefined) {
+          const failure = session.activity.failure;
+          if (failure === undefined || String(failure.runAt) !== fix.head) outcome = "cleared";
+        }
       }
       if (outcome !== undefined) {
         fix.outcome = outcome;
         fix.outcomeAt = this.now;
       }
     }
+  }
+
+  /**
+   * An idle worker past the threshold whose screen asks for a compaction: one
+   * `/compact` per idle spell (its activity's `since`), with `autoFix` on and
+   * within the hourly cap it shares with messages and restarts. Returns
+   * whether it was typed (or would be, in a dry run).
+   */
+  private async compactWorker(entry: StallEntry, name: string, activity: SessionActivity): Promise<boolean> {
+    if (!this.settings.autoFix) return false;
+    const spell = String(activity.since);
+    const own = this.state.stallFixes.filter((f) => f.session.toLowerCase() === name.toLowerCase());
+    if (own.some((f) => isCompaction(f) && f.head === spell)) return false;
+    const lastHour = own.filter((f) => (f.action === "message" || f.action === "restart") && f.at > this.now - 60 * 60_000);
+    if (lastHour.length >= this.settings.capPerHour) return false;
+    if (this.dry) {
+      this.act(`compact ${name}`);
+      return true;
+    }
+    try {
+      await this.deps.sessions.compact(name);
+    } catch (error) {
+      this.report.notes.push(`${name}: not compacted (${(error as Error).message})`);
+      return false;
+    }
+    this.log({
+      ...this.fixFields(entry, name, undefined),
+      head: spell,
+      cause: "unclassified",
+      action: "message",
+      what: `typed /compact into ${name}`,
+      outcome: "pending",
+    });
+    entry.lastFixAt = this.now;
+    this.act(`compact ${name}`);
+    return true;
   }
 
   /** The fix log entries of one session and cause. */
@@ -470,7 +582,7 @@ class Watchdog {
     if (lastHour.length >= this.settings.capPerHour) return false;
     // Someone may have typed since the classification: the message would send their line with it.
     const screen = await this.deps.sessions.readScreen(name, { styles: true });
-    if (screen === undefined || typedPromptText(screen) !== undefined) {
+    if (screen === undefined || this.screenFor(session.record.role).reader.typedText(screen) !== undefined) {
       this.report.notes.push(`${name}: its screen could not be read or shows a typed line; no message sent`);
       return false;
     }
@@ -496,6 +608,166 @@ class Watchdog {
     }
     this.act(`send ${name} a message to settle the review findings on ${pull.pr}`);
     return true;
+  }
+
+  /**
+   * A worker stalled past the threshold on an API error: once its hook's
+   * automatic retries of a retried error are spent, it is restarted once per
+   * run of failures with its conversation, within the hourly cap, until
+   * `stopAfter` restarts; then, or when the restart did not get it past that
+   * run, or when Klyro could not restart it, it is raised to the owner.
+   * `head` is the run of failures' start, as the entry keeps it.
+   */
+  private async fixApiError(entry: StallEntry, session: SessionView, activity: SessionActivity, head: string): Promise<void> {
+    const name = session.record.name;
+    const failure = activity.failure;
+    const what = API_ERRORS[failure?.error ?? "unknown"].what;
+    const fixes = this.fixesOf(name, "api-error");
+    const raised = fixes.findLast((f) => f.action === "raise" && f.outcome === "raised");
+    if (raised !== undefined) {
+      const text = raised.count !== undefined ? restartedText(name, what, raised.count) : couldNotRestartText(name, what);
+      this.raise(entry, session, activity, text, null);
+      return;
+    }
+    const error = failure?.error;
+    if (failure === undefined || error === undefined || API_ERRORS[error].group !== "retried" || failure.retries < RETRY_WAITS_MS.length) return;
+    const restarts = fixes.filter((f) => f.action === "restart");
+    // The restart did not get it past this run of failures.
+    const same = restarts.findLast((f) => f.head === head);
+    if (same !== undefined) {
+      if (!this.dry) {
+        same.outcome = "not-cleared";
+        same.outcomeAt = this.now;
+      }
+      this.raiseApiError(entry, session, activity, head, what, restarts.length);
+      return;
+    }
+    if (restarts.length >= this.settings.stopAfter) {
+      this.raiseApiError(entry, session, activity, head, what, restarts.length);
+      return;
+    }
+    const restorer = this.deps.restorer;
+    if (!this.settings.autoFix || restorer === undefined) return;
+    const lastHour = this.state.stallFixes.filter(
+      (f) => f.session.toLowerCase() === name.toLowerCase() && (f.action === "message" || f.action === "restart") && f.at > this.now - 60 * 60_000,
+    );
+    if (lastHour.length >= this.settings.capPerHour) return;
+    if (this.dry) {
+      this.act(`restart ${name} with its conversation (${what})`);
+      return;
+    }
+    await this.restartWorker(entry, session, activity, head, what, error, restorer);
+  }
+
+  /**
+   * Restarts a worker the steps above let through: reads its screen again, so
+   * a line typed since the classification is never lost to the kill, builds
+   * the restore's start with the restart prompt, and restarts it.
+   */
+  private async restartWorker(
+    entry: StallEntry,
+    session: SessionView,
+    activity: SessionActivity,
+    head: string,
+    what: string,
+    error: ApiErrorWord,
+    restorer: Pick<SessionRestore, "resumeStart">,
+  ): Promise<void> {
+    const name = session.record.name;
+    const screen = await this.deps.sessions.readScreen(name, { styles: true });
+    if (screen === undefined) {
+      this.report.notes.push(`${name}: its screen could not be read; not restarted`);
+      return;
+    }
+    const { reader, runtimeName } = this.screenFor(session.record.role);
+    if (reader.typedText(screen) !== undefined) {
+      const text = needsYouText("unsent-prompt", name, Math.floor((this.now - entry.since) / 60_000), runtimeName);
+      if (text !== undefined) this.raise(entry, session, activity, text);
+      return;
+    }
+    const built = await restorer.resumeStart(session.record);
+    if ("fail" in built) {
+      this.report.notes.push(`${name}: Klyro could not restart it (${built.fail})`);
+      this.raiseApiError(entry, session, activity, head, what, undefined);
+      return;
+    }
+    let outcome: ResumeOutcome;
+    try {
+      outcome = await this.deps.sessions.restart(name, session.record.startedAt, Number(head), { ...built.start, prompt: restartPrompt(error) });
+    } catch (thrown) {
+      if (thrown instanceof LockTimeoutError) {
+        this.report.notes.push(`${name}: the sessions lock is held; the restart is tried again next run`);
+        return;
+      }
+      // `restart` throws only from the sessions lock: taking it, before any kill, or releasing it, after a
+      // kill that may have happened. Logged as a not-cleared restart, so stopAfter and the same-run check count it.
+      this.report.notes.push(`${name}: Klyro could not restart it (${(thrown as Error).message})`);
+      this.logRestart(entry, name, head, what, "not-cleared");
+      this.raiseApiError(entry, session, activity, head, what, undefined);
+      return;
+    }
+    this.settleRestart(entry, session, activity, head, what, outcome);
+  }
+
+  /** Notes, logs and raises what `SessionService.restart` returned. */
+  private settleRestart(entry: StallEntry, session: SessionView, activity: SessionActivity, head: string, what: string, outcome: ResumeOutcome): void {
+    const name = session.record.name;
+    switch (outcome.kind) {
+      case "not-gone":
+        this.report.notes.push(`${name}: it was stopped or started again meanwhile; not restarted`);
+        return;
+      case "not-stalled":
+        this.report.notes.push(`${name}: it is no longer stalled on that run of failures; not restarted`);
+        return;
+      case "kill-failed":
+        this.report.notes.push(`${name}: Klyro could not stop it to restart it (${outcome.message})`);
+        this.raiseApiError(entry, session, activity, head, what, undefined);
+        return;
+      case "tmux-failed":
+        this.report.notes.push(`${name}: tmux could not start it again (${outcome.message})`);
+        this.logRestart(entry, name, head, what, "not-cleared");
+        this.raiseApiError(entry, session, activity, head, what, undefined);
+        return;
+      case "record-failed":
+        this.report.notes.push(`${name}: restarted, but its record was not updated (${outcome.message})`);
+        break;
+      case "started":
+        break;
+    }
+    this.logRestart(entry, name, head, what, "pending");
+    entry.lastFixAt = this.now;
+    this.act(`restart ${name} with its conversation (${what})`);
+  }
+
+  /** Logs a restart that killed the session: `pending`, or `not-cleared` when it did not start again. */
+  private logRestart(entry: StallEntry, name: string, head: string, what: string, outcome: "pending" | "not-cleared"): void {
+    this.log({
+      ...this.fixFields(entry, name, undefined),
+      head,
+      cause: "api-error",
+      action: "restart",
+      what: `restarted ${name} with its conversation after ${what}`,
+      outcome,
+      ...(outcome === "not-cleared" ? { outcomeAt: this.now } : {}),
+    });
+  }
+
+  /** Raises an api-error to the owner: after `count` restarts, or, with no count, because Klyro could not restart it. */
+  private raiseApiError(entry: StallEntry, session: SessionView, activity: SessionActivity, head: string, what: string, count: number | undefined): void {
+    const name = session.record.name;
+    const restarted = count !== undefined;
+    this.log({
+      ...this.fixFields(entry, name, undefined),
+      head,
+      cause: "api-error",
+      action: "raise",
+      what: restarted ? `raised ${name} to Needs you after ${count} restart(s)` : `raised ${name} to Needs you: Klyro could not restart it`,
+      outcome: "raised",
+      ...(restarted ? { count } : {}),
+    });
+    const text = restarted ? restartedText(name, what, count) : couldNotRestartText(name, what);
+    const action = restarted ? `raise ${name} (api-error) to Needs you after ${count} restart(s)` : `raise ${name} (api-error) to Needs you: Klyro could not restart it`;
+    this.raise(entry, session, activity, text, action);
   }
 
   /**

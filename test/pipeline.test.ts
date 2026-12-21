@@ -1,14 +1,16 @@
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { statSync } from "node:fs";
+import { appendFile, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { buildProgram } from "../src/cli.js";
 import { parseConfig } from "../src/config.js";
-import { createClerk } from "../src/context.js";
+import { clerkScreens, createClerk } from "../src/context.js";
 import { EVENT_TYPES, EventBus, type KlyroEvent } from "../src/events/bus.js";
 import { createGitHubClient } from "../src/github/client.js";
 import { closeIssue } from "../src/github/issues.js";
 import { fetchLinkedPulls, fetchPullFiles, readPull, squashMerge } from "../src/github/pulls.js";
+import { getLinked } from "../src/github/linked-cache.js";
 import { SearchCache } from "../src/github/search-cache.js";
 import { createTrackers } from "../src/tracker/registry.js";
 import { jobSpecs } from "../src/install.js";
@@ -17,19 +19,28 @@ import { digestOf, MAX_EVIDENCE, MAX_FACT } from "../src/decisions/model.js";
 import { PasskeyStore, Signer } from "../src/decisions/passkey.js";
 import { DecisionStore } from "../src/decisions/store.js";
 import { SoftAuthenticator } from "./soft-authenticator.js";
-import { acceptQuestionId, BLOCKED_REPORT_MS, Clerk, errorReason, failedQuestionPull, failedQuestionText, GATE_REPORT_MS, qualityGateGaps, ESCALATE_MS, mergeQuestionId, REPORT_AFTER_MS, REVIEW_STUCK_MS, reviewStuckPull, reviewStuckText, SETTLE_MS, WORKER_GRACE_MS } from "../src/pipeline/clerk.js";
+import { acceptQuestionId, BLOCKED_REPORT_MS, Clerk, type ClerkDeps, MACOS_WAIT_MS, type PullHost, errorReason, failedQuestionPull, failedQuestionText, GATE_REPORT_MS, qualityGateGaps, ESCALATE_MS, mergeQuestionId, REPORT_AFTER_MS, REVIEW_STUCK_MS, reviewStuckPull, reviewStuckText, SETTLE_MS, WORKER_GRACE_MS } from "../src/pipeline/clerk.js";
+import { CLAUDE_CODE_SCREEN } from "../src/runtimes/claude-code/screen.js";
+import type { ScreenReader } from "../src/runtimes/types.js";
 import { QUIET_MS } from "../src/sessions/activity.js";
-import { PipelineRunner } from "../src/pipeline/runner.js";
+import { readWait, recordWait, updateWait, type Wait, waitFile } from "../src/sessions/wait.js";
+import { EMPTY_SCREEN, GREY_SCREEN, TYPED_SCREEN } from "./fixtures/claude-code/screens-2.1.346.js";
+import { PipelineRunner, type RunnerDeps } from "../src/pipeline/runner.js";
+import { outcomeLines } from "../src/pipeline/actions.js";
+import { appendBudget, BUDGET_DIR, GUARD_LOG } from "../src/github/budget.js";
+import { RunnerWaitsStore, waitsFile } from "../src/pipeline/waits.js";
+import { CiRunStore, ciRunsFile } from "../src/pipeline/ci-runs.js";
+import { MACOS_JOB } from "../src/pipeline/macos-rerun.js";
+import type { CiJob, CiRun } from "../src/codehost/codehost.js";
 import { heldBy, listFiles, OverlapChecker, OverlapStore, overlapMark } from "../src/pipeline/overlaps.js";
 import { settleScenario } from "../src/quality/scenario.js";
-import { type ClerkState, ClerkStateStore } from "../src/pipeline/state.js";
+import { type ClerkState, ClerkStateStore, type StallEntry } from "../src/pipeline/state.js";
 import type { PullFile } from "../src/pipeline/dependencies.js";
 import type { JobSpec, Scheduler } from "../src/platform/types.js";
 import { SessionRestore } from "../src/sessions/restore.js";
 import { SessionService, type SessionView } from "../src/sessions/service.js";
 import { briefHash, parseBrief, RESULT_MARKER, withBrief } from "../src/tickets/brief.js";
-import { formatIssueRef, parseIssueRef, type IssueRef } from "../src/tickets/ref.js";
-import { githubParts } from "../src/github/refs.js";
+import { githubParts, parseGitHubRef } from "../src/github/refs.js";
 import { type ChangeRef, formatChangeRef, formatTicketRef, parseChangeRef, parseTicketRef, type TicketRef } from "../src/refs.js";
 import { TrackRegistry } from "../src/tracks/registry.js";
 import { TrackService } from "../src/tracks/service.js";
@@ -64,7 +75,15 @@ const naming = (ref: string, ...files: string[]) => {
 async function world(
   tickets: Record<string, string[]> = {},
   switches: Record<string, string> = {},
-  options: { inbox?: boolean; files?: (pull: ChangeRef) => Promise<PullFile[]>; checksApp?: number | null } = {},
+  options: {
+    inbox?: boolean;
+    files?: ((pull: ChangeRef) => Promise<PullFile[]>) | null;
+    checksApp?: number | null;
+    /** The CI jobs reads and re-runs the clerk makes for the macOS re-run; without it, the clerk has neither. */
+    ci?: Pick<PullHost, "ciJobs" | "rerunFailedJobs">;
+    /** A role's runtime's screen reader and name; without it, Claude Code's. */
+    screens?: ClerkDeps["screens"];
+  } = {},
 ) {
   const gh = new FakeGitHub();
   for (const name of ["new", "ready", "working", "review", "held", "done", "track", "ask-before-merge"]) {
@@ -86,7 +105,7 @@ async function world(
   });
   const events = new EventBus({ dir: join(dir, "events"), clock, waitForChange: async () => {} });
   const sessions: SessionView[] = [];
-  const started: IssueRef[] = [];
+  const started: TicketRef[] = [];
   /** The track each worker was started on, as `owner/repo#n`. */
   const startedOn: Array<string | undefined> = [];
   /** The options each worker was started with, track as `owner/repo#n`. */
@@ -95,13 +114,21 @@ async function world(
   let startError: Error | undefined;
   let stopError: Error | undefined;
   let githubDown = false;
+  /** What readScreen answers (undefined: unreadable), the lines send typed, and an error send throws. */
+  const typing = { screen: undefined as string | undefined, sent: [] as Array<[string, string]>, sendError: undefined as Error | undefined };
   const sessionHost = {
     list: async () => [...sessions],
     // No session here shows the folder-trust prompt; test/clerk-trust.test.ts covers it.
     trustProblems: async () => [{ check: "c" as const, text: "(c) no prompt" }],
     answerTrust: async () => {},
-    readScreen: async () => undefined,
-    send: async () => ({}) as never,
+    readScreen: async () => typing.screen,
+    send: async (name: string, text: string) => {
+      if (typing.sendError !== undefined) throw typing.sendError;
+      typing.sent.push([name, text]);
+      return {} as never;
+    },
+    restart: async () => ({ kind: "not-gone" }) as const,
+    compact: async () => ({}) as never,
     stop: async (name: string, options: { keepWorktree?: boolean } = {}) => {
       if (stopError) throw stopError;
       const at = sessions.findIndex((s) => s.record.name === name);
@@ -111,13 +138,13 @@ async function world(
       stops.push({ name, keepWorktree: options.keepWorktree === true });
       return view;
     },
-    startWorker: async (ref: IssueRef, options: { track?: IssueRef; size?: "small" } = {}) => {
+    startWorker: async (ref: TicketRef, options: { track?: TicketRef; size?: "small" } = {}) => {
       if (startError) throw startError;
       started.push(ref);
-      startOptions.push({ ...(options.track !== undefined ? { track: formatIssueRef(options.track) } : {}), ...(options.size !== undefined ? { size: options.size } : {}) });
-      startedOn.push(options.track !== undefined ? formatIssueRef(options.track) : undefined);
+      startOptions.push({ ...(options.track !== undefined ? { track: formatTicketRef(options.track) } : {}), ...(options.size !== undefined ? { size: options.size } : {}) });
+      startedOn.push(options.track !== undefined ? formatTicketRef(options.track) : undefined);
       const view: SessionView = {
-        record: { name: `w-${ref.number}`, role: "worker", ref: `${ref.owner}/${ref.repo}#${ref.number}`, cwd: "/w", startedAt: new Date(clock.now()).toISOString() },
+        record: { name: `w-${githubParts(ref).number}`, role: "worker", ref: `${githubParts(ref).owner}/${githubParts(ref).repo}#${githubParts(ref).number}`, cwd: "/w", startedAt: new Date(clock.now()).toISOString() },
         state: "running",
       };
       sessions.push(view);
@@ -135,8 +162,10 @@ async function world(
     url: "http://localhost:6767/inbox",
     now: () => clock.now(),
   });
+  /** The owner's config the clerk reads each run: `sensitivePaths`. */
+  const clerkConfig = { sensitivePaths: [] as string[] };
   /** Failures the clerk's own brief and PR body reads hit, so a test can break one without the runner's reads. */
-  const clerkFail = { readBrief: undefined as Error | undefined, body: undefined as Error | undefined, readResult: undefined as Error | undefined, done: undefined as Error | undefined, held: undefined as Error | undefined, close: undefined as Error | undefined };
+  const clerkFail = { merge: undefined as Error | undefined, readBrief: undefined as Error | undefined, body: undefined as Error | undefined, readResult: undefined as Error | undefined, done: undefined as Error | undefined, held: undefined as Error | undefined, close: undefined as Error | undefined, linked: undefined as Error | undefined };
   const clerkTracks = {
     read: (ref: TicketRef) => tracks.read(ref),
     setStatus: async (...args: Parameters<TrackService["setStatus"]>) => {
@@ -160,8 +189,14 @@ async function world(
       sessions: sessionHost,
       events,
       pulls: {
-        linked: (t) => fetchLinkedPulls(client, t, options.checksApp !== undefined ? { checksApp: options.checksApp } : {}),
-        merge: (p, sha) => squashMerge(client, p, sha),
+        linked: async (t) => {
+          if (clerkFail.linked !== undefined) throw clerkFail.linked;
+          return fetchLinkedPulls(client, t, options.checksApp !== undefined ? { checksApp: options.checksApp } : {});
+        },
+        merge: async (p, sha) => {
+          if (clerkFail.merge !== undefined) throw clerkFail.merge;
+          return squashMerge(client, p, sha);
+        },
         closeIssue: async (r) => {
           if (clerkFail.close !== undefined) throw clerkFail.close;
           return closeIssue(client, r);
@@ -174,16 +209,21 @@ async function world(
           if (githubDown) throw new Error("Bad credentials");
           return "owner";
         },
-        ...(options.files !== undefined ? { files: options.files } : {}),
+        // The fake GitHub's file list unless a test passes its own, or null for a clerk with no way to read files.
+        ...(options.files === null ? {} : { files: options.files ?? ((p: ChangeRef) => fetchPullFiles(client, p)) }),
+        ...options.ci,
       },
       state,
+      sensitivePaths: clerkConfig.sensitivePaths,
       stateDir: dir,
       clock,
       dryRun,
       ...(options.inbox === true ? { inbox } : {}),
       ...(options.checksApp !== undefined ? { checksApp: options.checksApp } : {}),
+      ...(options.screens !== undefined ? { screens: options.screens } : {}),
       // These suites test the session watch; test/watchdog.test.ts covers the stall watchdog, kept out of the way here.
       watchdog: parseConfig({ watchdog: { thresholdMinutes: 240 } }).watchdog,
+      budgetGuardPercent: 20,
     });
   /** Event log reads the runner made, per track. */
   let eventReads = 0;
@@ -251,8 +291,24 @@ async function world(
       return result;
     },
   };
-  const runner = (max = 3) =>
-    new PipelineRunner({ tracks: runnerTracks, registry, sessions: sessionHost, events: runnerEvents, overlaps, config: { maxWorkingSessions: max }, stateDir: dir, clock });
+  /** clerk.json's watchdog entries as the runner reads them; `error` makes the read throw. */
+  const stalls = { list: [] as StallEntry[], error: undefined as Error | undefined };
+  const runner = (max = 3, extra: { watchdog?: { thresholdMinutes: number }; waits?: RunnerDeps["waits"] } = {}) =>
+    new PipelineRunner({
+      tracks: runnerTracks,
+      registry,
+      sessions: sessionHost,
+      events: runnerEvents,
+      overlaps,
+      stalls: async () => {
+        if (stalls.error !== undefined) throw stalls.error;
+        return stalls.list;
+      },
+      config: { maxWorkingSessions: max, budgetGuardPercent: 20, ...(extra.watchdog !== undefined ? { watchdog: extra.watchdog } : {}) },
+      stateDir: dir,
+      clock,
+      ...(extra.waits !== undefined ? { waits: extra.waits } : {}),
+    });
   /** The track's events; pr-opened, which every PR gets once, is left out unless asked for. */
   const log = async (withOpened = false): Promise<KlyroEvent[]> =>
     (await events.read(parseTicketRef(TRACK))).filter((e) => withOpened || e.type !== "pr-opened");
@@ -266,6 +322,7 @@ async function world(
     inbox,
     passkeys,
     runner,
+    stalls,
     flight,
     events,
     log,
@@ -287,7 +344,9 @@ async function world(
     tracksReadBrief: (ref: string) => tracks.readBrief(parseTicketRef(ref)),
     claimHooks,
     clerkFail,
+    clerkConfig,
     eventReads: () => eventReads,
+    typing,
   };
 }
 
@@ -594,7 +653,6 @@ describe("runner overlap hold", () => {
   const B = "o/r#3";
   const C = "o/r#4";
   const T2 = "o/r#50";
-  const ref = parseIssueRef;
 
   /** A `working` A naming src/a.ts, then ready B naming src/a.ts and C naming src/c.ts, on o/r#1. */
   async function abc(aStatus = "working") {
@@ -862,6 +920,270 @@ describe("runner overlap hold", () => {
     const told = await overlapEvents(w);
     expect(told).toHaveLength(1);
     expect(told[0]?.detail).not.toContain("\u001b");
+  });
+});
+
+describe("runner wait on a stalled worker", () => {
+  const A = "o/r#2";
+  const B = "o/r#3";
+  const C = "o/r#4";
+  const T2 = "o/r#50";
+  const MIN = 60_000;
+  const WAIT_MARK = /\[waits [0-9a-f]{16}\]$/;
+
+  /** A `working` A naming src/a.ts with a draft PR o/r#10, and a ready B naming src/a.ts, on o/r#1. */
+  async function waiting(options: { pull?: boolean } = {}) {
+    const w = await world({ [A]: ["klyro:working"], [B]: ["klyro:ready"] });
+    w.gh.issue(A).body = naming(A, "src/a.ts");
+    w.gh.issue(B).body = naming(B, "src/a.ts");
+    if (options.pull !== false) w.gh.addPull("o/r#10", { closes: [A], isDraft: true, files: [{ filename: "src/a.ts", status: "modified" }] });
+    return w;
+  }
+
+  /** A watchdog entry for A's worker w-2, stalled `minutes` ago. */
+  function stall(w: Awaited<ReturnType<typeof world>>, minutes: number, more: Partial<StallEntry> = {}): StallEntry {
+    return { cause: "permission-prompt", ownerOnly: false, track: "o/r#1", session: "w-2", role: "worker", ticket: A, since: w.clock.now() - minutes * MIN, fixes: 0, ...more };
+  }
+
+  const waitEvents = async (w: Awaited<ReturnType<typeof world>>, track = "o/r#1") =>
+    (await w.events.read(parseTicketRef(track))).filter((e) => e.type === "overlap" && WAIT_MARK.test(e.detail));
+  const pairEvents = async (w: Awaited<ReturnType<typeof world>>) => (await w.log()).filter((e) => e.type === "overlap" && !WAIT_MARK.test(e.detail));
+  const fileWaits = async (w: Awaited<ReturnType<typeof world>>) => JSON.parse(await readFile(waitsFile(w.dir), "utf8")) as { version: number; waits: unknown[] };
+  const notesOf = (outcome: Awaited<ReturnType<PipelineRunner["run"]>>) => ("notes" in outcome ? outcome.notes : []);
+  /** Fills the only slot of `runner(1)`, so the overlap check does not run. */
+  const fillSlot = (w: Awaited<ReturnType<typeof world>>) =>
+    w.sessions.push({ record: { name: "x", role: "worker", ref: "o/r#7", cwd: "/", startedAt: new Date().toISOString() }, state: "running" });
+
+  it("tells the waiting track once, naming both tickets, the PR, the session, the minutes and the cause, beside the pair's own event", async () => {
+    const w = await waiting();
+    w.stalls.list = [stall(w, 20)];
+    await w.runner().run();
+    const told = await waitEvents(w);
+    expect(told).toHaveLength(1);
+    expect(told[0]?.ticket).toBe(B);
+    const detail = told[0]?.detail ?? "";
+    expect(detail).toContain(`${B} waits on ${A} (PR o/r#10), whose worker w-2 has stalled 20 min (permission-prompt)`);
+    expect(detail).toContain("It changes the same files: src/a.ts.");
+    expect(detail).toContain(`klyro overlaps accept ${B} ${A}`);
+    expect(detail).toMatch(WAIT_MARK);
+    expect(await pairEvents(w)).toHaveLength(1);
+    expect((await fileWaits(w)).waits).toEqual([{ track: "o/r#1", ticket: B, other: A, pull: "o/r#10", session: "w-2", cause: "permission-prompt", since: w.clock.now() - 20 * MIN }]);
+
+    // The same state: no second event of either kind.
+    await w.runner().run();
+    expect(await waitEvents(w)).toHaveLength(1);
+    expect(await pairEvents(w)).toHaveLength(1);
+  });
+
+  it("tells again once the stall starts over, or the shared files change", async () => {
+    const w = await waiting();
+    w.stalls.list = [stall(w, 20)];
+    await w.runner().run();
+    w.stalls.list = [stall(w, 16)];
+    await w.runner().run();
+    expect(await waitEvents(w)).toHaveLength(2);
+
+    w.gh.issue(A).body = naming(A, "src/a.ts", "src/b.ts");
+    w.gh.issue(B).body = naming(B, "src/a.ts", "src/b.ts");
+    await w.runner().run();
+    const told = await waitEvents(w);
+    expect(told).toHaveLength(3);
+    expect(told[2]?.detail).toContain("It changes the same files: src/a.ts, src/b.ts.");
+    expect(await pairEvents(w)).toHaveLength(1);
+  });
+
+  it("leaves out the PR when the other ticket has none", async () => {
+    const w = await waiting({ pull: false });
+    w.stalls.list = [stall(w, 20)];
+    await w.runner().run();
+    const detail = (await waitEvents(w))[0]?.detail ?? "";
+    expect(detail).toContain(`${B} waits on ${A}, whose worker w-2 has stalled 20 min`);
+    expect(detail).not.toContain("(PR ");
+    expect((await fileWaits(w)).waits).toEqual([{ track: "o/r#1", ticket: B, other: A, session: "w-2", cause: "permission-prompt", since: w.clock.now() - 20 * MIN }]);
+  });
+
+  it("tells nothing under the threshold, for a manager, for another ticket's worker, or for an entry without a session or ticket ref", async () => {
+    for (const entry of [
+      (w: Awaited<ReturnType<typeof world>>) => stall(w, 10),
+      (w: Awaited<ReturnType<typeof world>>) => stall(w, 20, { role: "manager", session: "m-1" }),
+      (w: Awaited<ReturnType<typeof world>>) => stall(w, 20, { ticket: "o/r#9", session: "w-9" }),
+      (w: Awaited<ReturnType<typeof world>>) => {
+        const { session: _session, ...rest } = stall(w, 20);
+        return rest;
+      },
+      (w: Awaited<ReturnType<typeof world>>) => stall(w, 20, { ticket: "not a ref" }),
+    ]) {
+      const w = await waiting();
+      w.stalls.list = [entry(w)];
+      await expect(w.runner().run()).resolves.toMatchObject({ kind: "nothing" });
+      expect(await waitEvents(w)).toEqual([]);
+      expect(await pairEvents(w)).toHaveLength(1);
+      expect(await fileWaits(w)).toMatchObject({ version: 1, waits: [] });
+    }
+  });
+
+  it("counts from the runner config's threshold, and from the default 15 minutes without one", async () => {
+    const thirty = await waiting();
+    thirty.stalls.list = [stall(thirty, 20)];
+    await thirty.runner(3, { watchdog: { thresholdMinutes: 30 } }).run();
+    expect(await waitEvents(thirty)).toEqual([]);
+
+    const fifteen = await waiting();
+    // Just under 15 minutes: nothing yet.
+    fifteen.stalls.list = [stall(fifteen, 15, { since: fifteen.clock.now() - 15 * MIN + 1 })];
+    await fifteen.runner().run();
+    expect(await waitEvents(fifteen)).toEqual([]);
+    fifteen.clock.advance(1);
+    await fifteen.runner().run();
+    expect(await waitEvents(fifteen)).toHaveLength(1);
+  });
+
+  it("sends one event for two holds with the same mark in one run", async () => {
+    const w = await waiting();
+    // B is on a second track too, so it is held twice by the same pair.
+    w.gh.addIssue(T2, { labels: ["klyro:track"], subIssues: [B] });
+    await w.registry.add(parseTicketRef(T2), new Date(w.clock.now()));
+    w.stalls.list = [stall(w, 20)];
+    const outcome = await w.runner().run();
+    expect(notesOf(outcome).filter((n) => n.startsWith(`${B}: not claimed`))).toHaveLength(2);
+    expect([...(await waitEvents(w)), ...(await waitEvents(w, T2))]).toHaveLength(1);
+    expect((await fileWaits(w)).waits).toHaveLength(1);
+  });
+
+  it("notes a failed read of the stalled workers, tells nothing and leaves the waits file as it is", async () => {
+    const w = await waiting();
+    w.stalls.list = [stall(w, 20)];
+    await w.runner().run();
+    const before = await readFile(waitsFile(w.dir), "utf8");
+    w.stalls.list = [stall(w, 17)];
+    w.stalls.error = new Error("clerk.json is locked");
+    const outcome = await w.runner().run();
+    expect(notesOf(outcome)).toContain("waits check: the stalled workers could not be read (clerk.json is locked)");
+    expect(await waitEvents(w)).toHaveLength(1);
+    expect(await readFile(waitsFile(w.dir), "utf8")).toBe(before);
+  });
+
+  it("notes a failed write of the waits file and still claims", async () => {
+    const w = await world({ [A]: ["klyro:working"], [B]: ["klyro:ready"], [C]: ["klyro:ready"] });
+    w.gh.issue(A).body = naming(A, "src/a.ts");
+    w.gh.issue(B).body = naming(B, "src/a.ts");
+    w.gh.issue(C).body = naming(C, "src/c.ts");
+    w.stalls.list = [stall(w, 20)];
+    const waits = { read: async () => [], write: async () => Promise.reject(new Error("disk full")) };
+    const outcome = await w.runner(3, { waits }).run();
+    expect(outcome).toMatchObject({ kind: "ran", claimed: [parseTicketRef(C)] });
+    expect(notesOf(outcome)).toContain("waits check: runner-waits.json could not be written (disk full)");
+    expect(await waitEvents(w)).toHaveLength(1);
+  });
+
+  it("with every slot full, keeps a wait whose stall and other ticket stand, and drops one whose stall ended", async () => {
+    const w = await waiting();
+    w.stalls.list = [stall(w, 20)];
+    await w.runner().run();
+    fillSlot(w);
+    w.clock.advance(5 * MIN);
+    expect(await w.runner(1).run()).toEqual({ kind: "full", working: 1, limit: 1 });
+    expect((await fileWaits(w)).waits).toHaveLength(1);
+    expect(w.flight.calls).toBe(1);
+
+    w.stalls.list = [stall(w, 2)];
+    await w.runner(1).run();
+    expect((await fileWaits(w)).waits).toEqual([]);
+    expect(await waitEvents(w)).toHaveLength(1);
+  });
+
+  it("with every slot full, still reports a failed waits check", async () => {
+    const w = await waiting();
+    fillSlot(w);
+    const waits = { read: async () => [], write: async () => Promise.reject(new Error("disk full")) };
+    expect(await w.runner(1, { waits }).run()).toEqual({ kind: "full", working: 1, limit: 1, notes: ["waits check: runner-waits.json could not be written (disk full)"] });
+    w.stalls.error = new Error("clerk.json is locked");
+    expect(await w.runner(1).run()).toEqual({ kind: "full", working: 1, limit: 1, notes: ["waits check: the stalled workers could not be read (clerk.json is locked)"] });
+  });
+
+  it("with every slot full, drops a wait whose other ticket is done or closed", async () => {
+    for (const end of [
+      (w: Awaited<ReturnType<typeof world>>) => {
+        w.gh.issue(A).labels = ["klyro:done"];
+      },
+      (w: Awaited<ReturnType<typeof world>>) => {
+        w.gh.issue(A).state = "CLOSED";
+      },
+    ]) {
+      const w = await waiting();
+      w.stalls.list = [stall(w, 20)];
+      await w.runner().run();
+      fillSlot(w);
+      end(w);
+      await w.runner(1).run();
+      expect((await fileWaits(w)).waits).toEqual([]);
+    }
+  });
+
+  it("with every slot full, drops a wait whose waiting ticket is no longer ready, or closed", async () => {
+    for (const end of [
+      (w: Awaited<ReturnType<typeof world>>) => {
+        w.gh.issue(B).labels = ["klyro:held"];
+      },
+      (w: Awaited<ReturnType<typeof world>>) => {
+        w.gh.issue(B).state = "CLOSED";
+      },
+    ]) {
+      const w = await waiting();
+      w.stalls.list = [stall(w, 20)];
+      await w.runner().run();
+      expect((await fileWaits(w)).waits).toHaveLength(1);
+      fillSlot(w);
+      end(w);
+      await w.runner(1).run();
+      expect((await fileWaits(w)).waits).toEqual([]);
+    }
+  });
+
+  it("with every slot full, keeps a wait whose other ticket's track is paused", async () => {
+    const w = await world({ [B]: ["klyro:ready"] });
+    w.gh.issue(B).body = naming(B, "src/a.ts");
+    w.gh.addIssue(T2, { labels: ["klyro:track"], subIssues: ["o/r#51"] });
+    w.gh.addIssue("o/r#51", { labels: ["klyro:working"], body: naming("o/r#51", "src/a.ts") });
+    await w.registry.add(parseTicketRef(T2), new Date(w.clock.now()));
+    w.stalls.list = [stall(w, 20, { ticket: "o/r#51", session: "w-51", track: T2 })];
+    await w.runner().run();
+    expect((await fileWaits(w)).waits).toMatchObject([{ ticket: B, other: "o/r#51" }]);
+    await w.registry.setSwitch(parseTicketRef(T2), "paused", "true");
+    w.gh.issue("o/r#51").labels = ["klyro:done"];
+    fillSlot(w);
+    await w.runner(1).run();
+    expect((await fileWaits(w)).waits).toMatchObject([{ ticket: B, other: "o/r#51" }]);
+  });
+
+  it("writes nothing on a peek", async () => {
+    const w = await waiting();
+    w.stalls.list = [stall(w, 20)];
+    const peek = await w.runner().peek({ overlaps: true });
+    expect(peek.held).toHaveLength(1);
+    expect(await waitEvents(w)).toEqual([]);
+    await expect(readFile(waitsFile(w.dir), "utf8")).rejects.toThrow();
+  });
+
+  it("writes an empty list when no hold waits on a stalled worker", async () => {
+    const w = await world({ [C]: ["klyro:ready"] });
+    await w.runner().run();
+    expect(await fileWaits(w)).toMatchObject({ version: 1, waits: [] });
+  });
+
+  it("reads a broken waits file, or one whose wait names no ticket, as no waits", async () => {
+    const dir = await tempDir();
+    const store = new RunnerWaitsStore({ stateDir: dir });
+    expect(await store.read()).toEqual([]);
+    await writeFile(waitsFile(dir), "{ not json");
+    expect(await store.read()).toEqual([]);
+    const good = { track: "o/r#1", ticket: B, other: A, session: "w-2", cause: "menu", since: 1 };
+    await writeFile(waitsFile(dir), JSON.stringify({ version: 1, at: 1, waits: [{ ...good, other: "not a ref" }] }));
+    expect(await store.read()).toEqual([]);
+    await writeFile(waitsFile(dir), JSON.stringify({ version: 1, at: 1, waits: [{ ...good, pull: "nope" }, good] }));
+    expect(await store.read()).toEqual([good]);
+    await writeFile(waitsFile(dir), JSON.stringify({ version: 2, at: 1, waits: [good] }));
+    expect(await store.read()).toEqual([]);
   });
 });
 
@@ -1488,10 +1810,11 @@ describe("clerk", () => {
       const [decision] = await w.inbox.store.list({ pr: "o/r#10" });
       const evidence = decision?.posted.evidence ?? [];
       const facts = evidence.map((e) => e.fact);
-      // Three fixed facts and the quality gate's: room for eight dependency facts.
+      // Three fixed facts, the quality gate's and package.json as a sensitive file: room for seven dependency facts.
       expect(facts).toHaveLength(12);
-      expect(facts.slice(4, 11)).toEqual(Array.from({ length: 7 }, (_, i) => `Dependency: ${depLine(i + 1)}`));
-      expect(facts[11]).toBe(`Dependencies: ${Array.from({ length: 13 }, (_, i) => depLine(i + 8)).join("; ")}`);
+      expect(facts[4]).toBe("Sensitive file: package.json");
+      expect(facts.slice(5, 11)).toEqual(Array.from({ length: 6 }, (_, i) => `Dependency: ${depLine(i + 1)}`));
+      expect(facts[11]).toBe(`Dependencies: ${Array.from({ length: 14 }, (_, i) => depLine(i + 7)).join("; ")}`);
       expect(shownDependencies(facts)).toEqual({ lines: depLines(20), more: 0 });
       for (const e of evidence.filter((e) => isDependencyFact(e.fact))) expect(e.source).toMatch(/\/files$/);
     });
@@ -1528,7 +1851,9 @@ describe("clerk", () => {
         // Read back with today's schema: an older web build parses it too.
         const state = await new ClerkStateStore(join(w.dir, "clerk.json")).read();
         const entry = state.escalated[`merge-question:o/r#10:${HEAD}`];
-        expect(entry).toEqual(expect.objectContaining({ session: "clerk", ticket: "o/r#2", state: "merge-question-failed" }));
+        expect(entry).toEqual(
+          expect.objectContaining({ session: "clerk", ticket: "o/r#2", state: "merge-question-failed", reason: "the decision is not complete: - evidence: Too big: expected array to have <=12 items" }),
+        );
         // The Now page reads the PR back from the text for its link.
         expect(failedQuestionPull(entry?.text ?? "")).toEqual(parseChangeRef("o/r#10"));
       }
@@ -1596,27 +1921,171 @@ describe("clerk", () => {
     });
   });
 
-  it("merges without reading files when hold_new_dependencies is off, and waits when the files cannot be read", async () => {
+  it("reads the files once for the sensitive-path gate when hold_new_dependencies is off, merges with no dependency question, and waits when the files cannot be read", async () => {
     let reads = 0;
-    const files = async (): Promise<PullFile[]> => {
+    const read = async (): Promise<PullFile[]> => {
       reads += 1;
-      throw new Error("boom");
+      return [{ filename: "src/web/server.ts", status: "modified", patch: "@@ -1 +1 @@\n+x" }];
     };
-    const off = await world({ "o/r#2": ["klyro:review"] }, { autoMerge: "true", readyFloor: "0", holdNewDependencies: "false" }, { files });
+    const off = await world({ "o/r#2": ["klyro:review"] }, { autoMerge: "true", readyFloor: "0", holdNewDependencies: "false" }, { inbox: true, files: read });
     off.gh.addPull("o/r#10", { closes: ["o/r#2"] });
     await off.clerk().run();
     off.clock.advance(SETTLE_MS);
     await off.clerk().run();
     expect(off.gh.merges).toHaveLength(1);
-    expect(reads).toBe(0);
+    expect(reads).toBe(1);
+    expect(await off.inbox.store.list({ pr: "o/r#10" })).toEqual([]);
+    expect((await off.state.read()).dependencies).toEqual({});
 
+    const files = async (): Promise<PullFile[]> => {
+      throw new Error("boom");
+    };
     const on = await world({ "o/r#2": ["klyro:review"] }, { autoMerge: "true", readyFloor: "0" }, { files });
     on.gh.addPull("o/r#10", { closes: ["o/r#2"] });
     await on.clerk().run();
     on.clock.advance(SETTLE_MS);
     const report = await on.clerk().run();
     expect(on.gh.merges).toEqual([]);
-    expect(report.notes.join("\n")).toMatch(/could not read its files to check dependencies \(boom\)/);
+    expect(report.notes.join("\n")).toMatch(/could not read its files to check dependencies and sensitive paths \(boom\)/);
+  });
+
+  describe("the sensitive-path gate", () => {
+    const changed = (...names: string[]): PullFile[] => names.map((filename) => ({ filename, status: "modified", patch: "@@ -1 +1 @@\n+x" }));
+    /** A green, approved PR on a track with auto_merge on and hold_new_dependencies off, run until it would merge. */
+    const gated = async (files: PullFile[] | null, options: { pr?: string; switches?: Record<string, string> } = {}) => {
+      let reads = 0;
+      const read = async (): Promise<PullFile[]> => {
+        reads += 1;
+        return files ?? [];
+      };
+      const w = await world(
+        { "o/r#2": ["klyro:review"] },
+        { autoMerge: "true", holdNewDependencies: "false", readyFloor: "0", ...options.switches },
+        { inbox: true, files: files === null ? null : read },
+      );
+      const pr = options.pr ?? "o/r#10";
+      const pull = w.gh.addPull(pr, { closes: ["o/r#2"] });
+      await w.clerk().run();
+      w.clock.advance(SETTLE_MS);
+      const report = await w.clerk().run();
+      const [decision] = await w.inbox.store.list({ pr });
+      return { ...w, pull, report, decision, reads: () => reads };
+    };
+    const factsOf = (decision: { posted: { evidence: readonly { fact: string }[] } } | undefined) => decision?.posted.evidence.map((e) => e.fact) ?? [];
+
+    it("asks before merging a PR that changes a workflow, with auto_merge on and hold_new_dependencies off, and names the file", async () => {
+      const w = await gated(changed(".github/workflows/ci.yml"));
+      expect(w.gh.merges).toEqual([]);
+      expect(w.labels("o/r#2")).toEqual(["klyro:held"]);
+      expect(w.decision?.posted.why).toMatch(/^it changes 1 sensitive file, so Klyro merges only with your go-ahead\.$/);
+      expect(w.decision?.posted.askFirst).toBe("merge");
+      const facts = factsOf(w.decision);
+      expect(facts).toContain("Sensitive file: .github/workflows/ci.yml");
+      expect(facts.some((f) => f.startsWith("Dependency"))).toBe(false);
+      const asked = (await w.log()).find((e) => e.type === "merge-needs-approval");
+      expect(asked?.detail).toContain("because it changes 1 sensitive file");
+    });
+
+    it("merges a PR that changes no sensitive file without a question", async () => {
+      const w = await gated(changed("src/web/server.ts"));
+      expect(w.gh.merges).toEqual([{ pull: "o/r#10", merge_method: "squash", sha: HEAD }]);
+      expect(w.decision).toBeUndefined();
+      expect(w.reads()).toBe(1);
+    });
+
+    it("asks about a renamed file whose old name is sensitive", async () => {
+      const w = await gated([{ filename: "docs/old-ci.yml", previousFilename: ".github/workflows/ci.yml", status: "renamed" }]);
+      expect(w.gh.merges).toEqual([]);
+      expect(factsOf(w.decision)).toContain("Sensitive file: .github/workflows/ci.yml");
+    });
+
+    it("asks about Klyro's own guard on klyro-sh/klyro, and not about the same path on another repo", async () => {
+      const klyro = await gated(changed("src/plugin/hooks.ts"), { pr: "klyro-sh/klyro#10" });
+      expect(klyro.gh.merges).toEqual([]);
+      expect(factsOf(klyro.decision)).toContain("Sensitive file: src/plugin/hooks.ts");
+
+      const other = await gated(changed("src/plugin/hooks.ts"));
+      expect(other.gh.merges).toHaveLength(1);
+      expect(other.decision).toBeUndefined();
+    });
+
+    it("asks about a PR that edits the list itself: the running build's list decides, not the PR's", async () => {
+      const w = await gated(
+        [{ filename: "src/pipeline/sensitive-paths.ts", status: "modified", patch: '@@ -1,2 +1,1 @@\n-  ".github/**",\n   "build.ts",' }],
+        { pr: "klyro-sh/klyro#10" },
+      );
+      expect(w.gh.merges).toEqual([]);
+      expect(factsOf(w.decision)).toContain("Sensitive file: src/pipeline/sensitive-paths.ts");
+    });
+
+    it("merges nothing while the files cannot be read, with a note, even with hold_new_dependencies off", async () => {
+      const w = await world({ "o/r#2": ["klyro:review"] }, { autoMerge: "true", holdNewDependencies: "false", readyFloor: "0" }, {
+        files: async () => {
+          throw new Error("boom");
+        },
+      });
+      w.gh.addPull("o/r#10", { closes: ["o/r#2"] });
+      await w.clerk().run();
+      w.clock.advance(SETTLE_MS);
+      const report = await w.clerk().run();
+      expect(w.gh.merges).toEqual([]);
+      expect(report.notes).toContain("o/r#10: could not read its files to check dependencies and sensitive paths (boom); not merged this run");
+    });
+
+    it("merges nothing when the clerk has no way to read a PR's files", async () => {
+      const w = await gated(null);
+      expect(w.gh.merges).toEqual([]);
+      expect(w.decision).toBeUndefined();
+      expect(w.report.notes).toContain("o/r#10: Klyro cannot read its files to check for sensitive paths; not merged this run");
+    });
+
+    it("asks about a PR whose file list reaches GitHub's cap of 3000, though none of them match", async () => {
+      const w = await gated(Array.from({ length: 3000 }, (_, i) => ({ filename: `src/gen/f${i}.ts`, status: "added" })));
+      expect(w.gh.merges).toEqual([]);
+      expect(w.decision?.posted.why).toMatch(/lists 3000 files or more, so its file list may be cut off/);
+      expect(factsOf(w.decision)).toContain("GitHub lists 3000 files or more for this PR, so its file list may be cut off and a sensitive file may not be shown");
+      expect((await w.state.read()).pullFiles["o/r#10"]).toMatchObject({ head: HEAD, capped: true });
+    });
+
+    it("matches a head read earlier against the current list: a glob the owner adds later makes it ask, with no new read", async () => {
+      let reads = 0;
+      const files = async (): Promise<PullFile[]> => {
+        reads += 1;
+        return changed("deploy/run.sh");
+      };
+      const w = await world({ "o/r#2": ["klyro:review"] }, { autoMerge: "true", readyFloor: "0" }, { inbox: true, files });
+      w.gh.addPull("o/r#10", { closes: ["o/r#2"] });
+      // The first merge fails after the files were read and found not sensitive.
+      w.clerkFail.merge = new Error("GitHub is down");
+      await w.clerk().run();
+      w.clock.advance(SETTLE_MS);
+      await w.clerk().run();
+      expect(reads).toBe(1);
+      expect((await w.state.read()).pullFiles["o/r#10"]).toMatchObject({ head: HEAD, names: ["deploy/run.sh"], capped: false });
+      w.clerkFail.merge = undefined;
+
+      w.clerkConfig.sensitivePaths = ["deploy/**"];
+      await w.clerk().run();
+      w.clock.advance(SETTLE_MS);
+      await w.clerk().run();
+      expect(w.gh.merges).toEqual([]);
+      expect(reads).toBe(1);
+      const [decision] = await w.inbox.store.list({ pr: "o/r#10" });
+      expect(factsOf(decision)).toContain("Sensitive file: deploy/run.sh");
+    });
+
+    it("does not merge a sensitive PR on an unsigned answer where the track requires signatures", async () => {
+      const w = await gated(changed(".github/workflows/ci.yml"), { switches: { requireSignature: "true" } });
+      const id = w.decision?.posted.id ?? "";
+      expect(id).not.toBe("");
+      await expect(w.inbox.answer(id, { chosen: "merge", by: "cli" })).rejects.toThrow(/answer it on the inbox page/);
+      await w.clerk().approveMerge(parseTicketRef("o/r#2"));
+      await w.clerk().run();
+      w.clock.advance(SETTLE_MS);
+      await w.clerk().run();
+      expect(w.gh.merges).toEqual([]);
+      expect(w.labels("o/r#2")).toEqual(["klyro:held"]);
+    });
   });
 
   it("does not count an approval on an older commit, by a reader without write access, or by the author", async () => {
@@ -1652,6 +2121,335 @@ describe("clerk", () => {
     pull.headRefOid = NEW_HEAD;
     await w.clerk().run();
     expect((await w.log()).map((e) => e.type)).toEqual(["conflicts", "ci-failed", "conflicts", "ci-failed"]);
+  });
+
+  describe("macOS re-run", () => {
+    const RERUN_KEY = `macos-rerun:o/r#10:${HEAD}`;
+    const readKey = (attempt: number) => `macos-read:o/r#10:${HEAD}:${attempt}`;
+    const RUN_URL = "https://github.com/o/r/actions/runs/7";
+    const MACOS_URL = `${RUN_URL}/job/2`;
+    const job = (name: string, fields: Partial<CiJob> = {}): CiJob => ({
+      name,
+      status: "completed",
+      conclusion: "success",
+      runnerName: "GitHub Actions 1",
+      steps: 9,
+      url: `${RUN_URL}/job/1`,
+      ...fields,
+    });
+    const lostMacos = (fields: Partial<CiJob> = {}) => job(MACOS_JOB, { conclusion: "cancelled", runnerName: "", steps: 0, url: MACOS_URL, ...fields });
+    const run = (jobs: CiJob[], fields: Partial<CiRun> = {}): CiRun => ({ id: 7, status: "completed", attempt: 1, url: RUN_URL, jobs, ...fields });
+    const LOST = run([job("Full check (ubuntu-latest)"), lostMacos()]);
+
+    /** A fake CI: `answer` is what the next read returns (or throws); reads and re-runs are counted. */
+    async function ciWorld(answer: CiRun | Error | undefined, checks: string | null = "FAILURE", dryRun = false) {
+      const ci = {
+        answer,
+        reads: 0,
+        reruns: [] as number[],
+        rerunError: undefined as Error | undefined,
+      };
+      const w = await world({ "o/r#2": ["klyro:review"] }, {}, {
+        ci: {
+          ciJobs: async () => {
+            ci.reads += 1;
+            if (ci.answer instanceof Error) throw ci.answer;
+            return ci.answer;
+          },
+          rerunFailedJobs: async (_pull, runId) => {
+            if (ci.rerunError !== undefined) throw ci.rerunError;
+            ci.reruns.push(runId);
+          },
+        },
+      });
+      w.gh.addPull("o/r#10", { closes: ["o/r#2"], checks });
+      const once = async () => {
+        const report = await w.clerk(dryRun).run();
+        w.clock.advance(60_000);
+        return report;
+      };
+      const sent = async () => (await w.state.read()).sent;
+      const failed = async () => (await w.log()).filter((e) => e.type === "ci-failed");
+      return { w, ci, once, sent, failed };
+    }
+
+    it("marks the head's checks done only once ci-failed goes out, not while it holds a macOS loss", async () => {
+      const done = `checks-done:o/r#10:${HEAD}`;
+      const held = await ciWorld(LOST);
+      await held.once();
+      expect(await held.failed()).toEqual([]);
+      expect(await held.sent()).not.toHaveProperty([done]);
+      const sentNow = await ciWorld(run([job("Full check (ubuntu-latest)", { conclusion: "failure" }), job(MACOS_JOB)]));
+      await sentNow.once();
+      expect(await sentNow.failed()).toHaveLength(1);
+      expect(await sentNow.sent()).toHaveProperty([done]);
+    });
+
+    it("marks a failing head done on a PR the clerk blocks before its checks (several tickets, another base)", async () => {
+      for (const fields of [{ closes: ["o/r#2", "o/r#3"] }, { baseRef: "develop" }]) {
+        const w = await world({ "o/r#2": ["klyro:review"], "o/r#3": ["klyro:review"] });
+        w.gh.addPull("o/r#10", { closes: ["o/r#2"], checks: "FAILURE", ...fields });
+        await w.clerk().run();
+        expect((await w.state.read()).sent, JSON.stringify(fields)).toHaveProperty([`checks-done:o/r#10:${HEAD}`]);
+      }
+    });
+
+    it("re-runs a runner-less macOS loss once, and holds ci-failed that run", async () => {
+      const { ci, once, sent, failed } = await ciWorld(LOST);
+      const report = await once();
+      expect(ci.reruns).toEqual([7]);
+      expect(report.actions).toContain(`re-run ${MACOS_JOB} on o/r#10 at ${HEAD.slice(0, 7)} (no runner)`);
+      expect(await sent()).toHaveProperty([RERUN_KEY]);
+      expect(await sent()).toHaveProperty([readKey(1)]);
+      expect(await failed()).toEqual([]);
+    });
+
+    it("waits for the re-run to complete, then sends ci-failed once on a second loss and never reads again", async () => {
+      const { ci, once, sent, failed } = await ciWorld(LOST);
+      await once();
+      // The re-run is queued: attempt 2 is not completed yet.
+      ci.answer = run([job("Full check (ubuntu-latest)"), job(MACOS_JOB, { status: "queued", conclusion: null, runnerName: null, steps: 0 })], { status: "in_progress", attempt: 2 });
+      await once();
+      expect(await sent()).not.toHaveProperty([readKey(2)]);
+      expect(await failed()).toEqual([]);
+      // GitHub still lists attempt 1 as completed: not counted.
+      ci.answer = LOST;
+      await once();
+      expect(await sent()).not.toHaveProperty([readKey(2)]);
+      expect(await failed()).toEqual([]);
+      // Lost again on attempt 2.
+      ci.answer = run([job("Full check (ubuntu-latest)"), lostMacos()], { attempt: 2 });
+      await once();
+      const events = await failed();
+      expect(events).toHaveLength(1);
+      expect(events[0]?.detail).toContain("got no runner twice");
+      expect(events[0]?.detail).toContain(`Run: ${RUN_URL}`);
+      expect(events[0]?.detail).toContain(`job: ${MACOS_URL}`);
+      expect(ci.reruns).toEqual([7]);
+      const reads = ci.reads;
+      await once();
+      expect(ci.reads).toBe(reads);
+      expect(await failed()).toHaveLength(1);
+      expect(ci.reruns).toEqual([7]);
+    });
+
+    it("waits while ci.yml is still running behind another workflow's failure, then re-runs its loss once", async () => {
+      const { ci, once, sent, failed } = await ciWorld(run([job("Full check (ubuntu-latest)", { status: "in_progress", conclusion: null })], { status: "in_progress" }));
+      await once();
+      expect(await sent()).not.toHaveProperty([readKey(1)]);
+      expect(await failed()).toEqual([]);
+      expect(ci.reruns).toEqual([]);
+      ci.answer = LOST;
+      await once();
+      await once();
+      expect(ci.reruns).toEqual([7]);
+      expect(await failed()).toEqual([]);
+    });
+
+    it("holds ci-failed for an incomplete run only up to MACOS_WAIT_MS, then sends it once", async () => {
+      const { w, ci, once, failed } = await ciWorld(run([job("Full check (ubuntu-latest)", { status: "in_progress", conclusion: null })], { status: "in_progress" }));
+      await once();
+      expect(await failed()).toEqual([]);
+      w.clock.advance(MACOS_WAIT_MS - 120_000);
+      await once();
+      expect(await failed()).toEqual([]);
+      const report = await once();
+      expect(report.notes).toContain("o/r#10: its ci.yml run has not completed in 60 minutes; ci-failed sent without waiting longer");
+      expect(await failed()).toHaveLength(1);
+      const reads = ci.reads;
+      const later = await once();
+      expect(ci.reads).toBe(reads);
+      expect(later.notes.filter((n) => n.includes("has not completed"))).toEqual([]);
+      expect(await failed()).toHaveLength(1);
+      expect(ci.reruns).toEqual([]);
+    });
+
+    it("waits afresh for a later run on the same head", async () => {
+      const inProgress = (id: number) => run([job("Full check (ubuntu-latest)", { status: "in_progress", conclusion: null })], { id, status: "in_progress" });
+      const { w, ci, once, sent, failed } = await ciWorld(inProgress(7));
+      await once();
+      // The checks leave failure before ci.yml completes; a later run on the head fails them again.
+      w.clock.advance(MACOS_WAIT_MS + 10 * 60_000);
+      ci.answer = inProgress(8);
+      await once();
+      expect(await failed()).toEqual([]);
+      ci.answer = run([job("Full check (ubuntu-latest)"), lostMacos()], { id: 8 });
+      await once();
+      expect(ci.reruns).toEqual([8]);
+      expect(await failed()).toEqual([]);
+      expect(await sent()).toHaveProperty([`macos-wait:o/r#10:${HEAD}:1:8:1`]);
+    });
+
+    it("waits afresh for attempt 2 after a long wait on attempt 1", async () => {
+      const { w, ci, once, failed } = await ciWorld(run([job("Full check (ubuntu-latest)", { status: "in_progress", conclusion: null }), lostMacos()], { status: "in_progress" }));
+      await once();
+      w.clock.advance(MACOS_WAIT_MS);
+      ci.answer = LOST;
+      await once();
+      expect(ci.reruns).toEqual([7]);
+      // GitHub still lists attempt 1: the wait for attempt 2 starts now, not when attempt 1's did.
+      await once();
+      expect(await failed()).toEqual([]);
+    });
+
+    it("bounds the wait for attempt 2 after a re-run too", async () => {
+      const { w, ci, once, failed } = await ciWorld(LOST);
+      await once();
+      ci.answer = LOST;
+      await once();
+      expect(await failed()).toEqual([]);
+      w.clock.advance(MACOS_WAIT_MS);
+      await once();
+      expect(await failed()).toHaveLength(1);
+      expect(ci.reruns).toEqual([7]);
+      // Given up on attempt 2: the head is not read again.
+      const reads = ci.reads;
+      await once();
+      expect(ci.reads).toBe(reads);
+    });
+
+    it("lets ci-failed go out as before for any other failure, reading once per head", async () => {
+      for (const jobs of [
+        [job("Full check (ubuntu-latest)"), lostMacos({ steps: 3 })],
+        [job("Full check (ubuntu-latest)", { conclusion: "failure" }), job(MACOS_JOB, { conclusion: "skipped", runnerName: "", steps: 0 })],
+        [job("Full check (ubuntu-latest)", { conclusion: "failure" }), lostMacos()],
+      ]) {
+        const { ci, once, sent, failed } = await ciWorld(run(jobs));
+        await once();
+        await once();
+        expect(ci.reruns).toEqual([]);
+        expect(ci.reads).toBe(1);
+        expect(await sent()).toHaveProperty([readKey(1)]);
+        const events = await failed();
+        expect(events).toHaveLength(1);
+        expect(events[0]?.detail).toBe(`o/r#10: checks failed on ${HEAD.slice(0, 7)}`);
+      }
+    });
+
+    it("reads nothing while checks pass or are pending", async () => {
+      for (const checks of ["SUCCESS", "PENDING"]) {
+        const { ci, once } = await ciWorld(LOST, checks);
+        await once();
+        await once();
+        expect(ci.reads).toBe(0);
+        expect(ci.reruns).toEqual([]);
+      }
+    });
+
+    it("notes a jobs read that throws, keys nothing, and sends ci-failed", async () => {
+      const { ci, once, sent, failed } = await ciWorld(new Error("Server Error"));
+      const report = await once();
+      expect(report.notes).toContain("o/r#10: could not read its CI jobs (Server Error); read again next run");
+      expect(await sent()).not.toHaveProperty([readKey(1)]);
+      expect(await failed()).toHaveLength(1);
+      expect(ci.reruns).toEqual([]);
+    });
+
+    it("notes a re-run POST that throws, keys no re-run, and sends ci-failed", async () => {
+      const { ci, once, sent, failed } = await ciWorld(LOST);
+      ci.rerunError = new Error("Resource not accessible by integration");
+      const report = await once();
+      expect(report.notes).toContain("o/r#10: the macOS re-run failed (Resource not accessible by integration)");
+      expect(await sent()).not.toHaveProperty([RERUN_KEY]);
+      expect(await failed()).toHaveLength(1);
+    });
+
+    it("lists the re-run in a dry run and makes no POST", async () => {
+      const { ci, once, failed } = await ciWorld(LOST, "FAILURE", true);
+      const report = await once();
+      expect(report.actions).toContain(`would re-run ${MACOS_JOB} on o/r#10 at ${HEAD.slice(0, 7)} (no runner)`);
+      expect(ci.reruns).toEqual([]);
+      expect(await failed()).toEqual([]);
+    });
+
+    it("counts a head with no ci.yml run as read, and sends ci-failed", async () => {
+      const { ci, once, sent, failed } = await ciWorld(undefined);
+      await once();
+      await once();
+      expect(ci.reads).toBe(1);
+      expect(await sent()).toHaveProperty([readKey(1)]);
+      expect(await failed()).toHaveLength(1);
+    });
+
+    const FAILED = () => run([job("Full check (ubuntu-latest)", { conclusion: "failure" }), job(MACOS_JOB)]);
+    const ciRunsOf = async (dir: string) => [...(await new CiRunStore({ stateDir: dir }).read())];
+
+    it("records the read run's URL in ci-runs.json with ci-failed, never on the event, and once per head", async () => {
+      const { w, once, failed } = await ciWorld(FAILED());
+      const at = w.clock.now();
+      await once();
+      const expected = [["o/r#2", { pr: "o/r#10", head: HEAD, url: RUN_URL, at }]];
+      expect(await ciRunsOf(w.dir)).toEqual(expected);
+      const events = await failed();
+      expect(events).toHaveLength(1);
+      expect(events[0]).not.toHaveProperty("url");
+      expect(JSON.stringify(events)).not.toContain("actions/runs");
+      await once();
+      expect(await ciRunsOf(w.dir)).toEqual(expected);
+    });
+
+    it("records the run of a second macOS loss", async () => {
+      const { w, ci, once } = await ciWorld(LOST);
+      await once();
+      ci.answer = run([job("Full check (ubuntu-latest)"), lostMacos()], { attempt: 2 });
+      const at = w.clock.now();
+      await once();
+      expect(await ciRunsOf(w.dir)).toEqual([["o/r#2", { pr: "o/r#10", head: HEAD, url: RUN_URL, at }]]);
+    });
+
+    it("records the run when the clerk gave up waiting for it to complete", async () => {
+      const { w, once, failed } = await ciWorld(run([job("Full check (ubuntu-latest)", { conclusion: "failure" }), job(MACOS_JOB)], { status: "in_progress" }));
+      await once();
+      w.clock.advance(MACOS_WAIT_MS);
+      const at = w.clock.now();
+      await once();
+      expect(await failed()).toHaveLength(1);
+      expect(await ciRunsOf(w.dir)).toEqual([["o/r#2", { pr: "o/r#10", head: HEAD, url: RUN_URL, at }]]);
+    });
+
+    it("records the run when GitHub refused the macOS re-run", async () => {
+      const { w, ci, once, failed } = await ciWorld(LOST);
+      ci.rerunError = new Error("Server Error");
+      const at = w.clock.now();
+      await once();
+      expect(await failed()).toHaveLength(1);
+      expect(await ciRunsOf(w.dir)).toEqual([["o/r#2", { pr: "o/r#10", head: HEAD, url: RUN_URL, at }]]);
+    });
+
+    it("records no run whose URL is not an Actions run of the PR's own repo", async () => {
+      for (const url of ["https://github.com/evil/r/actions/runs/7", "https://github.com.evil.example/o/r/actions/runs/7", "javascript:alert(1)", "https://github.com/o/r/actions/runs/7?x=1", "/Users/someone/.local/state/klyro/ci-runs.json"]) {
+        const { w, once, failed } = await ciWorld(run([job("Full check (ubuntu-latest)", { conclusion: "failure" }), job(MACOS_JOB)], { url }));
+        await once();
+        expect(await failed(), url).toHaveLength(1);
+        expect(() => statSync(ciRunsFile(w.dir)), url).toThrow();
+      }
+    });
+
+    it("writes no ci-runs.json when no run was read, with no CI host, or in a dry run", async () => {
+      for (const answer of [undefined, new Error("Server Error")]) {
+        const { w, once, failed } = await ciWorld(answer);
+        await once();
+        expect(await failed(), String(answer)).toHaveLength(1);
+        expect(() => statSync(ciRunsFile(w.dir))).toThrow();
+      }
+      const host = await world({ "o/r#2": ["klyro:review"] });
+      host.gh.addPull("o/r#10", { closes: ["o/r#2"], checks: "FAILURE" });
+      await host.clerk().run();
+      expect((await host.log()).filter((e) => e.type === "ci-failed")).toHaveLength(1);
+      expect(() => statSync(ciRunsFile(host.dir))).toThrow();
+      const dry = await ciWorld(FAILED(), "FAILURE", true);
+      await dry.once();
+      expect(() => statSync(ciRunsFile(dry.w.dir))).toThrow();
+    });
+
+    it("notes a ci-runs.json it cannot write by its error code only, and still sends ci-failed", async () => {
+      const { w, once, failed } = await ciWorld(FAILED());
+      await mkdir(ciRunsFile(w.dir), { recursive: true });
+      const report = await once();
+      expect(report.notes.some((n) => /^ci-runs\.json could not be written \(E[A-Z]+\); those CI runs get no link$/.test(n))).toBe(true);
+      expect(report.notes.some((n) => n.includes(w.dir))).toBe(false);
+      expect(await failed()).toHaveLength(1);
+    });
   });
 
   it("ignores a PR someone else opened, even a newer one, and merges the owner's", async () => {
@@ -2405,7 +3203,7 @@ describe("clerk", () => {
 
   describe("a done ticket's worker", () => {
     const worker = (ref: string, activity?: SessionView["activity"]): SessionView => ({
-      record: { name: `w-${parseIssueRef(ref).number}`, role: "worker", ref, cwd: "/w", startedAt: new Date(0).toISOString() },
+      record: { name: `w-${parseGitHubRef(ref).number}`, role: "worker", ref, cwd: "/w", startedAt: new Date(0).toISOString() },
       state: "running",
       ...(activity !== undefined ? { activity } : {}),
     });
@@ -3608,6 +4406,11 @@ describe("check runs from the owner's Klyro GitHub App", () => {
       }
     });
 
+    it("maps each role to its runtime's screen reader and name, as createClerk passes them (screens: clerkScreens(config))", () => {
+      const screens = clerkScreens(parseConfig({}));
+      for (const role of ["worker", "manager", "triage"] as const) expect(screens(role)).toEqual({ reader: CLAUDE_CODE_SCREEN, runtimeName: "Claude Code" });
+    });
+
     it("reads the App's runs from github.checksApp.id when createClerk builds it", async () => {
       for (const [id, expected] of [
         [APP, { withChecks: true, checksApp: APP }],
@@ -3628,6 +4431,68 @@ describe("check runs from the owner's Klyro GitHub App", () => {
         expect(linked.length).toBeGreaterThan(0);
         for (const request of linked) expect(request.variables).toMatchObject(expected);
       }
+    });
+
+    describe("the linked pull request cache it writes", () => {
+      /** A clerk createClerk builds, on a track of tickets in review, each with one PR. */
+      async function built(tickets: number[], options: { dryRun?: boolean; failOn?: number } = {}) {
+        const gh = new FakeGitHub();
+        const paths = await tempPaths();
+        const clock = new FakeClock();
+        await mkdir(paths.configDir, { recursive: true });
+        await writeFile(paths.configFile, JSON.stringify({}));
+        gh.addIssue(TRACK, { labels: ["klyro:track"], subIssues: tickets.map((n) => `o/r#${n}`) });
+        for (const n of tickets) {
+          gh.addIssue(`o/r#${n}`, { labels: ["klyro:review"], body: briefed(`o/r#${n}`) });
+          gh.addPull(`o/r#${10 + n}`, { closes: [`o/r#${n}`] });
+        }
+        await new TrackRegistry(join(paths.configDir, "tracks.json")).add(parseTicketRef(TRACK), new Date(clock.now()));
+        const fetch: typeof gh.fetch = async (input, init) => {
+          // One ticket's linked PR read fails, as a GitHub error would.
+          if (options.failOn !== undefined && typeof init?.body === "string" && init.body.includes("KlyroLinkedPulls") && init.body.includes(`"number":${options.failOn}`)) {
+            return new Response(JSON.stringify({ data: null, errors: [{ message: "Something went wrong" }] }), { status: 200, headers: { "content-type": "application/json" } });
+          }
+          return gh.fetch(input, init);
+        };
+        const clerk = await createClerk(
+          { env: { GITHUB_TOKEN: "t" }, paths, run: fakeRunner((program) => (program === "tmux" ? { code: 1, stderr: "no server running" } : undefined)).run, github: { fetch, throttle: false }, clock },
+          options.dryRun === true ? { dryRun: true } : {},
+        );
+        return { gh, paths, clock, clerk };
+      }
+      const cached = (cacheDir: string, n: number, now: number) => getLinked(cacheDir, parseTicketRef(`o/r#${n}`), now);
+      const files = async (cacheDir: string) => readdir(join(cacheDir, "pulls")).catch(() => [] as string[]);
+
+      it("keeps one file per open ticket it read", async () => {
+        const { gh, paths, clock, clerk } = await built([2, 3]);
+        await clerk.run();
+        expect(gh.requests.filter((r) => r.operation === "KlyroLinkedPulls").length).toBeGreaterThanOrEqual(2);
+        expect(await files(paths.cacheDir)).toHaveLength(2);
+        expect(await cached(paths.cacheDir, 2, clock.now())).toEqual([expect.objectContaining({ ref: parseChangeRef("o/r#12"), state: "open", author: "owner", headRef: "klyro/12", baseRef: "main" })]);
+        expect(await cached(paths.cacheDir, 3, clock.now())).toEqual([expect.objectContaining({ ref: parseChangeRef("o/r#13") })]);
+      });
+
+      it("writes nothing for a ticket whose read failed", async () => {
+        const { paths, clock, clerk } = await built([2, 3], { failOn: 3 });
+        await clerk.run().catch(() => undefined);
+        expect(await cached(paths.cacheDir, 3, clock.now())).toBeUndefined();
+        expect(await files(paths.cacheDir)).toHaveLength(1);
+      });
+
+      it("writes nothing on a dry run, though it reads each ticket's PRs", async () => {
+        const { gh, paths, clerk } = await built([2, 3], { dryRun: true });
+        await clerk.run();
+        expect(gh.requests.filter((r) => r.operation === "KlyroLinkedPulls").length).toBeGreaterThanOrEqual(2);
+        expect(await files(paths.cacheDir)).toEqual([]);
+      });
+
+      it("makes the folder owner-only and each file owner-only", async () => {
+        const { paths, clerk } = await built([2]);
+        await clerk.run();
+        expect(statSync(join(paths.cacheDir, "pulls")).mode & 0o777).toBe(0o700);
+        const [name] = await files(paths.cacheDir);
+        expect(statSync(join(paths.cacheDir, "pulls", name ?? "")).mode & 0o777).toBe(0o600);
+      });
     });
 
     it("reads no App run as changes requested while GitHub holds more of the App's runs than were read", async () => {
@@ -3790,8 +4655,8 @@ describe("runner CLI overlap hold", () => {
     return { gh, klyro, events, addTrack };
   }
 
-  const view = (ref: IssueRef): SessionView => ({
-    record: { name: `w-${ref.number}`, role: "worker", ref: formatIssueRef(ref), cwd: "/w", startedAt: "2026-12-10T12:00:00.000Z" },
+  const view = (ref: TicketRef): SessionView => ({
+    record: { name: `w-${githubParts(ref).number}`, role: "worker", ref: formatTicketRef(ref), cwd: "/w", startedAt: "2026-12-10T12:00:00.000Z" },
     state: "running",
   });
 
@@ -3911,5 +4776,430 @@ describe("events CLI", () => {
     };
     await buildProgram(deps).parseAsync(["node", "klyro", "events", "wait", TRACK]);
     expect(output.split("\n")[0]).toBe("TRIMMED 1001 older events were dropped from the log before they were read");
+  });
+});
+
+describe("clerk: carry-on lines and the nudge", () => {
+  const W = "w-2";
+  const NUDGE = (m: number, ticket = "o/r#2", status = "working") =>
+    `Klyro: you have been idle for ${m} minutes while ${ticket} is ${status}. Carry on with your ticket's next step. If you wait on something, record it with \`klyro worker waiting ci|review|compact\` before you end your turn; if you are stuck, ask with \`klyro worker ask\`.`;
+  const CHECKS = "Klyro: the checks on o/r#10 finished. Carry on with your ticket's next step.";
+  const REVIEW = "Klyro: o/r#10 has a review that asks for changes. Carry on with your ticket's next step.";
+  const worker = (name: string, ref: string, since: number): SessionView => ({
+    record: { name, role: "worker", ref, cwd: "/w", startedAt: new Date(0).toISOString(), track: TRACK },
+    state: "running",
+    activity: { state: "idle", since },
+  });
+  const manager: SessionView = { record: { name: "m-1", role: "manager", ref: TRACK, cwd: "/w", startedAt: new Date(0).toISOString() }, state: "running", activity: { state: "idle", since: 0 } };
+  const idleEvents = async (w: Awaited<ReturnType<typeof world>>) => (await w.log()).filter((e) => e.type === "worker-idle");
+  const saved = async (w: Awaited<ReturnType<typeof world>>) => new ClerkStateStore(join(w.dir, "clerk.json")).read();
+  /** A wait as the hooks leave it after the worker's turn ended: recorded by `klyro worker waiting`, then stopped (and any other fields set) through the same validated, locked update the stop hook uses. */
+  const stoppedWait = async (w: Awaited<ReturnType<typeof world>>, name: string, wait: Partial<Wait> & Pick<Wait, "on">) => {
+    const at = wait.at ?? w.clock.now();
+    await recordWait(w.dir, name, { on: wait.on, at, ...(wait.on !== "compact" ? { head: wait.head ?? HEAD } : {}) });
+    await updateWait(w.dir, name, (recorded) => ({ ...recorded, stoppedAt: at, ...wait }));
+  };
+
+  /** A working ticket whose draft PR o/r#10 is on HEAD with `checks`, and its idle worker. */
+  const ciWorld = async (checks: string | null = "SUCCESS") => {
+    const w = await world({ "o/r#2": ["klyro:working"] }, { readyFloor: "0" });
+    const pull = w.gh.addPull("o/r#10", { closes: ["o/r#2"], isDraft: true, checks });
+    w.typing.screen = EMPTY_SCREEN;
+    w.sessions.push(manager, worker(W, "o/r#2", w.clock.now() - REPORT_AFTER_MS));
+    return { ...w, pull };
+  };
+
+  it("tells an idle worker whose ci wait's head is done once, with no worker-idle event that run", async () => {
+    const w = await ciWorld();
+    await stoppedWait(w, W, { on: "ci" });
+    await w.clerk().run();
+    expect(w.typing.sent).toEqual([[W, CHECKS]]);
+    expect(await idleEvents(w)).toEqual([]);
+    expect((await readWait(w.dir, W))?.sentAt).toBe(w.clock.now());
+    // Still idle: the line is not sent again.
+    await w.clerk().run();
+    expect(w.typing.sent).toEqual([[W, CHECKS]]);
+  });
+
+  it("marks a head's checks done only when they passed or failed", async () => {
+    for (const [checks, done] of [["SUCCESS", true], ["FAILURE", true], ["PENDING", false], [null, false]] as const) {
+      const w = await ciWorld(checks);
+      await w.clerk().run();
+      expect((await saved(w)).sent[`checks-done:o/r#10:${HEAD}`] !== undefined, String(checks)).toBe(done);
+    }
+  });
+
+  it("sends nothing for a ci wait on another head, or whose head's checks are not done", async () => {
+    const other = await ciWorld();
+    await stoppedWait(other, W, { on: "ci", head: "b".repeat(40) });
+    await other.clerk().run();
+    const none = await ciWorld(null);
+    await stoppedWait(none, W, { on: "ci" });
+    await none.clerk().run();
+    expect([...other.typing.sent, ...none.typing.sent]).toEqual([]);
+    // The stopped wait holds the nudge back too; the worker-idle event goes out as before.
+    expect(await idleEvents(other)).toHaveLength(1);
+  });
+
+  it("sends no carry-on line over a typed line, and leaves sentAt unset", async () => {
+    const w = await ciWorld();
+    w.typing.screen = TYPED_SCREEN;
+    await stoppedWait(w, W, { on: "ci" });
+    await w.clerk().run();
+    expect(w.typing.sent).toEqual([]);
+    expect(await readWait(w.dir, W)).not.toHaveProperty("sentAt");
+  });
+
+  it("says in a dry run only what a real run would send: nothing over a typed line", async () => {
+    const w = await ciWorld();
+    await w.clerk().run();
+    w.typing.screen = TYPED_SCREEN;
+    await stoppedWait(w, W, { on: "ci" });
+    const report = await w.clerk(true).run();
+    expect(report.actions.filter((a) => a.includes("carry on"))).toEqual([]);
+  });
+
+  it("notes a carry-on send that failed, leaves no sentAt, and sends on the next run", async () => {
+    const w = await ciWorld();
+    await stoppedWait(w, W, { on: "ci" });
+    w.typing.sendError = new Error("w-2 shows a Claude Code menu");
+    const report = await w.clerk().run();
+    expect(report.notes).toContain("w-2: carry-on not sent (w-2 shows a Claude Code menu)");
+    expect(await readWait(w.dir, W)).not.toHaveProperty("sentAt");
+    w.typing.sendError = undefined;
+    await w.clerk().run();
+    expect(w.typing.sent).toEqual([[W, CHECKS]]);
+  });
+
+  /** A ticket in review whose PR o/r#10 has changes requested by alice at `reviewAt`, and its idle worker. */
+  const reviewWorld = async (reviewAt: string) => {
+    const w = await world({ "o/r#2": ["klyro:review"] }, { readyFloor: "0" });
+    const pull = w.gh.addPull("o/r#10", {
+      closes: ["o/r#2"],
+      reviewDecision: "CHANGES_REQUESTED",
+      reviews: [{ state: "CHANGES_REQUESTED", oid: HEAD, by: "alice", id: "R1", at: reviewAt }],
+    });
+    w.typing.screen = EMPTY_SCREEN;
+    return { ...w, pull };
+  };
+  const iso = (ms: number) => new Date(ms).toISOString();
+
+  it("tells a worker whose review wait got a newer review once", async () => {
+    const w = await reviewWorld("2026-12-10T10:00:00Z");
+    await w.clerk().run();
+    w.sessions.push(manager, worker(W, "o/r#2", w.clock.now()));
+    await stoppedWait(w, W, { on: "review" });
+    w.clock.advance(REPORT_AFTER_MS);
+    w.pull.reviews = [...w.pull.reviews, { state: "CHANGES_REQUESTED", oid: HEAD, by: "bob", id: "R2", at: iso(w.clock.now()) }];
+    await w.clerk().run();
+    expect(w.typing.sent).toEqual([[W, REVIEW]]);
+    await w.clerk().run();
+    expect(w.typing.sent).toEqual([[W, REVIEW]]);
+  });
+
+  it("sends nothing for a review wait recorded after the last review", async () => {
+    const w = await reviewWorld("2026-12-10T10:00:00Z");
+    await w.clerk().run();
+    w.sessions.push(manager, worker(W, "o/r#2", w.clock.now()));
+    await stoppedWait(w, W, { on: "review" });
+    w.clock.advance(REPORT_AFTER_MS);
+    await w.clerk().run();
+    expect(w.typing.sent).toEqual([]);
+  });
+
+  it("tells a worker whose review came after its wait but before the clerk first saw the PR", async () => {
+    const w = await world({ "o/r#2": ["klyro:review"] }, { readyFloor: "0" });
+    const waitAt = w.clock.now() - 10 * 60_000;
+    w.gh.addPull("o/r#10", {
+      closes: ["o/r#2"],
+      reviewDecision: "CHANGES_REQUESTED",
+      reviews: [{ state: "CHANGES_REQUESTED", oid: HEAD, by: "alice", id: "R1", at: iso(waitAt + 60_000) }],
+    });
+    w.typing.screen = EMPTY_SCREEN;
+    w.sessions.push(manager, worker(W, "o/r#2", waitAt));
+    await stoppedWait(w, W, { on: "review", at: waitAt });
+    await w.clerk().run();
+    expect((await saved(w)).reviewSeen["o/r#10"]?.markAt).toBe(0);
+    expect(w.typing.sent).toEqual([[W, REVIEW]]);
+  });
+
+  /** A working ticket with no PR, and its worker idle for `minutes`. */
+  const idleWorld = async (minutes = 3, status = "klyro:working") => {
+    const w = await world({ "o/r#2": [status] }, { readyFloor: "0" });
+    w.typing.screen = EMPTY_SCREEN;
+    const since = w.clock.now() - minutes * 60_000;
+    w.sessions.push(manager, worker(W, "o/r#2", since));
+    return { ...w, since };
+  };
+
+  it("nudges a worker idle with no wait once, then sends the worker-idle event on the next run", async () => {
+    const w = await idleWorld();
+    const report = await w.clerk().run();
+    expect(w.typing.sent).toEqual([[W, NUDGE(3)]]);
+    expect(report.actions).toContain("nudge w-2");
+    expect(await idleEvents(w)).toEqual([]);
+    expect((await saved(w)).sent[`nudge:w-2:${w.since}`]).toBe(w.clock.now());
+    w.clock.advance(10 * 60_000);
+    await w.clerk().run();
+    expect(w.typing.sent).toHaveLength(1);
+    expect(await idleEvents(w)).toHaveLength(1);
+  });
+
+  it("raises nothing on the nudge run, even with no manager listening", async () => {
+    const w = await idleWorld();
+    w.sessions.splice(0, 1);
+    await w.clerk().run();
+    expect(w.typing.sent).toHaveLength(1);
+    expect(Object.values((await saved(w)).escalated)).toEqual([]);
+  });
+
+  it("sends no worker-idle event for a worker that went back to work after its nudge", async () => {
+    const w = await idleWorld();
+    await w.clerk().run();
+    w.sessions[1] = { ...worker(W, "o/r#2", 0), activity: { state: "working", since: w.clock.now() } };
+    w.clock.advance(10 * 60_000);
+    await w.clerk().run();
+    expect(await idleEvents(w)).toEqual([]);
+  });
+
+  it("nudges no worker whose runtime's reader sees a typed line on an empty box", async () => {
+    const reader: ScreenReader = { ...CLAUDE_CODE_SCREEN, typedText: () => "x" };
+    const w = await world({ "o/r#2": ["klyro:working"] }, { readyFloor: "0" }, { screens: () => ({ reader, runtimeName: "Other AI" }) });
+    w.typing.screen = EMPTY_SCREEN;
+    w.sessions.push(manager, worker(W, "o/r#2", w.clock.now() - 3 * 60_000));
+    await w.clerk().run();
+    expect(w.typing.sent).toEqual([]);
+    // The same world with Claude Code's reader nudges it.
+    const plain = await idleWorld();
+    await plain.clerk().run();
+    expect(plain.typing.sent).toEqual([[W, NUDGE(3)]]);
+  });
+
+  it("nudges a worker whose compaction is done, and one whose screen shows only the grey suggestion", async () => {
+    const compacted = await idleWorld();
+    await stoppedWait(compacted, W, { on: "compact", compactedAt: compacted.clock.now() - 60_000 });
+    await compacted.clerk().run();
+    const grey = await idleWorld();
+    grey.typing.screen = GREY_SCREEN;
+    await grey.clerk().run();
+    expect([...compacted.typing.sent, ...grey.typing.sent]).toEqual([[W, NUDGE(3)], [W, NUDGE(3)]]);
+  });
+
+  it("nudges a worker idle in review with changes requested, and sends it no worker-idle event", async () => {
+    const w = await reviewWorld("2026-12-10T10:00:00Z");
+    w.sessions.push(manager, worker(W, "o/r#2", w.clock.now() - 5 * 60_000));
+    await w.clerk().run();
+    expect(w.typing.sent).toEqual([[W, NUDGE(5, "o/r#2", "review")]]);
+    w.clock.advance(10 * 60_000);
+    await w.clerk().run();
+    expect(await idleEvents(w)).toEqual([]);
+  });
+
+  it("does not nudge a worker in review the watchdog already messaged in this idle spell", async () => {
+    const w = await reviewWorld("2026-12-10T10:00:00Z");
+    const since = w.clock.now() - 5 * 60_000;
+    w.sessions.push(manager, worker(W, "o/r#2", since));
+    const s = await saved(w);
+    s.stallFixes.push({ at: since, session: W, track: TRACK, ticket: "o/r#2", pr: "o/r#10", head: HEAD, cause: "review-finding", action: "message", what: "seeded", outcome: "pending" });
+    await new ClerkStateStore(join(w.dir, "clerk.json")).write(s, w.clock.now());
+    await w.clerk().run();
+    expect(w.typing.sent).toEqual([]);
+  });
+
+  it("does not nudge over a typed line or an unreadable screen; the worker-idle event goes out instead", async () => {
+    const typed = await idleWorld();
+    typed.typing.screen = TYPED_SCREEN;
+    await typed.clerk().run();
+    const unread = await idleWorld();
+    unread.typing.screen = undefined;
+    await unread.clerk().run();
+    expect([...typed.typing.sent, ...unread.typing.sent]).toEqual([]);
+    expect(await idleEvents(unread)).toHaveLength(1);
+  });
+
+  it("does not nudge a worker whose stopped ci wait has not fired", async () => {
+    const w = await idleWorld();
+    await stoppedWait(w, W, { on: "ci" });
+    await w.clerk().run();
+    expect(w.typing.sent).toEqual([]);
+    expect(await idleEvents(w)).toHaveLength(1);
+  });
+
+  it("notes a nudge it could not send, and the worker-idle event goes out on that run", async () => {
+    const w = await idleWorld();
+    w.typing.sendError = new Error("w-2 is gone");
+    const report = await w.clerk().run();
+    expect(report.notes).toContain("w-2: nudge not sent (w-2 is gone)");
+    expect(await idleEvents(w)).toHaveLength(1);
+    expect((await saved(w)).sent[`nudge:w-2:${w.since}`]).toBeUndefined();
+  });
+
+  it("only says what it would send in a dry run", async () => {
+    const w = await world({ "o/r#2": ["klyro:working"], "o/r#3": ["klyro:working"] }, { readyFloor: "0" });
+    w.gh.addPull("o/r#10", { closes: ["o/r#3"], isDraft: true, checks: "SUCCESS" });
+    w.typing.screen = EMPTY_SCREEN;
+    w.sessions.push(manager, worker("w-2", "o/r#2", w.clock.now() - 3 * 60_000), worker("w-3", "o/r#3", w.clock.now() - 3 * 60_000));
+    // A real run first records the head's checks as done, without a wait to act on.
+    await w.clerk().run();
+    w.typing.sent.length = 0;
+    await writeFile(join(w.dir, "clerk.json"), JSON.stringify({ ...(await saved(w)), sent: Object.fromEntries(Object.entries((await saved(w)).sent).filter(([k]) => !k.startsWith("nudge:"))) }));
+    await stoppedWait(w, "w-3", { on: "ci" });
+    const before = await readFile(waitFile(w.dir, "w-3"), "utf8");
+    const report = await w.clerk(true).run();
+    expect(report.actions).toEqual(expect.arrayContaining(["would nudge w-2", "would tell w-3 to carry on (ci)"]));
+    expect(w.typing.sent).toEqual([]);
+    expect(await readFile(waitFile(w.dir, "w-3"), "utf8")).toBe(before);
+    expect(Object.keys((await saved(w)).sent).filter((k) => k.startsWith("nudge:"))).toEqual([]);
+  });
+});
+
+describe("the budget guard", () => {
+  /** Writes a client line that says graphql is at 999/5000 until 30 minutes from now. */
+  const lowBudget = (w: { dir: string; clock: FakeClock }): number => {
+    const reset = Math.floor(w.clock.now() / 1000) + 1800;
+    appendBudget(w.dir, { src: "client", cmd: "klyro", resource: "graphql", used: 4001, remaining: 999, limit: 5000, reset }, w.clock.now());
+    return reset;
+  };
+  const marks = async (dir: string): Promise<string[]> => (await readdir(join(dir, BUDGET_DIR))).filter((n) => n.startsWith("guard-"));
+  const guardLog = async (dir: string): Promise<string[]> => (await readFile(join(dir, BUDGET_DIR, GUARD_LOG), "utf8")).split("\n").filter((l) => l !== "");
+
+  describe("runner", () => {
+    it("reads nothing below 20% of the budget, says so, and logs once per window", async () => {
+      const w = await world({ "o/r#3": ["klyro:ready"] });
+      const reset = lowBudget(w);
+      const outcome = await w.runner().run();
+      expect(outcome).toEqual({ kind: "budget", resource: "graphql", reset, percent: 20 });
+      expect(w.gh.requests).toEqual([]);
+      expect(w.labels("o/r#3")).toEqual(["klyro:ready"]);
+      expect(outcomeLines(outcome)).toEqual([`GitHub's graphql budget is below 20% until ${new Date(reset * 1000).toISOString().slice(11, 16)} UTC; the runner reads nothing until then.`]);
+      await w.runner().run();
+      expect(await marks(w.dir)).toEqual([`guard-runner-graphql-${reset}`]);
+      expect(await guardLog(w.dir)).toHaveLength(1);
+    });
+
+    it("still claims a ticket the owner names", async () => {
+      const w = await world({ "o/r#3": ["klyro:ready"] });
+      lowBudget(w);
+      expect((await w.runner().claimTicket(parseTicketRef("o/r#3"))).ticket).toEqual(parseTicketRef("o/r#3"));
+      expect(w.labels("o/r#3")).toEqual(["klyro:working"]);
+    });
+
+    it("still answers a peek, which reads the track", async () => {
+      const w = await world({ "o/r#3": ["klyro:ready"] });
+      lowBudget(w);
+      const peek = await w.runner().peek({ overlaps: false });
+      expect(w.gh.requests.length).toBeGreaterThan(0);
+      expect(peek).toMatchObject({ held: [] });
+      expect(await marks(w.dir)).toEqual([]);
+    });
+
+    it("runs as before when the budget record cannot be read", async () => {
+      const w = await world({ "o/r#3": ["klyro:ready"] });
+      await writeFile(join(w.dir, BUDGET_DIR), "not a folder");
+      expect(await w.runner().run()).toMatchObject({ kind: "ran", claimed: [parseTicketRef("o/r#3")] });
+    });
+
+    it("runs as before above the threshold", async () => {
+      const w = await world({ "o/r#3": ["klyro:ready"] });
+      appendBudget(w.dir, { src: "client", cmd: "klyro", resource: "graphql", used: 4000, remaining: 1000, limit: 5000, reset: Math.floor(w.clock.now() / 1000) + 1800 }, w.clock.now());
+      expect(await w.runner().run()).toMatchObject({ kind: "ran", claimed: [parseTicketRef("o/r#3")] });
+    });
+  });
+
+  describe("clerk", () => {
+    it("reads only tickets that had an open PR, keeps review waits, and still merges", async () => {
+      const w = await world({ "o/r#2": ["klyro:review"], "o/r#3": ["klyro:working"] }, { autoMerge: "true", readyFloor: "0" });
+      w.gh.addPull("o/r#10", { closes: ["o/r#2"] });
+      await w.clerk().run();
+      expect((await w.state.read()).tickets["o/r#2"]?.pull).toBeDefined();
+      expect((await w.state.read()).tickets["o/r#3"]?.pull).toBeUndefined();
+      // A review wait of a PR this run will not read.
+      const seeded = await w.state.read();
+      seeded.gateMissingSince["o/r#11#review"] = { head: HEAD, since: w.clock.now() };
+      await w.state.write(seeded, w.clock.now());
+
+      w.clock.advance(SETTLE_MS);
+      const reset = lowBudget(w);
+      w.gh.requests.length = 0;
+      const report = await w.clerk().run();
+      const linked = w.gh.requests.filter((r) => r.operation === "KlyroLinkedPulls");
+      expect(linked.map((r) => r.variables?.number)).toEqual([2]);
+      expect(report.notes).toContain(`GitHub's graphql budget is below 20% until ${new Date(reset * 1000).toISOString().slice(11, 16)} UTC: read only tickets with an open PR`);
+      expect((await w.state.read()).gateMissingSince["o/r#11#review"]).toEqual({ head: HEAD, since: expect.any(Number) });
+      expect(w.gh.merges).toEqual([{ pull: "o/r#10", merge_method: "squash", sha: HEAD }]);
+
+      await w.clerk().run();
+      expect(await marks(w.dir)).toEqual([`guard-clerk-graphql-${reset}`]);
+      expect(await guardLog(w.dir)).toHaveLength(1);
+    });
+
+    it("keeps a ticket's open PR on record when its read fails or the owner holds it, so a later low run still reads it", async () => {
+      const w = await world({ "o/r#2": ["klyro:review"] }, { readyFloor: "0" });
+      w.gh.addPull("o/r#10", { closes: ["o/r#2"], checks: "PENDING" });
+      await w.clerk().run();
+      expect((await w.state.read()).tickets["o/r#2"]?.pull?.pr).toBe("o/r#10");
+      lowBudget(w);
+
+      w.clerkFail.linked = new Error("rate limited");
+      const failed = await w.clerk().run();
+      expect(failed.notes).toContain("o/r#2: rate limited");
+      expect((await w.state.read()).tickets["o/r#2"]?.pull?.pr).toBe("o/r#10");
+
+      w.clerkFail.linked = undefined;
+      w.gh.issue("o/r#2").labels = ["klyro:held"];
+      await w.clerk().run();
+      expect((await w.state.read()).tickets["o/r#2"]?.pull?.pr).toBe("o/r#10");
+
+      w.gh.issue("o/r#2").labels = ["klyro:review"];
+      w.gh.requests.length = 0;
+      await w.clerk().run();
+      expect(w.gh.requests.filter((r) => r.operation === "KlyroLinkedPulls").map((r) => r.variables?.number)).toEqual([2]);
+    });
+
+    it("drops the PR of a ticket it read in full, a clerk hold included, once that PR is closed", async () => {
+      const w = await world({ "o/r#2": ["klyro:review"] }, { readyFloor: "0" });
+      const pull = w.gh.addPull("o/r#10", { closes: ["o/r#2"], checks: "PENDING" });
+      await w.clerk().run();
+      expect((await w.state.read()).tickets["o/r#2"]?.pull?.pr).toBe("o/r#10");
+      const held = await w.state.read();
+      held.heldForMerge["o/r#2"] = w.clock.now();
+      await w.state.write(held, w.clock.now());
+      w.gh.issue("o/r#2").labels = ["klyro:held"];
+      pull.state = "CLOSED";
+      lowBudget(w);
+      w.gh.requests.length = 0;
+      await w.clerk().run();
+      expect(w.gh.requests.filter((r) => r.operation === "KlyroLinkedPulls").map((r) => r.variables?.number)).toEqual([2]);
+      expect((await w.state.read()).tickets["o/r#2"]?.pull).toBeUndefined();
+    });
+
+    it("keeps an open PR on record when a step after the read fails", async () => {
+      const w = await world({ "o/r#2": ["klyro:review"] }, { readyFloor: "0" }, { inbox: true });
+      w.gh.addPull("o/r#10", { closes: ["o/r#2"], checks: "PENDING" });
+      await w.clerk().run();
+      expect((await w.state.read()).tickets["o/r#2"]?.pull?.pr).toBe("o/r#10");
+      lowBudget(w);
+      vi.spyOn(w.inbox.store, "list").mockRejectedValue(new Error("decisions locked"));
+      const report = await w.clerk().run();
+      expect(report.notes).toContain("o/r#2: decisions locked");
+      expect((await w.state.read()).tickets["o/r#2"]?.pull?.pr).toBe("o/r#10");
+    });
+
+    it("reads every ticket when the budget record cannot be read", async () => {
+      const w = await world({ "o/r#2": ["klyro:working"] }, { readyFloor: "0" });
+      await writeFile(join(w.dir, BUDGET_DIR), "not a folder");
+      w.gh.addPull("o/r#10", { closes: ["o/r#2"], checks: "PENDING" });
+      const report = await w.clerk().run();
+      expect(report.notes.some((n) => n.includes("budget"))).toBe(false);
+      expect(w.labels("o/r#2")).toEqual(["klyro:review"]);
+    });
+
+    it("writes no mark in a dry run", async () => {
+      const w = await world({ "o/r#2": ["klyro:review"] }, { readyFloor: "0" });
+      lowBudget(w);
+      const report = await w.clerk(true).run();
+      expect(report.notes.some((n) => n.includes("read only tickets with an open PR"))).toBe(true);
+      expect(await marks(w.dir)).toEqual([]);
+    });
   });
 });

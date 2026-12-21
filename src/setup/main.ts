@@ -9,7 +9,6 @@ import { resolvePaths } from "../paths.js";
 import { detectPlatform } from "../platform/index.js";
 import { TAILSCALE_CANDIDATES } from "../remote/tailscale.js";
 import { CLONE_ROOT } from "../root.js";
-import { formatIssueRef } from "../tickets/ref.js";
 import { TrackRegistry } from "../tracks/registry.js";
 import { findOnPath, ownerPath, portFree, StoppedError, Terminal } from "./terminal.js";
 import { type Captured, runWizard } from "./wizard.js";
@@ -53,7 +52,7 @@ try {
     state: {
       settings: async () => {
         const { config } = await loadConfig(paths.configFile);
-        return { runtime: config.sessions.runtime, timeZone: config.timeZone, maxWorkingSessions: config.maxWorkingSessions, inboxPort: config.inbox.port, remoteEnabled: config.remote.enabled };
+        return { timeZone: config.timeZone, maxWorkingSessions: config.maxWorkingSessions, inboxPort: config.inbox.port, remoteEnabled: config.remote.enabled };
       },
       passkeyRegistered: async () => (await new PasskeyStore(join(paths.stateDir, "passkey.json")).read()) !== undefined,
       jobsInstalled: async () => (await Promise.all(JOBS.map((job) => scheduler.status(job.name)))).every((status) => status.installed),

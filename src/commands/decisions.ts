@@ -5,10 +5,10 @@ import { Tailscale } from "../remote/tailscale.js";
 import { startRemoteServer } from "../web/remote.js";
 import { systemClock } from "../clock.js";
 import { loadConfig } from "../config.js";
-import { type ContextDeps, createInbox, createWebViews, enrollmentStore, eventBus, feedWatch, rolesSource, serveRecordStore, sessionTerminals, settingsService, trackRegistry, updatesService } from "../context.js";
+import { type ContextDeps, createInbox, identityStore, createWebViews, enrollmentStore, eventBus, feedWatch, rolesSource, serveRecordStore, sessionTerminals, settingsService, trackRegistry, updatesService } from "../context.js";
 import { LiveFeed } from "../web/feed.js";
 import type { DecisionView } from "../decisions/inbox.js";
-import { isTrustDecision, optionLabel } from "../decisions/model.js";
+import { isClerkFindingQuestion, isTrustDecision, optionLabel } from "../decisions/model.js";
 import { startInboxServer, TRUST_ONLY_CLERK, withdraw } from "../web/server.js";
 import { awayControl, portalActions } from "../web/actions.js";
 import { clerkAfterMergeAnswer } from "../web/merge-answer.js";
@@ -108,6 +108,7 @@ export function registerDecisionCommands(program: Command, deps: ContextDeps, io
       const box = await inbox();
       const view = await box.view(id);
       if (isTrustDecision(view.decision)) throw new Error(TRUST_ONLY_CLERK(id));
+      if (isClerkFindingQuestion(view.decision)) throw new Error(`${id} is the clerk's held-finding question; only Klyro's clerk acts on it`);
       if (!view.settled) throw new Error(`${id} has no answer you may act on: ${formatState(view)}`);
       await box.store.acted(id, option);
       print(`Recorded: ${id} acted on with ${option}.`);
@@ -118,7 +119,12 @@ export function registerDecisionCommands(program: Command, deps: ContextDeps, io
     .description("Take a decision back, so a late answer is refused")
     .requiredOption("--reason <text>", "why it is no longer needed")
     .action(async (id: string, options: { reason: string }) => {
-      print((await withdraw(await inbox(), id, options.reason)).text);
+      const box = await inbox();
+      // Only the owner's Decisions page (which calls withdraw() directly) or the clerk takes one back: a session must not withdraw the owner's signed answer.
+      if (isClerkFindingQuestion(await box.store.get(id))) {
+        throw new Error(`${id} is the clerk's held-finding question; only the owner on the Decisions page, or Klyro's clerk, withdraws it`);
+      }
+      print((await withdraw(box, id, options.reason)).text);
     });
 
   decision
@@ -150,7 +156,8 @@ export function registerDecisionCommands(program: Command, deps: ContextDeps, io
       const away = awayControl(deps);
       const admin = createAdminService(deps, views, passkeys);
       const onAnswered = clerkAfterMergeAnswer(() => clerkOnce(deps, { dryRun: false }), print);
-      const running = await startInboxServer({ inbox: box, passkeys, clock, port, views, settings, updates, roles: rolesSource(deps, passkeys), feed, actions: portalActions(deps), away, terminal, admin, onAnswered });
+      const identity = identityStore(deps);
+      const running = await startInboxServer({ inbox: box, passkeys, clock, port, views, settings, updates, roles: rolesSource(deps, passkeys), feed, actions: portalActions(deps), away, terminal, admin, identity, log: print, onAnswered });
       print(`Serving Klyro's web app at ${running.url}`);
       // The remote settings and the serve record are read again on every tick, so
       // `klyro remote setup` and `klyro remote off` take effect within REBIND_EVERY_MS, with no restart.
@@ -218,8 +225,27 @@ export function registerDecisionCommands(program: Command, deps: ContextDeps, io
     .command("remove")
     .description("Forget the registered passkey, to register another on the inbox page; signed answers it made stop verifying")
     .action(async () => {
-      const removed = await (await createInbox(deps)).passkeys.remove();
-      print(removed ? "Removed the passkey. Register a new one on the inbox page." : "No passkey was registered.");
+      const { passkeys } = await createInbox(deps);
+      // A passkey file that does not read is still removed, and then no device can stay tied to it.
+      const unreadable = await passkeys.read().then(
+        () => false,
+        () => true,
+      );
+      const removed = await passkeys.remove();
+      print(removed !== undefined || unreadable ? "Removed the passkey. Register a new one on the inbox page." : "No passkey was registered.");
+      if (removed === undefined && !unreadable) return;
+      // The devices that passkey signed in go with it; the passkey stays removed if this fails.
+      try {
+        if (removed !== undefined) await identityStore(deps).removeForCredential(removed.id);
+        else {
+          await identityStore(deps).forgetAll();
+          print("The passkey file could not be read, so every sign-in device was forgotten.");
+        }
+      } catch (error) {
+        // A store that does not parse, a held lock or a failed write alike: the passkey is removed already.
+        print(`Could not forget the devices it signed in: ${(error as Error).message}`);
+        io.fail();
+      }
     });
 }
 

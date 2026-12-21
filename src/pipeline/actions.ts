@@ -2,6 +2,7 @@ import { type ContextDeps, createClerk, createJanitor, createRestore, createRunn
 import { formatJanitorReport, type JanitorReport } from "../janitor/janitor.js";
 import type { ClerkReport } from "./clerk.js";
 import type { RunnerOutcome } from "./runner.js";
+import { resetTime } from "../github/budget-guard.js";
 import { Refusal } from "../refusal.js";
 import { safeText } from "../text.js";
 import { restoreJson, restoreLines } from "../sessions/restore.js";
@@ -54,12 +55,12 @@ async function restoreFirst(deps: ContextDeps): Promise<{ lines: string[]; json:
   }
 }
 
-function outcomeLines(outcome: RunnerOutcome): string[] {
+export function outcomeLines(outcome: RunnerOutcome): string[] {
   switch (outcome.kind) {
     case "busy":
       return ["Another runner is running; nothing to do."];
     case "full":
-      return [`${outcome.working} workers running, the limit (${outcome.limit}); nothing claimed.`];
+      return [`${outcome.working} workers running, the limit (${outcome.limit}); nothing claimed.`, ...(outcome.notes ?? []).map((note) => `  ${safeText(note)}`)];
     case "nothing":
       return ["NOTHING READY", ...outcome.notes.map((note) => `  ${safeText(note)}`)];
     case "ran":
@@ -68,6 +69,8 @@ function outcomeLines(outcome: RunnerOutcome): string[] {
         ...outcome.failed.map((line) => `not claimed ${safeText(line)}`),
         ...outcome.notes.map((note) => `  ${safeText(note)}`),
       ];
+    case "budget":
+      return [`GitHub's ${safeText(outcome.resource)} budget is below ${outcome.percent}% until ${resetTime(outcome.reset)} UTC; the runner reads nothing until then.`];
   }
 }
 

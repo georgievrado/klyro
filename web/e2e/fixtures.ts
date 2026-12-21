@@ -23,6 +23,8 @@ import type { ConfigView, HealthView, ImproveView, JobsRun, MemoryDigestView, Me
 
 const AT = "2026-12-14T09:30:00.000Z";
 const EARLIER = "2026-12-14T08:05:00.000Z";
+/** The time every webcheck page reads as now (check.ts sets it), half an hour after AT, so relative times never change between runs. */
+export const CLOCK = "2026-12-14T10:00:00.000Z";
 
 /** An unbroken 60-character token, for refs and branch names that cannot wrap at a space. */
 const TOKEN = "an-unbroken-repository-name-that-never-gives-the-line-a-break";
@@ -37,7 +39,20 @@ const TRACK = "klyro-sh/klyro#147";
 const LONG_URL = `https://github.com/${LONG_REPO}/issues/4242`;
 
 function card(ref: string, title: string, url: string): TicketCard {
-  return { ref, title, url, askBeforeMerge: false, blocked: false, activity: { state: "working", since: EARLIER } };
+  return {
+    ref,
+    title,
+    url,
+    askBeforeMerge: false,
+    blocked: false,
+    activity: { state: "working", since: EARLIER },
+    related: [
+      { kind: "track", label: TRACK, href: "https://github.com/klyro-sh/klyro/issues/147" },
+      { kind: "ticket", label: ref, href: url },
+      { kind: "worker-session", label: `klyro-worker-${TOKEN}`, href: `/sessions?session=klyro-worker-${TOKEN}` },
+      { kind: "change", label: "PR", missing: "no PR yet" },
+    ],
+  };
 }
 
 const column = (n: number): readonly TicketCard[] => [
@@ -55,6 +70,12 @@ const sessions = [
     attach: `tmux -L klyro attach -t klyro-worker-${TOKEN}`,
     activity: { state: "waiting-permission", since: EARLIER, detail: LONG_TITLE },
     track: TRACK,
+    related: [
+      { kind: "track", label: TRACK, href: "https://github.com/klyro-sh/klyro/issues/147" },
+      { kind: "ticket", label: LONG_REF, href: LONG_URL },
+      { kind: "manager-session", label: "klyro-manager-klyro-sh-klyro-147", href: "/sessions?session=klyro-manager-klyro-sh-klyro-147" },
+      { kind: "change", label: "PR", missing: "no PR known to Klyro" },
+    ],
   },
   {
     name: "klyro-manager-klyro-sh-klyro-147",
@@ -65,6 +86,7 @@ const sessions = [
     attach: "tmux -L klyro attach -t klyro-manager-klyro-sh-klyro-147",
     activity: { state: "working", since: EARLIER },
     track: TRACK,
+    related: [{ kind: "track", label: TRACK, href: "https://github.com/klyro-sh/klyro/issues/147" }],
   },
 ] as const;
 
@@ -73,6 +95,18 @@ export const away = {
   hours: { start: "22:00", end: "07:00" },
   timeZone: "Europe/Sofia",
 } satisfies AwayView;
+
+const STUCK_PARTS = {
+  before: `${LONG_TITLE} (${TOKEN}#4242): PR `,
+  ref: `${TOKEN}#4243`,
+  after: ` "${LONG_TITLE}", raised 9 h 14 min ago.`,
+  reason: [
+    "AI review (klyro-worker-bee) requests changes since a25565a (older head).",
+    `Open finding 1ui30uea9qbz1 (low, contested and upheld): ${LONG_TITLE}, src/${TOKEN}/checks.ts:138.`,
+    "6 review rounds.",
+    "Open the PR to accept a finding, or the worker's terminal to tell it what to change.",
+  ],
+} as const;
 
 export const now = {
   at: AT,
@@ -83,6 +117,23 @@ export const now = {
       text: `${LONG_REF} waits for you to trust its folder`,
       command: `tmux -L klyro attach -t klyro-worker-${TOKEN}`,
       actions: [{ id: "open-terminal", label: "Open terminal", session: `klyro-worker-${TOKEN}` }],
+      related: [
+        { kind: "worker-session", label: `klyro-worker-${TOKEN}`, href: `/sessions?session=klyro-worker-${TOKEN}` },
+        { kind: "track", label: TRACK, href: "https://github.com/klyro-sh/klyro/issues/147" },
+        { kind: "ticket", label: LONG_REF, href: LONG_URL },
+        { kind: "manager-session", label: "klyro-manager-klyro-sh-klyro-147", href: "/sessions?session=klyro-manager-klyro-sh-klyro-147" },
+        { kind: "change", label: "PR", missing: "no PR known to Klyro" },
+      ],
+    },
+    {
+      kind: "ticket",
+      text: [STUCK_PARTS.before + STUCK_PARTS.ref + STUCK_PARTS.after, ...STUCK_PARTS.reason].join(" "),
+      link: `https://github.com/${LONG_REPO}/pull/4243`,
+      parts: STUCK_PARTS,
+      actions: [
+        { id: "open-terminal", label: "Open terminal", session: `klyro-worker-${TOKEN}` },
+        { id: "peek", label: "Peek", session: `klyro-worker-${TOKEN}` },
+      ],
     },
   ],
   tracks: [
@@ -147,6 +198,13 @@ const decision = (id: string, question: string, status: "open" | "answered") =>
     needsSignature: status === "open",
     signature: { state: status === "answered" ? "signed" : "unsigned" },
     settled: status === "answered",
+    related: [
+      { kind: "track", label: TRACK, href: "https://github.com/klyro-sh/klyro/issues/147" },
+      { kind: "ticket", label: LONG_REF, href: LONG_URL },
+      status === "open"
+        ? ({ kind: "change", label: `${LONG_REPO}#4243`, href: `https://github.com/${LONG_REPO}/pull/4243` } as const)
+        : ({ kind: "change", label: "PR", missing: "no PR named" } as const),
+    ],
   }) as const;
 
 export const decisions = {
@@ -159,7 +217,19 @@ export const shipped = {
     {
       date: "2026-12-14",
       items: [
-        { track: TRACK, ticket: LONG_REF, title: LONG_TITLE, pr: `https://github.com/${LONG_REPO}/pull/4243`, at: AT, detail: "merged" },
+        {
+          track: TRACK,
+          ticket: LONG_REF,
+          title: LONG_TITLE,
+          pr: `https://github.com/${LONG_REPO}/pull/4243`,
+          at: AT,
+          detail: "merged",
+          related: [
+            { kind: "track", label: TRACK, href: "https://github.com/klyro-sh/klyro/issues/147" },
+            { kind: "ticket", label: LONG_REF, href: LONG_URL },
+            { kind: "change", label: `${LONG_REPO}#4243`, href: `https://github.com/${LONG_REPO}/pull/4243` },
+          ],
+        },
         { track: TRACK, ticket: REF, title: "Short title", pr: "https://github.com/klyro-sh/klyro/pull/210", at: EARLIER, detail: "merged" },
       ],
     },
@@ -176,7 +246,9 @@ export const shipped = {
   unread: [LONG_REF, TRACK],
 } satisfies ShippedView;
 
-const role = { model: "opus", effort: "high", autoCompactPercent: null, remoteControl: "off" } as const;
+/** A `claude-code` role's choices, as the server sends them with the default config. */
+const choices = { runtime: "claude-code", models: ["haiku", "sonnet", "opus", "fable"], acceptsOtherModels: true, effortLevels: ["low", "medium", "high", "xhigh", "max"], autoCompact: true, remoteControl: true };
+const role = { model: "opus", effort: "high", autoCompactPercent: null, remoteControl: "off", choices } as const;
 const switches = {
   autoMerge: false,
   requireSignature: true,
@@ -205,17 +277,28 @@ export const settings = {
     { at: AT, by: "page", command: `klyro track set ${LONG_REF} qualityGate true`, note: LONG_TITLE },
     { at: EARLIER, by: "cli", command: "klyro config set maxWorkingSessions 3" },
   ],
+  defaults: {
+    config: {
+      maxWorkingSessions: "3", timeZone: "UTC", awayHours: "null",
+      "sessions.manager.model": "null", "sessions.manager.effort": "null", "sessions.manager.autoCompactPercent": "50", "sessions.manager.remoteControl": "owner",
+      "sessions.worker.model": "null", "sessions.worker.effort": "null", "sessions.worker.autoCompactPercent": "null", "sessions.worker.remoteControl": "off",
+      "sessions.worker.small.model": "null", "sessions.worker.small.effort": "null",
+      "sessions.triage.model": "null", "sessions.triage.effort": "null", "sessions.triage.autoCompactPercent": "null", "sessions.triage.remoteControl": "off",
+    },
+    switches: { autoMerge: false, requireSignature: true, scenarioBeforeMerge: false, requireBriefReview: true, paused: false, readyFloor: 2, qualityGate: true, holdNewDependencies: true },
+  },
 } satisfies SettingsView;
 
 export const roles = {
   roles: [
-    { name: "manager", kind: "session", model: "opus", effort: "high", autoCompactPercent: null, remoteControl: "off", shipped: LONG_TITLE, additions: "" },
+    { name: "manager", kind: "session", model: "opus", effort: "high", autoCompactPercent: null, remoteControl: "off", choices, shipped: LONG_TITLE, additions: "" },
     {
       name: "klyro-code-reviewer",
       kind: "agent",
       model: null,
       shippedModel: "opus",
       tools: "Read, Grep, Glob",
+      choices: { ...choices, acceptsOtherModels: false, effortLevels: [], autoCompact: false, remoteControl: false },
       shipped: "Reviews one diff.",
       additions: `Name the file and line, such as ${LONG_BRANCH}.`,
     },
@@ -227,7 +310,7 @@ export const roles = {
 export const sessionsList = { sessions } satisfies SessionsResponse;
 
 const change = (n: number, text: string) =>
-  ({ type: "change", text, file: `changes/${n === 1 ? TOKEN : "short"}.md`, commit: `${n}`.repeat(40), date: AT, pr: 200 + n }) as const;
+  ({ type: "change", text, file: `changes/${n === 1 ? TOKEN : "short"}.md`, commit: `${n}`.repeat(40), date: AT, pr: 200 + n, prUrl: `https://github.com/klyro-sh/klyro/pull/${200 + n}` }) as const;
 
 export const updates = {
   commit: "a".repeat(40),
@@ -238,7 +321,6 @@ export const updates = {
   available: [change(1, LONG_TITLE), change(2, "A short entry.")],
   installed: [change(3, LONG_TITLE), change(4, `Branch ${LONG_BRANCH} merged.`)],
   unlisted: 1,
-  repoUrl: "https://github.com/klyro-sh/klyro",
   log: [`fetched ${LONG_BRANCH}`, "done"],
   auto: { enabled: true, intervalMinutes: 30, lastCheckAt: AT, nextCheckAt: AT, last: { outcome: "current", message: `up to date with ${LONG_BRANCH}` }, skips: 0 },
 } satisfies UpdatesView;

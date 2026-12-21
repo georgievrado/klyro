@@ -2,8 +2,11 @@ import { Fragment, useEffect, useId, useRef, useState } from "react";
 import type { DecisionsResponse, DecisionViewJson } from "../../../src/web/shared";
 import { useActions } from "../action-dialog";
 import { api } from "../api";
+import { Badge, Button, Checkbox, EmptyState, ErrorState, LoadingState, TextField } from "../components";
 import { createPasskey, signWithPasskey } from "../passkey";
+import { RelatedBar } from "../related";
 import { usePoll } from "../usePoll";
+import "./decisions.css";
 
 interface Status {
   readonly text: string;
@@ -33,6 +36,18 @@ export function Decisions() {
   const [failed, setFailed] = useState<FailedBatch>();
   // The double-submit guard: set before the first await, so a second click before React re-renders finds it.
   const inFlight = useRef(false);
+  // The decision a link names (/decisions?id=<id>, a Related bar's decision entry), read once when the page loads.
+  const [target] = useState(() => new URLSearchParams(location.search).get("id") ?? undefined);
+  const scrolled = useRef(false);
+
+  // Scrolls to that decision's card the first time the list shows it; a later poll or "Show past decisions" does not scroll again once it has.
+  useEffect(() => {
+    if (target === undefined || scrolled.current) return;
+    const card = [...document.querySelectorAll<HTMLElement>("article[data-decision]")].find((el) => el.dataset.decision === target);
+    if (card === undefined) return;
+    scrolled.current = true;
+    card.scrollIntoView({ block: "start" });
+  }, [polled.data, target]);
 
   // A card that is no longer selectable, or whose question changed after it was checked, leaves the selection.
   useEffect(() => {
@@ -166,9 +181,7 @@ export function Decisions() {
     <section className="view">
       <div className="view-head">
         <h1>Decisions</h1>
-        <label className="toggle">
-          <input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} /> Show past decisions
-        </label>
+        <Checkbox label="Show past decisions" checked={all} onChange={(checked) => setAll(checked)} />
       </div>
       <p className={status?.error ? "status error" : "status"} role="status" aria-live="polite">
         {status?.text ?? ""}
@@ -176,34 +189,32 @@ export function Decisions() {
       {data !== undefined && !data.passkey && data.remote !== true && (
         <div className="notice">
           No passkey yet. Answers to risky decisions need one.{" "}
-          <button type="button" onClick={() => void registerPasskey()}>
-            Register a passkey
-          </button>
+          <Button onClick={() => void registerPasskey()}>Register a passkey</Button>
         </div>
       )}
       {data !== undefined && !data.passkey && data.remote === true && (
-        <div className="notice">
-          To sign answers from this device, generate a code on Klyro's local Settings page and enter it here.{" "}
-          <input aria-label="Enrollment code" value={code} onChange={(e) => setCode(e.target.value)} placeholder="ABCDE-FGHJK" />{" "}
-          <button type="button" disabled={code.trim() === ""} onClick={() => void registerPasskey()}>
+        <div className="notice decision-enroll">
+          <p>To sign answers from this device, generate a code on Klyro's local Settings page and enter it here.</p>
+          <TextField label="Enrollment code" placeholder="ABCDE-FGHJK" value={code} onChange={(e) => setCode(e.target.value)} />
+          <Button disabled={code.trim() === ""} onClick={() => void registerPasskey()}>
             Register a passkey
-          </button>
+          </Button>
         </div>
       )}
       {anySelectable && (
         <div role="group" aria-label="Answer selected trust decisions" className="notice">
           <span aria-live="polite">{selected.size} selected</span>{" "}
-          <button type="button" disabled={busy || selected.size === 0} onClick={() => void answerBatch("trust")}>
+          <Button disabled={busy || selected.size === 0} onClick={() => void answerBatch("trust")}>
             Trust selected
-          </button>{" "}
-          <button type="button" className="secondary" disabled={busy || selected.size === 0} onClick={() => void answerBatch("dont-trust")}>
+          </Button>{" "}
+          <Button variant="secondary" disabled={busy || selected.size === 0} onClick={() => void answerBatch("dont-trust")}>
             Don't trust selected
-          </button>
+          </Button>
         </div>
       )}
-      {polled.error !== undefined && <p className="status error">Could not load decisions: {polled.error}</p>}
-      {data === undefined && polled.error === undefined && <p className="muted">Loading…</p>}
-      {data !== undefined && groups[0]?.views.length === 0 && <p className="empty">Nothing waits for you.</p>}
+      {polled.error !== undefined && <ErrorState title="Could not load decisions" message={polled.error} onRetry={polled.reload} />}
+      {data === undefined && polled.error === undefined && <LoadingState />}
+      {data !== undefined && groups[0]?.views.length === 0 && <EmptyState title="Nothing waits for you." />}
       {data !== undefined &&
         groups.map(
           (group) =>
@@ -219,6 +230,7 @@ export function Decisions() {
                     passkey={data.passkey}
                     selectable={selectable(view, data)}
                     selected={selected.has(view.decision.posted.id)}
+                    target={view.decision.posted.id === target}
                     onSelect={(checked) => select(view, checked)}
                     onAnswer={(chosen, note) => void answer(view, chosen, note)}
                   />
@@ -250,24 +262,25 @@ function selectable(view: DecisionViewJson, list: DecisionsResponse): boolean {
 }
 
 /** An answered decision: what was chosen and who acts on it next. */
-function AnsweredCard({ view, onExpand }: { view: DecisionViewJson; onExpand: () => void }) {
+function AnsweredCard({ view, target, onExpand }: { view: DecisionViewJson; target: boolean; onExpand: () => void }) {
   const d = view.decision;
   const p = d.posted;
   const label = p.options.find((o) => o.id === d.answer?.chosen)?.label ?? d.answer?.chosen;
   return (
-    <article className="card done" aria-label={p.question}>
+    <article className={`decision-card decision-card-done${target ? " decision-card-target" : ""}`} aria-label={p.question} aria-current={target ? "true" : undefined} data-decision={p.id}>
       <h2>{p.question}</h2>
       <p>
         You answered: <strong>{label}</strong>{" "}
-        {view.signature.state === "signed" && <span className="badge agree">signed</span>}
+        {view.signature.state === "signed" && <Badge tone="good">signed</Badge>}
       </p>
-      {d.answer?.note && <p className="meta">Note: {d.answer.note}</p>}
-      <p className="meta">
+      {d.answer?.note && <p className="decision-meta">Note: {d.answer.note}</p>}
+      <p className="decision-meta">
         {p.session === "clerk" ? "The clerk acts on it now, or on its next run, within about 10 minutes." : `${p.session} acts on it when it next looks.`}
       </p>
-      <button type="button" className="secondary small-button" onClick={onExpand}>
+      <RelatedBar links={view.related} label={`Related to ${p.id}`} className="decision-related" />
+      <Button variant="secondary" size="sm" onClick={onExpand}>
         Show details or change answer
-      </button>
+      </Button>
     </article>
   );
 }
@@ -279,6 +292,7 @@ function DecisionCard({
   passkey,
   selectable,
   selected,
+  target,
   onSelect,
   onAnswer,
 }: {
@@ -291,6 +305,8 @@ function DecisionCard({
   /** The card can join one signed answer to several trust decisions. */
   selectable: boolean;
   selected: boolean;
+  /** The decision the address names (?id=): its card is marked. */
+  target: boolean;
   onSelect: (checked: boolean) => void;
   onAnswer: (chosen: string, note: string) => void;
 }) {
@@ -308,32 +324,40 @@ function DecisionCard({
   const signed = view.signature.state === "signed";
   const [expanded, setExpanded] = useState(false);
   const questionId = useId();
-  if (groupOf(view) === "answered" && !expanded) return <AnsweredCard view={view} onExpand={() => setExpanded(true)} />;
+  const related = view.related !== undefined && view.related.length > 0;
+  if (groupOf(view) === "answered" && !expanded) return <AnsweredCard view={view} target={target} onExpand={() => setExpanded(true)} />;
 
   return (
-    <article className={open ? "card" : "card done"} aria-label={p.question}>
+    <article
+      className={`${open ? "decision-card" : "decision-card decision-card-done"}${target ? " decision-card-target" : ""}`}
+      aria-label={p.question}
+      aria-current={target ? "true" : undefined}
+      data-decision={p.id}
+    >
       <h2 id={questionId}>{p.question}</h2>
-      <p className="meta">
-        {p.track}
-        {p.ticket !== undefined && ` · ${p.ticket}`}
-        {p.pr !== undefined && ` · PR ${p.pr}`} · asked by {p.session} · {new Date(d.postedAt).toLocaleString()}
+      <p className="decision-meta">
+        {/* The Related bar below names the track, ticket and PR when the server sends it; without it, this line does. */}
+        {related ? (
+          <>asked by {p.session}</>
+        ) : (
+          <>
+            {p.track}
+            {p.ticket !== undefined && ` · ${p.ticket}`}
+            {p.pr !== undefined && ` · PR ${p.pr}`} · asked by {p.session}
+          </>
+        )}{" "}
+        · {new Date(d.postedAt).toLocaleString()}
       </p>
-      <div className="badges">
-        {p.askFirst !== undefined && (
-          <span className="badge ask">
-            asks first: {p.askFirst}
-            {view.needsSignature && " (passkey)"}
-          </span>
-        )}
-        {p.important && <span className="badge">important</span>}
+      <RelatedBar links={view.related} label={`Related to ${p.id}`} className="decision-related" />
+      <div className="decision-badges">
+        {p.askFirst !== undefined && <Badge tone="warn">{`asks first: ${p.askFirst}${view.needsSignature ? " (passkey)" : ""}`}</Badge>}
+        {p.important && <Badge>important</Badge>}
         {blind?.state === "done" && (
-          <span className={blind.picked === p.recommended ? "badge agree" : "badge disagree"}>
-            {blind.picked === p.recommended ? "second pick agrees" : "second pick disagrees"}
-          </span>
+          <Badge tone={blind.picked === p.recommended ? "good" : "bad"}>{blind.picked === p.recommended ? "second pick agrees" : "second pick disagrees"}</Badge>
         )}
-        {d.status === "withdrawn" && <span className="badge">withdrawn</span>}
-        {d.acted !== undefined && <span className="badge">acted on</span>}
-        {d.answer !== undefined && view.needsSignature && <span className={signed ? "badge agree" : "badge disagree"}>{signed ? "signed" : "not signed"}</span>}
+        {d.status === "withdrawn" && <Badge>withdrawn</Badge>}
+        {d.acted !== undefined && <Badge>acted on</Badge>}
+        {d.answer !== undefined && view.needsSignature && <Badge tone={signed ? "good" : "bad"}>{signed ? "signed" : "not signed"}</Badge>}
       </div>
       {selectable && (
         <label className="toggle">
@@ -343,10 +367,10 @@ function DecisionCard({
       <h3>Why you</h3>
       <p>{p.why}</p>
       <h3>What was checked</h3>
-      <ul className="evidence">
+      <ul className="decision-evidence">
         {p.evidence.map((e, i) => (
           <li key={i}>
-            {e.fact} <span className="source">({e.source})</span>
+            {e.fact} <span className="decision-source">({e.source})</span>
           </li>
         ))}
       </ul>
@@ -360,39 +384,42 @@ function DecisionCard({
           </p>
         </>
       )}
-      {blind?.state === "pending" && <p className="meta">The second, blind pick is still running.</p>}
-      {blind?.state === "failed" && <p className="meta">The second pick failed: {blind.error}</p>}
+      {blind?.state === "pending" && <p className="decision-meta">The second, blind pick is still running.</p>}
+      {blind?.state === "failed" && <p className="decision-meta">The second pick failed: {blind.error}</p>}
       <h3>Options</h3>
       {ordered.map((o) => (
-        <div key={o.id} className={["option", o.id === p.recommended ? "recommended" : "", o.id === chosen ? "chosen" : ""].join(" ").trim()}>
-          <p className="label">
+        <div key={o.id} className={["decision-option", o.id === p.recommended ? "decision-option-recommended" : "", o.id === chosen ? "decision-option-chosen" : ""].join(" ").trim()}>
+          <p className="decision-option-label">
             {o.label}
             {o.id === p.recommended && " (recommended)"}
             {o.id === chosen && " (your answer)"}
           </p>
           <p>{o.effect}</p>
-          <p className="example">Example: {o.example}</p>
+          <p className="decision-option-example">Example: {o.example}</p>
           {open && !localhostOnly && (
-            <button type="button" className={o.id === p.recommended ? "" : "secondary"} disabled={busy} onClick={() => {
+            <Button
+              variant={o.id === p.recommended ? "primary" : "secondary"}
+              disabled={busy}
+              onClick={() => {
                 setExpanded(false);
                 onAnswer(o.id, note);
               }}
             >
               {view.needsSignature ? "Sign: " : "Choose: "}
               {o.label}
-            </button>
+            </Button>
           )}
         </div>
       ))}
       {open && localhostOnly && <p className="notice">This answer needs your passkey. Register one for this page (above), or give it on the localhost page of the machine Klyro runs on.</p>}
       {open && !localhostOnly ? (
-        <textarea aria-label="Note for the session" placeholder="Note for the session (optional)" value={note} onChange={(e) => setNote(e.target.value)} />
+        <TextField multiline label="Note for the session" placeholder="Optional" className="decision-note" value={note} onChange={(e) => setNote(e.target.value)} />
       ) : (
-        d.answer?.note && <p className="meta">Note: {d.answer.note}</p>
+        d.answer?.note && <p className="decision-meta">Note: {d.answer.note}</p>
       )}
-      <p className="meta">Meanwhile: {p.meanwhile}</p>
-      {d.status === "open" && (localhostWithdraw ? <p className="meta">A decision that needs your passkey is withdrawn only on the localhost page of the machine Klyro runs on.</p> : <Withdraw id={p.id} />)}
-      {d.withdrawn !== undefined && <p className="meta">Withdrawn: {d.withdrawn.reason}</p>}
+      <p className="decision-meta">Meanwhile: {p.meanwhile}</p>
+      {d.status === "open" && (localhostWithdraw ? <p className="decision-meta">A decision that needs your passkey is withdrawn only on the localhost page of the machine Klyro runs on.</p> : <Withdraw id={p.id} />)}
+      {d.withdrawn !== undefined && <p className="decision-meta">Withdrawn: {d.withdrawn.reason}</p>}
     </article>
   );
 }
@@ -401,9 +428,9 @@ function DecisionCard({
 function Withdraw({ id }: { id: string }) {
   const { ask } = useActions();
   return (
-    <button
-      type="button"
-      className="secondary small-button"
+    <Button
+      variant="secondary"
+      size="sm"
       onClick={() =>
         ask({
           title: `Withdraw ${id}?`,
@@ -415,6 +442,6 @@ function Withdraw({ id }: { id: string }) {
       }
     >
       Withdraw
-    </button>
+    </Button>
   );
 }

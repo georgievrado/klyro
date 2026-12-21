@@ -6,7 +6,8 @@ import type { Clock } from "./clock.js";
 import { ensurePrivateDir, isNotFound, writeFileAtomic } from "./fsutil.js";
 import { LockTimeoutError, withLock } from "./lock.js";
 import { cleanText, hasUnsafeChar, safeText } from "./text.js";
-import { parseRepoName } from "./tickets/ref.js";
+import { parseRepoName } from "./github/refs.js";
+import { checkSignedRuling, type RulingContent, type RulingSignature, rulingKey, type SignatureCheck } from "./decisions/passkey.js";
 
 /**
  * memory/<owner>/<repo>.json: short facts sessions learned about a repo, such
@@ -23,24 +24,45 @@ export const MAX_FACTS = 200;
 export const MAX_SEEN = 50;
 /** The highest recall count one fact keeps; past it the count stays and only `at` moves. */
 export const MAX_RECALLS = 1_000_000;
+/** The most live owner rulings one repo keeps; retired ones do not count. */
+export const MAX_RULINGS = 50;
 
 const MEMORY_LOCK = { waitMs: 60_000, retryMs: 100 } as const;
 
 const seenSchema = z.strictObject({ at: z.iso.datetime(), by: z.string().min(1) });
 /** A fact id as `recall` prints it. */
 const FACT_ID = /^M-[0-9a-f]{6}$/;
+const signatureFields = {
+  credentialId: z.string().min(1),
+  nonce: z.string().regex(/^[A-Za-z0-9_-]+$/),
+  assertion: z.record(z.string(), z.unknown()),
+};
 const factSchema = z.strictObject({
   id: z.string().regex(FACT_ID),
   text: z.string().min(1),
   /** One entry per writer, oldest first; `seen[0]` is the first writer. */
   seen: z.array(seenSchema).min(1).max(MAX_SEEN),
   /** Set by `klyro forget`: the fact stays as the record, and `recall` leaves it out unless asked for all. */
-  retired: z.strictObject({ at: z.iso.datetime(), by: z.string().min(1), reason: z.string().min(1) }).optional(),
+  retired: z
+    .strictObject({
+      at: z.iso.datetime(),
+      by: z.string().min(1),
+      reason: z.string().min(1),
+      /** The owner's passkey signature, kept as the record when an owner ruling was retired; not checked again on read. */
+      signature: z.strictObject(signatureFields).optional(),
+    })
+    .optional(),
   /**
    * Raised by a `klyro recall` with words that printed the fact live: how often
    * and when last. A label like `seen`, never a vote; it changes no order.
    */
   recalled: z.strictObject({ count: z.number().int().min(1).max(MAX_RECALLS), at: z.iso.datetime() }).optional(),
+  /**
+   * The owner's passkey signature over the repo, this fact's id and text and
+   * `at`, made on the Memory page. The fact is an owner ruling only while it
+   * verifies (`checkSignedRuling`); `seen`, `recalled` and `retired` are not signed.
+   */
+  ruling: z.strictObject({ at: z.iso.datetime(), ...signatureFields }).optional(),
 });
 const fileSchema = z.strictObject({ version: z.literal(1), repo: z.string().min(1), facts: z.array(factSchema) });
 
@@ -59,6 +81,68 @@ export interface Remembered {
   readonly dropped?: Fact;
   /** The retired fact with the same text, retired last, when a new fact repeats only retired ones. */
   readonly retired?: RetiredFact;
+}
+
+/** Why `rule` refuses a ruling past the cap of live rulings a repo keeps. */
+export const RULING_CAP = `a repo keeps at most ${MAX_RULINGS} owner rulings; retire one first`;
+
+/** Why `rule` refuses a ruling whose fact moved on between the challenge and the signature. */
+export const RULING_CHANGED = "the fact changed while you were signing; try again";
+
+/** The live owner rulings of a repo whose signatures verify, by fact id, and why each other stored ruling does not. */
+export interface RulingChecks {
+  readonly verified: ReadonlySet<string>;
+  readonly problems: ReadonlyMap<string, string>;
+}
+
+/** Why a stored ruling past the newest MAX_RULINGS is not checked. */
+export const RULING_OVER_CAP = `more than ${MAX_RULINGS} live facts carry a ruling; only the newest ${MAX_RULINGS} are checked`;
+
+/**
+ * Checks the stored rulings of the newest MAX_RULINGS live facts that carry
+ * one (by `ruling.at`, ties by id) against the owner's key, read once; each
+ * older one gets RULING_OVER_CAP as its problem. Never throws: with no key,
+ * no fact is a ruling. Retired facts are not checked.
+ */
+export async function rulingChecks(stateDir: string, repo: string, facts: readonly Fact[]): Promise<RulingChecks> {
+  const verified = new Set<string>();
+  const problems = new Map<string, string>();
+  const at = (f: Fact) => Date.parse(f.ruling?.at ?? "") || 0;
+  const all = facts.filter((f) => f.retired === undefined && f.ruling !== undefined).sort((a, b) => at(b) - at(a) || byId(a, b));
+  const ruled = all.slice(0, MAX_RULINGS);
+  for (const fact of all.slice(MAX_RULINGS)) problems.set(fact.id, RULING_OVER_CAP);
+  if (ruled.length === 0) return { verified, problems };
+  const found = await rulingKey(stateDir).catch(() => ({ none: "unreadable" }) as const);
+  const key = "key" in found ? found.key : undefined;
+  for (const fact of ruled) {
+    const check: SignatureCheck = await checkSignedRuling(repo, fact, key);
+    if (check.state === "signed") verified.add(fact.id);
+    else if (check.state === "invalid") problems.set(fact.id, check.why);
+  }
+  return { verified, problems };
+}
+
+/**
+ * Whether retiring `fact` needs the owner's signature: `verified` for a live
+ * fact whose ruling verifies against the owner's key, `unreadable` for a live
+ * fact with a ruling while that key cannot be read, otherwise `ordinary`.
+ * The one rule both `MemoryStore.retire` and the Memory page decide by.
+ */
+export async function rulingStanding(stateDir: string, repo: string, fact: Fact): Promise<"verified" | "unreadable" | "ordinary"> {
+  if (fact.ruling === undefined || fact.retired !== undefined) return "ordinary";
+  const found = await rulingKey(stateDir).catch(() => ({ none: "unreadable" }) as const);
+  if ("none" in found) return found.none === "unreadable" ? "unreadable" : "ordinary";
+  return (await checkSignedRuling(repo, fact, found.key)).state === "signed" ? "verified" : "ordinary";
+}
+
+/**
+ * Verified rulings first, newest `ruling.at` first, ties by id; then the other
+ * facts in the order given. Pure.
+ */
+export function rulingsFirst(facts: readonly Fact[], verified: ReadonlySet<string>): Fact[] {
+  const at = (f: Fact) => Date.parse(f.ruling?.at ?? "");
+  const rulings = facts.filter((f) => verified.has(f.id)).sort((a, b) => at(b) - at(a) || byId(a, b));
+  return [...rulings, ...facts.filter((f) => !verified.has(f.id))];
 }
 
 export interface Retired {
@@ -195,13 +279,9 @@ export class MemoryStore {
         await this.write(file, repo, facts);
         return { fact: known, repeat: true };
       }
-      const fact: Fact = { id: newId(facts), text: clean, seen: [{ at, by }] };
+      const fact: Fact = { id: newFactId(facts), text: clean, seen: [{ at, by }] };
       let dropped: Fact | undefined;
-      if (facts.length >= MAX_FACTS) {
-        // The least recently seen goes; on a tie, the lower id.
-        dropped = [...facts].sort((a, b) => Date.parse(lastSeen(a).at) - Date.parse(lastSeen(b).at) || byId(a, b))[0];
-        if (dropped !== undefined) facts.splice(facts.indexOf(dropped), 1);
-      }
+      if (facts.length >= MAX_FACTS) dropped = evictOne(facts);
       facts.push(fact);
       await this.write(file, repo, facts);
       // Chosen after eviction, from the facts still in the file: the one retired last, the lower id on a tie.
@@ -214,10 +294,49 @@ export class MemoryStore {
   }
 
   /**
-   * Marks one fact retired, keeping it in the file as the record. A fact
-   * already retired is left as it is, and the file is not rewritten.
+   * Makes a fact an owner ruling with the owner's signature over `content`,
+   * already checked by the caller (`Signer.verifyRuling`). Under the lock,
+   * from a re-read: `content.id` names a live fact with exactly that text, or
+   * no fact at all while no live fact repeats the text. Anything else changed
+   * while the owner signed, and nothing is written.
    */
-  async retire(repoText: string, id: string, reason: string, by: string): Promise<Retired> {
+  async rule(content: RulingContent, signature: RulingSignature): Promise<Fact> {
+    const repo = parseRepoName(content.repo);
+    if (repo !== content.repo) throw new Error(RULING_CHANGED);
+    checkFactId(content.id);
+    const file = memoryFile(this.deps.stateDir, repo);
+    return withLock(join(this.deps.stateDir, "memory.lock"), { clock: this.deps.clock, ...MEMORY_LOCK }, async () => {
+      const facts = await this.read(repo);
+      const ruling = { at: content.at, credentialId: signature.credentialId, nonce: signature.nonce, assertion: signature.assertion };
+      const live = facts.filter((f) => f.ruling !== undefined && f.retired === undefined && f.id !== content.id).length;
+      const known = facts.find((f) => f.id === content.id);
+      if (known !== undefined) {
+        if (known.retired !== undefined || known.text !== content.text) throw new Error(RULING_CHANGED);
+        if (live >= MAX_RULINGS) throw new Error(RULING_CAP);
+        known.ruling = ruling;
+        await this.write(file, repo, facts);
+        return known;
+      }
+      if (liveRepeat(facts, content.text) !== undefined) throw new Error(RULING_CHANGED);
+      if (content.text !== cleanFact(content.text)) throw new Error(RULING_CHANGED);
+      if (live >= MAX_RULINGS) throw new Error(RULING_CAP);
+      const fact: Fact = { id: content.id, text: content.text, seen: [{ at: content.at, by: "owner" }], ruling };
+      if (facts.length >= MAX_FACTS) evictOne(facts);
+      facts.push(fact);
+      await this.write(file, repo, facts);
+      return fact;
+    });
+  }
+
+  /**
+   * Marks one fact retired, keeping it in the file as the record. A fact
+   * already retired is left as it is, and the file is not rewritten. A live
+   * fact whose owner ruling verifies is retired only with `signature`, the
+   * owner's signature the caller checked (`Signer.verifyRulingRetire`); one
+   * with a ruling that cannot be checked, because the owner's key cannot be
+   * read, is refused too.
+   */
+  async retire(repoText: string, id: string, reason: string, by: string, signature?: RulingSignature): Promise<Retired> {
     const repo = parseRepoName(repoText);
     checkFactId(id);
     const clean = cleanShort(reason, "the reason");
@@ -227,7 +346,17 @@ export class MemoryStore {
       const fact = facts.find((f) => f.id === id);
       if (fact === undefined) throw new Error(`no fact ${id} for ${repo}`);
       if (isRetired(fact)) return { fact, already: true };
-      const retired = { at: new Date(this.deps.clock.now()).toISOString(), by, reason: clean };
+      if (signature === undefined) {
+        const standing = await rulingStanding(this.deps.stateDir, repo, fact);
+        if (standing === "unreadable") throw new Error(`${id} has an owner ruling and the owner's key cannot be read; retire it on the Memory page`);
+        if (standing === "verified") throw new Error(`${id} is an owner ruling; only the owner retires it, on the Memory page`);
+      }
+      const retired = {
+        at: new Date(this.deps.clock.now()).toISOString(),
+        by,
+        reason: clean,
+        ...(signature !== undefined ? { signature: { credentialId: signature.credentialId, nonce: signature.nonce, assertion: signature.assertion } } : {}),
+      };
       fact.retired = retired;
       await this.write(file, repo, facts);
       return { fact: { ...fact, retired }, already: false };
@@ -300,13 +429,33 @@ export class MemoryStore {
   }
 }
 
+/**
+ * Drops the least recently seen fact, the lower id on a tie, and returns it. A
+ * live fact with a `ruling` key is never picked, verified or not; a retired
+ * ruling goes like any retired fact.
+ */
+function evictOne(facts: Fact[]): Fact | undefined {
+  const dropped = facts
+    .filter((f) => f.ruling === undefined || f.retired !== undefined)
+    .sort((a, b) => Date.parse(lastSeen(a).at) - Date.parse(lastSeen(b).at) || byId(a, b))[0];
+  if (dropped !== undefined) facts.splice(facts.indexOf(dropped), 1);
+  return dropped;
+}
+
 /** A write the file system refused, as in a worker's sandbox. */
 function isNoWrite(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
   return code === "EPERM" || code === "EACCES" || code === "EROFS";
 }
 
-function newId(facts: readonly Fact[]): string {
+/** The live fact whose text `text` repeats, as `remember` matches them, if any. */
+export function liveRepeat(facts: readonly Fact[], text: string): Fact | undefined {
+  const key = repeatKey(text);
+  return facts.find((f) => f.retired === undefined && repeatKey(f.text) === key);
+}
+
+/** A fact id no fact in `facts` has. */
+export function newFactId(facts: readonly Fact[]): string {
   for (;;) {
     const id = `M-${randomBytes(3).toString("hex")}`;
     if (!facts.some((f) => f.id === id)) return id;

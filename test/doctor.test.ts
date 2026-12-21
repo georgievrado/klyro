@@ -1,17 +1,21 @@
-import { chmod, mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
+import { generateKeyPairSync } from "node:crypto";
+import { chmod, mkdir, mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { bypassGaps, ruleGaps } from "../src/github/protection.js";
+import { bypassGaps, ruleGaps, tokenGaps } from "../src/doctor.js";
 import { WAITING_REASON } from "../src/janitor/janitor.js";
-import { fixText, formatReport, PROTECTION_CACHE_MS, runDoctor, SANDBOX_CACHE_MS, tmuxTooOld, type DoctorDeps } from "../src/doctor.js";
+import { type CheckResult, fixText, formatReport, PROTECTION_CACHE_MS, PROTECTION_RETRY_MS, runDoctor, SANDBOX_CACHE_MS, tmuxTooOld, type DoctorDeps } from "../src/doctor.js";
+import { FakeGitHub } from "./fake-github.js";
 import { SearchCache } from "../src/github/search-cache.js";
 import { parseTicketRef } from "../src/refs.js";
-import { parseIssueRef } from "../src/tickets/ref.js";
+import { parseGitHubRef } from "../src/github/refs.js";
 import { trackKey } from "../src/tracks/service.js";
 import { createGitHubClient, fetchViewer } from "../src/github/client.js";
 import { NoTokenError, resolveToken } from "../src/github/token.js";
+import type { KeyExchange } from "../src/remote/key-exchange.js";
 import { FakeClock, fakeGraphQlFetch, fakeRunner, tempPaths } from "./helpers.js";
+import { appendBudget } from "../src/github/budget.js";
 
 const viewerBody = {
   data: { viewer: { login: "octo" }, rateLimit: { remaining: 4900, limit: 5000, resetAt: "2026-12-10T13:00:00Z" } },
@@ -27,6 +31,7 @@ async function deps(overrides: Partial<DoctorDeps> = {}): Promise<DoctorDeps> {
     platform: "darwin",
     nodeVersion: "v26.13.1",
     github: { fetch: fakeGraphQlFetch({ body: viewerBody }).fetch, throttle: false },
+    keyExchange: async () => ({ protocol: "TLSv1.3", group: "X25519MLKEM768" }),
     ...overrides,
   };
 }
@@ -39,11 +44,12 @@ describe("runDoctor", () => {
     for (const job of ["runner", "clerk", "inbox", "daily", "autoupdate"]) await writeFile(join(home, "Library", "LaunchAgents", `dev.klyro.${job}.plist`), "");
     const results = await runDoctor({ ...d, home });
     expect(results.filter((r) => r.status !== "ok")).toEqual([]);
-    expect(results.map((r) => r.name)).toEqual(["node", "platform", "git", "gh", "tmux", "claude", "config", "state dir", "jobs", "scanners", "snapshots", "auto update", "triage", "sandbox", "disk", "sessions", "stalls", "remote", "github", "branch protection"]);
+    expect(results.map((r) => r.name)).toEqual(["node", "platform", "git", "gh", "tmux", "claude", "config", "state dir", "jobs", "scanners", "snapshots", "auto update", "triage", "sandbox", "disk", "sessions", "stalls", "remote", "key exchange", "providers", "github", "github budget", "branch protection", "checks app"]);
     expect(results.find((r) => r.name === "github")?.detail).toBe(
       "signed in as octo (token from GITHUB_TOKEN); 4900/5000 API points left",
     );
     expect(results.find((r) => r.name === "tmux")?.detail).toBe("tmux 3.5a");
+    expect(results.find((r) => r.name === "providers")).toMatchObject({ status: "ok", detail: "tracker github, code host github; in use: github" });
   });
 
   it("warns on a tmux older than 3.2, which the web terminal needs", async () => {
@@ -133,6 +139,60 @@ describe("runDoctor", () => {
     await writeFile(d.paths.configFile, JSON.stringify({ remote: { enabled: true, login: "o@x" } }));
     serve = { TCP: { "8443": { HTTPS: true } }, Web: { [`${host}:8443`]: { Handlers: { "/": { Proxy: "http://127.0.0.1:9000" } } } } };
     expect((await runDoctor(d)).find((r) => r.name === "remote")).toMatchObject({ status: "warn", detail: expect.stringContaining("points elsewhere") });
+  });
+
+  it("reads the remote portal's TLS key exchange only while remote access is on", async () => {
+    const host = "mac.tail1234.ts.net";
+    let backend = "Running";
+    const run = fakeRunner((program, args) => {
+      if (program !== "tailscale") return allToolsWork(program);
+      if (args[0] === "status") return { stdout: JSON.stringify({ BackendState: backend, Self: { TailscaleIPs: ["100.64.0.2"], DNSName: `${host}.`, UserID: 1 }, User: { "1": { LoginName: "o@x" } } }) };
+      return { stdout: "{}" };
+    });
+    const probed: Array<[string, number]> = [];
+    let answer: () => Promise<KeyExchange> = async () => ({ protocol: "TLSv1.3", group: "X25519MLKEM768" });
+    const keyExchange = (h: string, p: number) => {
+      probed.push([h, p]);
+      return answer();
+    };
+    const d = await deps({ run: run.run, keyExchange, openssl: "3.5.7" });
+    const check = async () => (await runDoctor(d)).find((r) => r.name === "key exchange");
+
+    expect(await check()).toEqual({ name: "key exchange", status: "ok", detail: "remote access off; Klyro terminates no TLS itself" });
+    expect(probed).toEqual([]);
+
+    await mkdir(d.paths.configDir, { recursive: true });
+    await writeFile(d.paths.configFile, JSON.stringify({ remote: { enabled: true, login: "o@x" } }));
+    expect(await check()).toMatchObject({ status: "ok", detail: "not checked: see the remote check" });
+    expect(probed).toEqual([]);
+    await mkdir(d.paths.stateDir, { recursive: true });
+    await writeFile(join(d.paths.stateDir, "remote-serve.json"), JSON.stringify({ host, port: 8443, backend: "http://127.0.0.1:6780", adopted: false, addedAt: "2026-12-10T12:00:00.000Z" }));
+
+    expect(await check()).toEqual({ name: "key exchange", status: "ok", detail: `https://${host}:8443: TLSv1.3, X25519MLKEM768 (hybrid ML-KEM)` });
+    expect(probed).toEqual([[host, 8443]]);
+    // The remote and key exchange checks share one tailscale status read per doctor run.
+    const statusReads = () => run.calls.filter((c) => c.program === "tailscale" && c.args[0] === "status").length;
+    const before = statusReads();
+    await runDoctor(d);
+    expect(statusReads() - before).toBe(1);
+
+    answer = async () => ({ protocol: "TLSv1.3", group: "X25519" });
+    const classical = await check();
+    expect(classical?.status).toBe("warn");
+    expect(classical?.detail).toContain("update Tailscale");
+
+    answer = async () => {
+      throw new Error("connect ECONNREFUSED");
+    };
+    const refused = await check();
+    expect(refused?.status).toBe("warn");
+    expect(refused?.detail.startsWith("could not connect to https://")).toBe(true);
+    expect(refused?.detail).toBe(`could not connect to https://${host}:8443: connect ECONNREFUSED`);
+
+    backend = "Stopped";
+    probed.length = 0;
+    expect(await check()).toEqual({ name: "key exchange", status: "ok", detail: "not checked: see the remote check" });
+    expect(probed).toEqual([]);
   });
 
   it("warns which quality gate scanners are missing, with install hints, and which one is required", async () => {
@@ -229,7 +289,7 @@ describe("runDoctor", () => {
     await mkdir(d.paths.configDir, { recursive: true });
     await writeFile(join(d.paths.configDir, "tracks.json"), JSON.stringify({ version: 1, tracks: [{ ref: "o/r#1", addedAt: "2026-12-01T00:00:00.000Z", switches: {} }] }));
     const cache = new SearchCache({ dir: join(d.paths.cacheDir, "graphql"), clock: new FakeClock(), spacingMs: 0 });
-    await cache.search(trackKey(parseTicketRef("o/r#1")), async () => ({ tickets: [{ ref: parseIssueRef("o/lib#5") }] }));
+    await cache.search(trackKey(parseTicketRef("o/r#1")), async () => ({ tickets: [{ ref: parseGitHubRef("o/lib#5") }] }));
 
     const check = async () => (await runDoctor(d)).find((r) => r.name === "branch protection");
     expect(await check()).toEqual({
@@ -239,14 +299,21 @@ describe("runDoctor", () => {
       detail:
         "o/lib trunk: pull requests need no approval, no status check is required, admins (classic protection does not include administrators) can bypass it. Add a branch ruleset that requires a pull request with at least one approval and your CI checks. Remove the bypass on GitHub, or keep it and stop this warning",
     });
-    const restCalls = requests.filter((p) => p !== "/graphql").length;
-    expect(restCalls).toBe(7);
+    // Branch protection's own calls only: the github check reads /repos/o/r and /repos/o/lib on every run.
+    const ownCalls = () => requests.filter((p) => p !== "/graphql" && p !== "/repos/o/r" && p !== "/repos/o/lib").length;
+    // Each repo read: the github check's one per run, plus branch protection's default-branch read when it reads again.
+    const repoReads = () => ["/repos/o/r", "/repos/o/lib"].map((path) => requests.filter((p) => p === path).length);
+    const restCalls = ownCalls();
+    expect(restCalls).toBe(5);
+    expect(repoReads()).toEqual([2, 2]);
     // Read again within the cache time: no new GitHub calls.
     await check();
-    expect(requests.filter((p) => p !== "/graphql").length).toBe(restCalls);
+    expect(ownCalls()).toBe(restCalls);
+    expect(repoReads()).toEqual([3, 3]);
     // Hours later the repos are read again.
     expect((await runDoctor({ ...d, now: (d.now ?? 0) + PROTECTION_CACHE_MS + 1 })).find((r) => r.name === "branch protection")?.status).toBe("warn");
-    expect(requests.filter((p) => p !== "/graphql").length).toBe(restCalls * 2);
+    expect(ownCalls()).toBe(restCalls * 2);
+    expect(repoReads()).toEqual([5, 5]);
 
     // An accepted bypass is left out; the missing rules still warn.
     const accept = (repos: string[]) => writeFile(d.paths.configFile, JSON.stringify({ github: { acceptedBypass: repos } }));
@@ -272,6 +339,45 @@ describe("runDoctor", () => {
       status: "ok",
       detail: "o/lib, o/r: default branch requires a PR, an approval and status checks; bypass accepted for o/lib",
     });
+  });
+
+  it("names the providers in use and how many repos have their own code host", async () => {
+    const providers = async (config: object) => {
+      const d = await deps();
+      await mkdir(dirname(d.paths.configFile), { recursive: true });
+      await writeFile(d.paths.configFile, JSON.stringify(config));
+      return (await runDoctor(d)).find((r) => r.name === "providers");
+    };
+    expect(await providers({ providers: { repoCodeHosts: { "o/a": "github", "o/b": "github" } } })).toMatchObject({
+      status: "ok",
+      detail: "tracker github, code host github, own code host for 2 repos; in use: github",
+    });
+    expect(await providers({ providers: { repoCodeHosts: { "o/a": "github" } } })).toMatchObject({
+      status: "ok",
+      detail: "tracker github, code host github, own code host for 1 repo; in use: github",
+    });
+  });
+
+  it("checks the default providers when the config cannot be read, and still checks GitHub", async () => {
+    const d = await deps();
+    await mkdir(dirname(d.paths.configFile), { recursive: true });
+    await writeFile(d.paths.configFile, "{ nope");
+    const results = await runDoctor(d);
+    expect(results.find((r) => r.name === "providers")).toMatchObject({
+      status: "warn",
+      detail: "not read: see the config check; checking the defaults (in use: github)",
+    });
+    expect(results.find((r) => r.name === "github")).toMatchObject({ status: "ok" });
+  });
+
+  it("never prints the GitHub token in the providers checks, signed in or not", async () => {
+    const env = { GITHUB_TOKEN: "doctorSecret-test-token" };
+    for (const fetch of [fakeGraphQlFetch({ body: viewerBody }).fetch, fakeGraphQlFetch({ status: 401, body: { message: "Bad credentials" } }).fetch]) {
+      const results = await runDoctor(await deps({ env, github: { fetch, throttle: false } }));
+      expect(results.map((r) => r.name)).toContain("github");
+      expect(formatReport(results)).not.toContain("doctorSecret");
+      expect(JSON.stringify(results)).not.toContain("doctorSecret");
+    }
   });
 
   it("fails GitHub on bad credentials", async () => {
@@ -507,15 +613,32 @@ describe("doctor: disk and workers waiting to be restored", () => {
     const result = await diskCheck({ kept: [{ path: "/w/1", ticket: "o/r#1", reason: "reworded reason", untouchedSince: 0, waiting: true }] });
     expect(result?.status).toBe("ok");
     expect(result?.detail).toContain("; 1 waiting to be restored");
-    expect(result?.detail).not.toContain("kept with work not on GitHub");
+    expect(result?.detail).not.toContain("with work not on GitHub");
   });
 
   it("reads a janitor.json written before the waiting field, and counts its kept worktrees as work not on GitHub", async () => {
     // The field decides, not the text: an entry with the waiting reason but no field counts as work.
     const result = await diskCheck({ kept: [{ path: "/w/2", ticket: "o/r#2", reason: WAITING_REASON, bytes: 1000, untouchedSince: 0 }] });
     expect(result?.status).toBe("ok");
-    expect(result?.detail).toContain("; 1 kept with work not on GitHub");
+    expect(result?.detail).toContain("; kept 1 with work not on GitHub (1.0 KB)");
     expect(result?.detail).not.toContain("waiting to be restored");
+  });
+
+  it("counts worktrees kept for ignored files apart from work not on GitHub, naming the folders", async () => {
+    const entry = (n: number, ignored?: string[]) => ({ path: `/w/${n}`, ticket: `o/r#${n}`, reason: "r", bytes: 6e9, untouchedSince: 0, ...(ignored ? { ignored } : {}) });
+    const result = await diskCheck({
+      kept: [entry(1, ["observability/"]), entry(2, ["observability/", ".impeccable/"]), entry(3, ["observability/", ".impeccable/"]), entry(4)],
+    });
+    expect(result?.status).toBe("warn");
+    expect(result?.detail).toMatch(
+      /^4 kept worktrees hold 24 GB \(over janitor\.warnGb\): 1 with work not on GitHub \(6\.0 GB\), 3 for ignored files outside janitor\.disposableIgnored, commits not checked \(18 GB; observability\/ in 3, \.impeccable\/ in 2\)\. /,
+    );
+  });
+
+  it("names at most three ignored folders and counts the rest", async () => {
+    const result = await diskCheck({ kept: [{ path: "/w/1", ticket: "o/r#1", reason: "r", bytes: 1, untouchedSince: 0, ignored: ["a/", "b/", "c/", "d/", "e"], ignoredMore: 4 }] });
+    expect(result?.status).toBe("ok");
+    expect(result?.detail).toContain("; kept 1 for ignored files outside janitor.disposableIgnored, commits not checked (1 B; a/ in 1, b/ in 1, c/ in 1 and 6 more)");
   });
 
   it("warns while the last sweep skipped worktrees and Docker, and is ok once a sweep reads the tracks", async () => {
@@ -524,5 +647,471 @@ describe("doctor: disk and workers waiting to be restored", () => {
       detail: "the last sweep skipped worktrees and Docker: tracks could not be read",
     });
     expect((await diskCheck({}))?.status).toBe("ok");
+  });
+});
+
+describe("doctor: checks app", () => {
+  const APP_ID = 31337;
+  const RSA_PEM = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const EC_PEM = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const NOW = Date.UTC(2026, 11, 10, 12);
+  const appCalls = (gh: FakeGitHub) => gh.requests.filter((r) => r.path === "/app" || r.path.endsWith("/installation"));
+
+  /** A doctor on a fake GitHub with one track in o/r, the App id set unless `id` is null, and the key as `key` says. */
+  async function setup(options: { id?: number | null; key?: "rsa" | "ec" | "open" | "missing"; config?: Record<string, unknown> } = {}) {
+    const gh = new FakeGitHub();
+    const d = await deps({ github: { fetch: gh.fetch, throttle: false }, now: NOW });
+    await mkdir(d.paths.configDir, { recursive: true });
+    const id = options.id === undefined ? APP_ID : options.id;
+    await writeFile(d.paths.configFile, JSON.stringify({ version: 1, github: { checksApp: { id } }, ...options.config }));
+    await writeFile(join(d.paths.configDir, "tracks.json"), JSON.stringify({ version: 1, tracks: [{ ref: "o/r#1", addedAt: "2026-12-01T00:00:00.000Z", switches: {} }] }));
+    const keyPath = join(d.paths.configDir, "github-app.pem");
+    const pem = options.key === "ec" ? EC_PEM : RSA_PEM;
+    if (options.key !== "missing") {
+      const mode = options.key === "open" ? 0o644 : 0o600;
+      await writeFile(keyPath, pem, { mode });
+      await chmod(keyPath, mode);
+    }
+    const cacheFile = join(d.paths.cacheDir, "checks-app.json");
+    const results: CheckResult[][] = [];
+    const run = async (at = NOW) => {
+      const all = await runDoctor({ ...d, now: at });
+      results.push(all);
+      return all.find((r) => r.name === "checks app");
+    };
+    /** No JWT, token or key line in any detail, in the report or in the cache file. */
+    const noLeak = async () => {
+      const secrets = [
+        ...gh.requests.flatMap((r) => (r.authorization !== undefined ? [r.authorization.replace(/^(bearer|token) /i, "")] : [])),
+        ...pem.split("\n").filter((line) => line.length > 0 && !line.startsWith("-----")),
+      ];
+      const cache = await readFile(cacheFile, "utf8").catch(() => "");
+      const texts = [...results.flatMap((all) => [formatReport(all), all.find((r) => r.name === "checks app")?.detail ?? ""]), cache];
+      for (const text of texts) for (const secret of secrets) expect(text).not.toContain(secret);
+      expect(cache).not.toContain("eyJ");
+    };
+    return { gh, d, keyPath, cacheFile, run, noLeak };
+  }
+
+  it("is ok and listed last when nothing is set up, and calls no App route", async () => {
+    const s = await setup({ id: null, key: "missing" });
+    await writeFile(s.d.paths.configFile, "{}");
+    const all = await runDoctor(s.d);
+    expect(all.map((r) => r.name).slice(-2)).toEqual(["branch protection", "checks app"]);
+    expect(all.at(-1)).toEqual({ name: "checks app", status: "ok", detail: "not set up: no github.checksApp.id and no key; only your own statuses count" });
+    expect(s.gh.requests.filter((r) => r.path === "/app")).toEqual([]);
+  });
+
+  it("warns on a key with no id", async () => {
+    const s = await setup({ id: null });
+    expect(await s.run()).toMatchObject({
+      status: "warn",
+      detail: `${s.keyPath} is there but github.checksApp.id is not set; set it to your App's id with klyro config set github.checksApp.id <id> or on the Settings page, or move the key out of the config folder`,
+    });
+    expect(appCalls(s.gh)).toEqual([]);
+  });
+
+  it("fails a missing key, a loose one and an EC key, as readAppKey words them", async () => {
+    const missing = await setup({ key: "missing" });
+    expect(await missing.run()).toMatchObject({ status: "fail", detail: `the GitHub App key ${missing.keyPath} is missing or changed while it was read` });
+    const open = await setup({ key: "open" });
+    const loose = await open.run();
+    expect(loose?.status).toBe("fail");
+    expect(loose?.detail).toContain(`(mode 0644); run chmod 600 ${open.keyPath}`);
+    const ec = await setup({ key: "ec" });
+    expect(await ec.run()).toMatchObject({ status: "fail", detail: `the GitHub App key ${ec.keyPath} is not an RSA private key` });
+    for (const s of [missing, open, ec]) {
+      expect(appCalls(s.gh)).toEqual([]);
+      await s.noLeak();
+    }
+  });
+
+  it("fails while the sandbox setting leaves sessions able to read the key, and calls nothing", async () => {
+    const off = await setup({ config: { sessions: { sandbox: { enabled: false } } } });
+    expect(await off.run()).toMatchObject({
+      status: "fail",
+      detail: "sessions.sandbox.enabled is off, so sessions are not denied the App key; turn it on or set github.checksApp.id to null",
+    });
+    const guardOnly = await setup({ config: { sessions: { sandbox: { whenUnavailable: "guard-only" } } } });
+    expect(await guardOnly.run()).toMatchObject({
+      status: "fail",
+      detail: 'sessions.sandbox.whenUnavailable is "guard-only", so workers may run without the Bash sandbox; set it to "refuse" or set github.checksApp.id to null',
+    });
+    for (const s of [off, guardOnly]) expect(appCalls(s.gh)).toEqual([]);
+  });
+
+  it("is ok when the App signs in and is installed with checks write on every track repo", async () => {
+    const s = await setup();
+    expect(await s.run()).toEqual({ name: "checks app", status: "ok", detail: `App klyro-checks (id ${APP_ID}) signs in, installed with checks: write on o/r` });
+    expect(appCalls(s.gh).map((r) => r.path)).toEqual(["/app", "/repos/o/r/installation"]);
+    expect(appCalls(s.gh).every((r) => /^bearer eyJ/i.test(r.authorization ?? ""))).toBe(true);
+    // It takes no installation token.
+    expect(s.gh.requests.filter((r) => r.path.includes("access_tokens"))).toEqual([]);
+    await s.noLeak();
+  });
+
+  it("fails a refused key without reading an installation, and warns on another refusal", async () => {
+    const refused = await setup();
+    refused.gh.failApp = 401;
+    const result = await refused.run();
+    expect(result?.status).toBe("fail");
+    expect(result?.detail.startsWith("GitHub refused the App key (401): ")).toBe(true);
+    expect(result?.detail).toContain("the App key was refused");
+    expect(refused.gh.requests.filter((r) => r.path.endsWith("/installation"))).toEqual([]);
+    await refused.noLeak();
+
+    const forbidden = await setup();
+    forbidden.gh.failApp = 403;
+    const warned = await forbidden.run();
+    expect(warned?.status).toBe("warn");
+    expect(warned?.detail.startsWith("not checked: GitHub refused the App key (403)")).toBe(true);
+    await forbidden.noLeak();
+  });
+
+  it("is ok on a repo without the App: that repo keeps the owner's statuses", async () => {
+    const s = await setup();
+    s.gh.failInstallation = 404;
+    expect(await s.run()).toEqual({
+      name: "checks app",
+      status: "ok",
+      detail: `App klyro-checks (id ${APP_ID}) signs in, installed on no track repo; not installed on o/r, which keep your own statuses`,
+    });
+    await s.noLeak();
+  });
+
+  it("names the repos it is installed on and the ones that keep statuses, when tracks mix them", async () => {
+    const s = await setup();
+    await writeFile(
+      join(s.d.paths.configDir, "tracks.json"),
+      JSON.stringify({
+        version: 1,
+        tracks: [
+          { ref: "o/r#1", addedAt: "2026-12-01T00:00:00.000Z", switches: {} },
+          { ref: "o/other#1", addedAt: "2026-12-01T00:00:00.000Z", switches: {} },
+        ],
+      }),
+    );
+    s.gh.notInstalledOn.add("o/other");
+    expect(await s.run()).toMatchObject({
+      status: "ok",
+      detail: `App klyro-checks (id ${APP_ID}) signs in, installed with checks: write on o/r; not installed on o/other, which keep your own statuses`,
+    });
+    await s.noLeak();
+  });
+
+  it("fails an App without checks write, and each installation problem", async () => {
+    const noChecks = await setup();
+    noChecks.gh.appPermissions = { metadata: "read" };
+    expect(await noChecks.run()).toMatchObject({
+      status: "fail",
+      detail: "App klyro-checks does not have Checks: Read and write; give it that permission on GitHub, then accept it on each installation",
+    });
+    const lacking = await setup();
+    lacking.gh.installationPermissions = { metadata: "read" };
+    expect(await lacking.run()).toMatchObject({ status: "fail", detail: "o/r: its installation lacks Checks: Read and write" });
+    const suspended = await setup();
+    suspended.gh.installationSuspendedAt = "2026-12-01T00:00:00Z";
+    expect(await suspended.run()).toMatchObject({ status: "fail", detail: "o/r: the App's installation is suspended" });
+    for (const s of [noChecks, lacking, suspended]) await s.noLeak();
+  });
+
+  it("keeps its answers for hours, retries a refusal sooner, and reads again when the id or the key changes", async () => {
+    const s = await setup();
+    await s.run();
+    expect(appCalls(s.gh)).toHaveLength(2);
+    await s.run(NOW + PROTECTION_CACHE_MS);
+    expect(appCalls(s.gh)).toHaveLength(2);
+    await s.run(NOW + PROTECTION_CACHE_MS + 1);
+    expect(appCalls(s.gh)).toHaveLength(4);
+    await s.noLeak();
+
+    const refused = await setup();
+    refused.gh.failApp = 401;
+    await refused.run();
+    await refused.run(NOW + PROTECTION_RETRY_MS);
+    expect(appCalls(refused.gh)).toHaveLength(1);
+    await refused.run(NOW + PROTECTION_RETRY_MS + 1);
+    expect(appCalls(refused.gh)).toHaveLength(2);
+    await refused.noLeak();
+
+    const replaced = await setup();
+    await replaced.run();
+    const appReads = () => replaced.gh.requests.filter((r) => r.path === "/app").length;
+    expect(appReads()).toBe(1);
+    await rm(replaced.keyPath);
+    await writeFile(replaced.keyPath, `${RSA_PEM}\n`, { mode: 0o600 });
+    await replaced.run();
+    expect(appReads()).toBe(2);
+    await writeFile(replaced.d.paths.configFile, JSON.stringify({ version: 1, github: { checksApp: { id: APP_ID + 1 } } }));
+    expect((await replaced.run())?.detail).toContain(`(id ${APP_ID + 1})`);
+    expect(appReads()).toBe(3);
+    await replaced.noLeak();
+  });
+
+  it("counts a cache file of the wrong shape as empty, and drops repos no track works in", async () => {
+    const s = await setup();
+    await mkdir(s.d.paths.cacheDir, { recursive: true });
+    await writeFile(s.cacheFile, '{"appId":"x"}');
+    await s.run();
+    expect(s.gh.requests.filter((r) => r.path === "/app")).toHaveLength(1);
+    const cache = JSON.parse(await readFile(s.cacheFile, "utf8")) as { repos: Record<string, unknown> };
+    cache.repos["gone/repo"] = { at: NOW, state: "not-installed" };
+    await writeFile(s.cacheFile, JSON.stringify(cache));
+    const result = await s.run();
+    expect(result).toMatchObject({ status: "ok" });
+    expect(result?.detail).not.toContain("gone/repo");
+    expect(Object.keys((JSON.parse(await readFile(s.cacheFile, "utf8")) as { repos: object }).repos)).toEqual(["o/r"]);
+    await s.noLeak();
+  });
+
+  it("counts a cache file with an unknown installation state as empty, and reads again", async () => {
+    const s = await setup();
+    await s.run();
+    const cache = JSON.parse(await readFile(s.cacheFile, "utf8")) as { repos: Record<string, { at: number; state?: string }> };
+    cache.repos["o/r"] = { at: NOW, state: "foo" };
+    await writeFile(s.cacheFile, JSON.stringify(cache));
+    const result = await s.run();
+    expect(result).toMatchObject({ status: "ok", detail: `App klyro-checks (id ${APP_ID}) signs in, installed with checks: write on o/r` });
+    expect(s.gh.requests.filter((r) => r.path === "/app")).toHaveLength(2);
+    await s.noLeak();
+  });
+
+  it("is described in SPEC.md with the App's six setup steps and its cache", async () => {
+    const spec = await readFile(join(import.meta.dirname, "..", "SPEC.md"), "utf8");
+    const gate = spec.slice(spec.indexOf("### Quality gate"));
+    const setup = gate.slice(gate.indexOf("- **Checks App setup.**"), gate.indexOf("- **`checks app` check.**"));
+    expect(setup.match(/^ {2}\d\. /gm)).toEqual(["  1. ", "  2. ", "  3. ", "  4. ", "  5. ", "  6. "]);
+    expect(setup).toContain("Run `install -m 600 <downloaded>.pem <config>/github-app.pem`, then delete the download.");
+    expect(setup).toContain("Run `klyro doctor`: `checks app` shows ok.");
+    expect(gate).toContain("`<cache>/checks-app.json` for 6 hours, and 30 minutes after a failed read");
+    expect(gate).toContain("the check never stores or prints the key, the JWT or a token");
+    expect(gate).not.toContain("Klyro reads it only as the report signs in");
+  });
+});
+
+describe("the github budget check", () => {
+  const NOW = Date.UTC(2026, 11, 16, 10, 30, 0);
+  const future = Math.floor(NOW / 1000) + 1800;
+  const budget = async (d: DoctorDeps) => (await runDoctor({ ...d, now: NOW })).find((r) => r.name === "github budget");
+  const client = (remaining: number, reset: number, cmd = "clerk") =>
+    ({ src: "client", cmd, resource: "graphql", used: 5000 - remaining, remaining, limit: 5000, reset }) as const;
+
+  it("is ok with no record", async () => {
+    expect(await budget(await deps())).toEqual({ name: "github budget", status: "ok", detail: "no GitHub calls recorded in the last hour" });
+  });
+
+  it("warns below 20% of the limit with a future reset, and names the top callers", async () => {
+    const d = await deps();
+    appendBudget(d.paths.stateDir, client(1200, future, "runner"), NOW - 120_000);
+    appendBudget(d.paths.stateDir, client(999, future), NOW - 60_000);
+    appendBudget(d.paths.stateDir, { src: "hook", cmd: "gh pr", calls: 3, session: "klyro-worker-o-r-7" }, NOW - 30_000);
+    const result = await budget(d);
+    expect(result?.status).toBe("warn");
+    expect(result?.detail).toContain("graphql 999/5000 left, resets 11:00 UTC");
+    expect(result?.detail).toContain("last hour: 5 calls");
+    expect(result?.detail).toContain("top: gh pr @ klyro-worker-o-r-7 3, clerk 1, runner 1");
+  });
+
+  it("is ok at 20% of the limit", async () => {
+    const d = await deps();
+    appendBudget(d.paths.stateDir, client(1000, future), NOW - 60_000);
+    expect(await budget(d)).toMatchObject({ status: "ok", detail: "graphql 1000/5000 left, resets 11:00 UTC; last hour: 1 call; top: clerk 1" });
+  });
+
+  it("says a past reset is behind it, and is ok", async () => {
+    const d = await deps();
+    appendBudget(d.paths.stateDir, client(10, Math.floor(NOW / 1000) - 60), NOW - 60_000);
+    expect(await budget(d)).toMatchObject({ status: "ok", detail: "graphql reset since its last call; last hour: 1 call; top: clerk 1" });
+  });
+
+  it("warns with the problem when the record cannot be read", async () => {
+    const d = await deps();
+    await mkdir(join(d.paths.stateDir, "github-budget"), { recursive: true });
+    await writeFile(join(d.paths.stateDir, "elsewhere"), "");
+    const { symlink } = await import("node:fs/promises");
+    await symlink(join(d.paths.stateDir, "elsewhere"), join(d.paths.stateDir, "github-budget", `${new Date(NOW).toISOString().slice(0, 13)}.jsonl`));
+    expect(await budget(d)).toMatchObject({ status: "warn", detail: expect.stringContaining("could not be read") });
+  });
+
+  it("records doctor's own GitHub calls at its fixed time", async () => {
+    const headers = { "x-ratelimit-used": "1", "x-ratelimit-remaining": "4999", "x-ratelimit-limit": "5000", "x-ratelimit-reset": String(future), "x-ratelimit-resource": "graphql" };
+    const d = await deps({ github: { fetch: fakeGraphQlFetch({ body: viewerBody, headers }).fetch, throttle: false } });
+    await runDoctor({ ...d, now: NOW });
+    const file = join(d.paths.stateDir, "github-budget", `${new Date(NOW).toISOString().slice(0, 13)}.jsonl`);
+    const lines = (await readFile(file, "utf8")).split("\n").filter((l) => l !== "").map((l) => JSON.parse(l) as { at: number });
+    expect(lines.length).toBeGreaterThan(0);
+    for (const line of lines) expect(line.at).toBe(NOW);
+  });
+
+  it("sits right after the provider checks", async () => {
+    const names = (await runDoctor({ ...(await deps()), now: NOW })).map((r) => r.name);
+    expect(names.indexOf("github budget")).toBe(names.indexOf("github") + 1);
+    expect(names.indexOf("github")).toBe(names.indexOf("providers") + 1);
+  });
+});
+
+describe("tokenGaps", () => {
+  it("names a missing repo scope for a classic token, where public_repo covers only a public repo", () => {
+    expect(tokenGaps({ scopes: ["read:org", "gist"], private: true, push: true })).toEqual(["token lacks the repo scope"]);
+    expect(tokenGaps({ scopes: ["repo"], private: true, push: true })).toEqual([]);
+    expect(tokenGaps({ scopes: ["public_repo"], private: false, push: true })).toEqual([]);
+    expect(tokenGaps({ scopes: ["public_repo"], private: true, push: true })).toEqual(["token lacks the repo scope"]);
+    expect(tokenGaps({ scopes: [], private: false, push: true })).toEqual(["token lacks the repo scope"]);
+  });
+
+  it("checks no scope without the header, and names missing push access after the scope", () => {
+    expect(tokenGaps({ private: true, push: false })).toEqual(["no push access"]);
+    expect(tokenGaps({ private: true, push: true })).toEqual([]);
+    expect(tokenGaps({ scopes: ["gist"], private: true, push: false })).toEqual(["token lacks the repo scope", "no push access"]);
+  });
+});
+
+describe("the github check's token reads of track repos", () => {
+  const NOW = Date.UTC(2026, 11, 10, 12);
+  const SIGNED_IN = "signed in as octo (token from GITHUB_TOKEN); 4900/5000 API points left";
+  type Answer = { status: number; body: unknown; headers?: Record<string, string> } | "throw";
+
+  /** A per-path fake GitHub that records each request's method and path. */
+  function fakeFetch(answers: Record<string, Answer | Answer[]>, viewer: unknown = viewerBody) {
+    const requests: Array<{ method: string; path: string }> = [];
+    const served: Record<string, number> = {};
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname;
+      requests.push({ method: init?.method ?? "GET", path });
+      if (path === "/graphql") return new Response(JSON.stringify(viewer), { status: 200, headers: { "content-type": "application/json" } });
+      const entry = answers[path];
+      const n = served[path] ?? 0;
+      served[path] = n + 1;
+      const answer = Array.isArray(entry) ? (entry[n] ?? entry[entry.length - 1]) : entry;
+      if (answer === "throw") throw new TypeError("fetch failed");
+      const { status, body, headers } = answer ?? { status: 404, body: { message: "Not Found" } };
+      return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+    }) as typeof fetch;
+    return { fetch: fetchImpl, requests };
+  }
+
+  /** Doctor deps with these tracks, each repo kept as unreadable for branch protection so that check sends nothing. */
+  async function setup(fetchImpl: typeof fetch, tracks: string[], tickets: string[] = []) {
+    const d = await deps({ env: { GITHUB_TOKEN: "fake-test-token" }, github: { fetch: fetchImpl, throttle: false }, now: NOW });
+    await mkdir(d.paths.configDir, { recursive: true });
+    await writeFile(
+      join(d.paths.configDir, "tracks.json"),
+      JSON.stringify({ version: 1, tracks: tracks.map((ref) => ({ ref, addedAt: "2026-12-01T00:00:00.000Z", switches: {} })) }),
+    );
+    if (tickets.length > 0) {
+      const cache = new SearchCache({ dir: join(d.paths.cacheDir, "graphql"), clock: new FakeClock(), spacingMs: 0 });
+      await cache.search(trackKey(parseTicketRef(tracks[0] ?? "")), async () => ({ tickets: tickets.map((t) => ({ ref: parseGitHubRef(t) })) }));
+    }
+    const repos = [...tracks, ...tickets].map((ref) => ref.split("#")[0]?.toLowerCase() ?? "");
+    await mkdir(d.paths.cacheDir, { recursive: true });
+    await writeFile(join(d.paths.cacheDir, "branch-protection.json"), JSON.stringify({ repos: Object.fromEntries(repos.map((r) => [r, { at: NOW, error: "kept" }])) }));
+    return d;
+  }
+
+  async function run(answers: Record<string, Answer | Answer[]>, tracks = ["o/r#1"], tickets: string[] = []) {
+    const fake = fakeFetch(answers);
+    const results = await runDoctor(await setup(fake.fetch, tracks, tickets));
+    return { results, github: results.find((r) => r.name === "github"), requests: fake.requests };
+  }
+
+  const repo = (push: boolean, scopes?: string, isPrivate = true): Answer => ({
+    status: 200,
+    body: { private: isPrivate, permissions: { push } },
+    ...(scopes !== undefined ? { headers: { "X-OAuth-Scopes": scopes } } : {}),
+  });
+
+  const leaks = (results: CheckResult[], text: string) => [formatReport(results), JSON.stringify(results)].some((out) => out.includes(text));
+
+  it("warns, naming the repo, when a classic token lacks the repo scope, and sends only reads", async () => {
+    const { github, requests } = await run({ "/repos/o/r": repo(true, "read:org, gist") });
+    expect(github).toEqual({ name: "github", status: "warn", detail: `${SIGNED_IN}; o/r: token lacks the repo scope` });
+    expect(requests.every((r) => (r.method === "POST" && r.path === "/graphql") || r.method === "GET")).toBe(true);
+    expect(requests.filter((r) => r.path === "/repos/o/r").map((r) => r.method)).toEqual(["GET"]);
+  });
+
+  it("warns when the token cannot push, and never prints the token", async () => {
+    const { results, github } = await run({ "/repos/o/r": repo(false) });
+    expect(github).toMatchObject({ status: "warn", detail: `${SIGNED_IN}; o/r: no push access` });
+    expect(leaks(results, "fake-test-token")).toBe(false);
+  });
+
+  it("keeps today's detail when the token has what Klyro needs, and never prints the token", async () => {
+    const { results, github } = await run({ "/repos/o/r": repo(true, "repo, read:org") });
+    expect(github).toMatchObject({ status: "ok", detail: SIGNED_IN });
+    expect(leaks(results, "fake-test-token")).toBe(false);
+  });
+
+  it("never prints the scopes header", async () => {
+    const { github } = await run({ "/repos/o/r": repo(true, "gist, zz-header-marker") });
+    expect(github?.detail).not.toContain("zz-header-marker");
+    expect(github?.detail).not.toContain("gist");
+  });
+
+  it("names a refused read by its status alone, never GitHub's text", async () => {
+    const refused = (status: number): Answer => ({ status, body: { message: "zz-error-marker" } });
+    const fake = fakeFetch({ "/repos/o/r": [refused(404), refused(403)] });
+    const d = await setup(fake.fetch, ["o/r#1"]);
+    for (const status of [404, 403]) {
+      const results = await runDoctor(d);
+      expect(results.find((r) => r.name === "github")).toMatchObject({ status: "warn", detail: `${SIGNED_IN}; o/r: not readable with this token (${status})` });
+      expect(leaks(results, "zz-error-marker")).toBe(false);
+    }
+  });
+
+  it("names another failed read by its status alone", async () => {
+    const { results, github } = await run({ "/repos/o/r": { status: 422, body: { message: "zz-error-marker" } } });
+    expect(github).toMatchObject({ status: "warn", detail: `${SIGNED_IN}; o/r: not checked (422)` });
+    expect(leaks(results, "zz-error-marker")).toBe(false);
+  });
+
+  it("says a rate-limited read was not checked", async () => {
+    const { github } = await run({ "/repos/o/r": { status: 403, body: { message: "API rate limit exceeded" }, headers: { "x-ratelimit-remaining": "0" } } });
+    expect(github).toMatchObject({ status: "warn", detail: `${SIGNED_IN}; o/r: not checked (rate limited)` });
+  });
+
+  it("says a read with no answer was not checked, without retrying or printing the error", async () => {
+    const { results, github, requests } = await run({ "/repos/o/r": "throw" });
+    expect(github).toMatchObject({ status: "warn", detail: `${SIGNED_IN}; o/r: not checked (no answer)` });
+    expect(requests.filter((r) => r.path === "/repos/o/r")).toHaveLength(1);
+    expect(leaks(results, "fetch failed")).toBe(false);
+  });
+
+  it("checks the tickets' repos from the last read too, in sorted order", async () => {
+    const { github } = await run({ "/repos/o/lib": repo(false, undefined, false), "/repos/o/r": { status: 404, body: { message: "Not Found" } } }, ["o/r#1"], ["o/lib#5"]);
+    expect(github?.detail).toBe(`${SIGNED_IN}; o/lib: no push access; o/r: not readable with this token (404)`);
+  });
+
+  it("reads at most 10 repos and counts the rest", async () => {
+    const tracks = Array.from({ length: 12 }, (_, i) => `o/r${i}#1`);
+    const answers = Object.fromEntries(tracks.map((t) => [`/repos/o/${t.slice(2, -2)}`, repo(true)]));
+    const { github, requests } = await run(answers, tracks);
+    expect(github).toMatchObject({ status: "ok", detail: `${SIGNED_IN}; 2 more repos not checked` });
+    expect(requests.filter((r) => r.method === "GET" && /^\/repos\/o\/[^/]+$/.test(r.path))).toHaveLength(10);
+  });
+
+  it("reads no repo while the API points are low", async () => {
+    const low = { data: { ...viewerBody.data, rateLimit: { remaining: 10, limit: 5000, resetAt: "2026-12-10T13:00:00Z" } } };
+    const fake = fakeFetch({ "/repos/o/r": repo(false) }, low);
+    const results = await runDoctor(await setup(fake.fetch, ["o/r#1"]));
+    expect(results.find((r) => r.name === "github")).toMatchObject({
+      status: "warn",
+      detail: "signed in as octo (token from GITHUB_TOKEN); 10/5000 API points left, resets 2026-12-10T13:00:00Z",
+    });
+    expect(fake.requests.filter((r) => r.path === "/repos/o/r")).toHaveLength(0);
+  });
+
+  it("keeps today's detail when tracks.json cannot be read", async () => {
+    const fake = fakeFetch({});
+    const d = await deps({ env: { GITHUB_TOKEN: "fake-test-token" }, github: { fetch: fake.fetch, throttle: false }, now: NOW });
+    await mkdir(d.paths.configDir, { recursive: true });
+    await writeFile(join(d.paths.configDir, "tracks.json"), "{ nope");
+    expect((await runDoctor(d)).find((r) => r.name === "github")).toMatchObject({ status: "ok", detail: SIGNED_IN });
+  });
+
+  it("reads no repo without tracks", async () => {
+    const fake = fakeGraphQlFetch({ body: viewerBody });
+    await runDoctor(await deps({ github: { fetch: fake.fetch, throttle: false } }));
+    expect(fake.requests.length).toBeGreaterThan(0);
+    expect(fake.requests.every((r) => r.url.endsWith("/graphql"))).toBe(true);
   });
 });

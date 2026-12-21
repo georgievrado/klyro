@@ -1,21 +1,18 @@
-import { homedir } from "node:os";
-import { createReadStream } from "node:fs";
-import { lstat, readFile, realpath, stat } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
-import { createInterface } from "node:readline";
+import { readFile, stat } from "node:fs/promises";
+import { join } from "node:path";
 import { z } from "zod";
 import type { Clock } from "../clock.js";
 import { isNotFound, writeFileAtomic } from "../fsutil.js";
 import { LockTimeoutError } from "../lock.js";
 import { safeText } from "../text.js";
-import { parseIssueRef, sameIssue } from "../tickets/ref.js";
+import { parseTicketRef, sameTicket, type TicketRef } from "../refs.js";
+import { DEFAULT_RUNTIME_ID } from "../runtimes/types.js";
 import type { TrackService } from "../tracks/service.js";
-import { parseTranscriptLine, projectFolderName } from "../transcripts.js";
+import { CLAUDE_OWNER_END_REASONS } from "../runtimes/claude-code/hooks.js";
 import { type ActivityRecord, readActivity } from "./activity.js";
-import { checkLaunchRecord, type LaunchRecord, launchRecordSchema } from "./launch-record.js";
+import { checkLaunchRecord, LAUNCH_MISMATCH, type LaunchRecord, launchRecordSchema } from "./launch-record.js";
 import type { SessionRecord } from "./registry.js";
 import { exitedFile, launchRecordFile, readExited, type ResumeStart, type SessionService, type SessionView } from "./service.js";
-import { githubParts } from "../github/refs.js";
 
 /**
  * Starts again the managers and workers a reboot or a tmux crash ended:
@@ -43,8 +40,6 @@ export const NOT_GONE = "it is running again or was stopped";
  */
 export const RATE_LIMITED = "GitHub is rate limited; its track was not read fresh";
 export const TRACK_UNREAD = "its track could not be read";
-const NOT_A_CONVERSATION = "its transcript is not a Claude Code conversation";
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** Ticket statuses whose worker should still run. */
 const WANTED: ReadonlySet<string> = new Set(["working", "review", "held"]);
 
@@ -52,7 +47,7 @@ export type TrackReader = Pick<TrackService, "readAll">;
 type TrackResults = Awaited<ReturnType<TrackReader["readAll"]>>;
 
 export interface RestoreDeps {
-  readonly sessions: Pick<SessionService, "list" | "resume" | "launchCurrent" | "sandboxSupport" | "projectsDir" | "stateDir">;
+  readonly sessions: Pick<SessionService, "list" | "resume" | "launchCurrent" | "runtimeOf" | "sandboxSupport" | "transcriptsFor" | "stateDir">;
   /** Created only when a candidate is left after the local skips. */
   readonly tracks: () => Promise<TrackReader>;
   readonly clock: Clock;
@@ -80,15 +75,16 @@ export function restoreFile(stateDir: string): string {
 
 /**
  * Whether the session's last activity says the owner ended this run on
- * purpose: Claude Code's SessionEnd with reason `prompt_input_exit` or
- * `logout`, recorded at or after the run began. A record an earlier run left
- * never counts; a reboot gives `other` or no SessionEnd at all.
+ * purpose: a session end its runtime marked as the owner's, recorded at or
+ * after the run began. A record written before #258 has no such mark and is
+ * read through the runtime's reasons. A record an earlier run left never
+ * counts; a reboot ends no session on purpose.
  */
 export function endedOnPurpose(activity: ActivityRecord | undefined, startedAt: string): boolean {
   return (
     activity !== undefined &&
     activity.event === "session-end" &&
-    (activity.message === "prompt_input_exit" || activity.message === "logout") &&
+    (activity.endedByOwner ?? (activity.message !== undefined && CLAUDE_OWNER_END_REASONS.has(activity.message))) &&
     Date.parse(activity.at) >= Date.parse(startedAt)
   );
 }
@@ -213,7 +209,7 @@ export class SessionRestore {
     for (const record of candidates) {
       const entry = { session: record.name, ref: record.ref };
       const verdict = "error" in tracks ? fail(`${TRACK_UNREAD}: ${tracks.error}`) : trackVerdict(record, tracks);
-      const checked = "ok" in verdict ? await this.checks(record) : verdict;
+      const checked = "ok" in verdict ? await this.resumeStart(record) : verdict;
       if ("skip" in checked) {
         report.skipped.push({ ...entry, why: checked.skip });
         continue;
@@ -237,7 +233,11 @@ export class SessionRestore {
             report.restored.push(entry);
             break;
           case "not-gone":
+          case "not-stalled":
             report.skipped.push({ ...entry, why: NOT_GONE });
+            break;
+          case "kill-failed":
+            report.failed.push({ ...entry, reason: `tmux could not stop it: ${outcome.message}` });
             break;
           case "tmux-failed":
             report.failed.push({ ...entry, reason: `tmux could not start it: ${outcome.message}` });
@@ -273,8 +273,12 @@ export class SessionRestore {
     return report;
   }
 
-  /** The checks before a start, in order; the first that fails is the reason. */
-  private async checks(record: SessionRecord): Promise<{ readonly fail: string } | { readonly start: ResumeStart }> {
+  /**
+   * The checks before a start, in order; the first that fails is the reason.
+   * Also the stall watchdog's, before it restarts a running session with
+   * its conversation (`SessionService.restart`).
+   */
+  async resumeStart(record: SessionRecord): Promise<{ readonly fail: string } | { readonly start: ResumeStart }> {
     const { sessions } = this.deps;
     // 1. Its folder.
     if (record.role === "worker") {
@@ -307,61 +311,44 @@ export class SessionRestore {
       return fail((error as Error).message);
     }
     if (!check.ok) return fail(check.reason);
+    // The check passed, so the record's runtime id is the role's runtime now, and it resolves.
+    const runtimeId = launch.runtime ?? DEFAULT_RUNTIME_ID;
+    const runtime = sessions.runtimeOf(runtimeId);
     // 5. Its plugin folder.
-    const pluginAt = launch.argv.indexOf("--plugin-dir");
-    const plugin = pluginAt === -1 ? undefined : launch.argv[pluginAt + 1];
-    if (plugin !== undefined && !(await isDirectory(plugin))) return fail("its plugin folder is gone");
-    // 6. Its own conversation.
-    const codex = launch.argv[0] === "codex" && launch.argv[1] === "--sandbox";
-    const conversation = codex
-      ? await codexConversation(this.deps.sessions.stateDir, record)
-      : await this.conversation(record);
+    const parsed = runtime.parseLaunchArgs(launch.argv);
+    if (parsed === undefined) return fail(LAUNCH_MISMATCH);
+    if (parsed.pluginDir !== null && !(await isDirectory(parsed.pluginDir))) return fail("its plugin folder is gone");
+    // 6. Its runtime can resume a conversation.
+    if (runtime.resumeArgs === undefined) return fail(`its runtime ${runtimeId} cannot resume a session`);
+    // 7. Its own conversation.
+    const conversation = await this.conversation(record);
     if ("fail" in conversation) return conversation;
     const role = record.role === "worker" ? "worker" : "manager";
     return {
-      start: { argv: [...launch.argv, codex ? "resume" : "--resume", conversation.id], cwd: launch.cwd, env: { ...launch.env }, prompt: RESTORE_PROMPT[role] },
+      start: { runtime: runtimeId, argv: runtime.resumeArgs(launch.argv, conversation.id), cwd: launch.cwd, env: { ...launch.env }, prompt: RESTORE_PROMPT[role] },
     };
   }
 
   /**
    * The id of the conversation to resume, from the session's own activity
-   * record: a regular file `<projects>/<folder>/<uuid>.jsonl` whose folder is
-   * the session's, or whose first line with a `cwd` names the session's
-   * folder and that id. Only the id goes on the command line.
+   * record, checked by its role's runtime's transcript source
+   * (`TranscriptSource.conversation`). Only the id goes on the command line.
+   * A runtime without a transcript source has no conversation to resume.
    */
   private async conversation(record: SessionRecord): Promise<{ readonly fail: string } | { readonly id: string }> {
     const activity = await readActivity(this.deps.sessions.stateDir, record.name).catch(() => undefined);
     const path = activity?.transcriptPath;
     if (path === undefined || path === "") return { fail: "no conversation to resume" };
-    if (resolve(path) !== path) return { fail: NOT_A_CONVERSATION };
-    const projects = resolve(this.deps.sessions.projectsDir());
-    const folderDir = dirname(path);
-    const folder = basename(folderDir);
-    const file = basename(path);
-    if (dirname(folderDir) !== projects || folder === "" || !file.endsWith(".jsonl")) return { fail: NOT_A_CONVERSATION };
-    const id = file.slice(0, -".jsonl".length);
-    if (!UUID.test(id)) return { fail: NOT_A_CONVERSATION };
-    let info;
-    try {
-      info = await lstat(path);
-    } catch (error) {
-      return { fail: isNotFound(error) ? "its transcript is gone" : NOT_A_CONVERSATION };
-    }
-    if (!info.isFile()) return { fail: NOT_A_CONVERSATION };
-    const real = await realpath(record.cwd).catch(() => undefined);
-    const names = new Set([record.cwd, ...(real !== undefined ? [real] : [])].map(projectFolderName));
-    if (names.has(folder)) return { id };
-    // Claude Code, not Klyro, names the folder: the transcript's own first `cwd` line decides then.
-    const first = await firstCwdLine(path).catch(() => undefined);
-    if (first !== undefined && first.cwd === record.cwd && first.sessionId === id) return { id };
-    return { fail: "its transcript belongs to another folder" };
+    const source = this.deps.sessions.transcriptsFor(record.role);
+    if (source === undefined) return { fail: "no conversation to resume" };
+    return source.conversation(path, record.cwd);
   }
 }
 
 /** Whether the read tracks still want this session, and the track checks' reason when they cannot say. */
 function trackVerdict(record: SessionRecord, results: TrackResults): Verdict {
   if (record.role === "manager") {
-    const own = results.find((r) => sameRef(githubParts(r.entry.ref), record.ref));
+    const own = results.find((r) => sameRef(r.entry.ref, record.ref));
     if (own === undefined) return skip("its track is no longer registered");
     if (own.error !== undefined) return fail(`${TRACK_UNREAD}: ${own.error.message}`);
     if (own.view === undefined) return fail(`${TRACK_UNREAD}: no view`);
@@ -371,38 +358,38 @@ function trackVerdict(record: SessionRecord, results: TrackResults): Verdict {
   }
   let ref;
   try {
-    ref = parseIssueRef(record.ref);
+    ref = parseTicketRef(record.ref);
   } catch {
     return fail("its ticket ref cannot be read");
   }
-  const listing = results.filter((r) => r.view?.track.tickets.some((t) => sameIssue(githubParts(t.ref), ref)) === true);
+  const listing = results.filter((r) => r.view?.track.tickets.some((t) => sameTicket(t.ref, ref)) === true);
   if (listing.length === 0) {
     const errors = results.filter((r) => r.error !== undefined);
     if (errors.length > 0) {
-      const own = errors.find((r) => record.track !== undefined && sameRef(githubParts(r.entry.ref), record.track)) ?? errors[0];
+      const own = errors.find((r) => record.track !== undefined && sameRef(r.entry.ref, record.track)) ?? errors[0];
       return fail(`${TRACK_UNREAD}: ${own?.error?.message ?? ""}`);
     }
     if (results.some((r) => r.view?.fresh === false)) return fail(RATE_LIMITED);
     return fail("its ticket is on no track Klyro reads");
   }
-  const track = listing.find((r) => record.track !== undefined && sameRef(githubParts(r.entry.ref), record.track)) ?? listing[0];
+  const track = listing.find((r) => record.track !== undefined && sameRef(r.entry.ref, record.track)) ?? listing[0];
   const view = track?.view;
   if (track === undefined || view === undefined) return fail("its ticket is on no track Klyro reads");
   if (!view.fresh) return fail(RATE_LIMITED);
-  const ticket = view.track.tickets.find((t) => sameIssue(githubParts(t.ref), ref));
+  const ticket = view.track.tickets.find((t) => sameTicket(t.ref, ref));
   if (view.track.closed) return skip("its track is closed");
   if (ticket === undefined) return fail("its ticket is on no track Klyro reads");
   if (ticket.closed) return skip("its ticket is closed");
   if (!WANTED.has(ticket.status)) return skip(`its ticket is ${ticket.status}`);
   if (ticket.statusProblem !== undefined) return fail(`its ticket's labels do not say one status: ${ticket.statusProblem}`);
   if (record.track === undefined) return fail("it was started without a track; start it again");
-  if (!sameRef(githubParts(track.entry.ref), record.track)) return fail("its ticket moved to another track; start it again");
+  if (!sameRef(track.entry.ref, record.track)) return fail("its ticket moved to another track; start it again");
   return OK;
 }
 
-function sameRef(a: Parameters<typeof sameIssue>[0], b: string): boolean {
+function sameRef(a: TicketRef, b: string): boolean {
   try {
-    return sameIssue(a, parseIssueRef(b));
+    return sameTicket(a, parseTicketRef(b));
   } catch {
     return false;
   }
@@ -410,22 +397,6 @@ function sameRef(a: Parameters<typeof sameIssue>[0], b: string): boolean {
 
 async function isDirectory(path: string): Promise<boolean> {
   return stat(path).then((s) => s.isDirectory(), () => false);
-}
-
-/** The transcript's first line that has a string `cwd`; reading stops there. */
-async function firstCwdLine(file: string): Promise<{ cwd: string; sessionId: string | undefined } | undefined> {
-  const stream = createReadStream(file, { encoding: "utf8" });
-  const lines = createInterface({ input: stream, crlfDelay: Infinity });
-  try {
-    for await (const line of lines) {
-      const parsed = parseTranscriptLine(line);
-      if (typeof parsed?.cwd === "string") return { cwd: parsed.cwd, sessionId: typeof parsed.sessionId === "string" ? parsed.sessionId : undefined };
-    }
-    return undefined;
-  } finally {
-    lines.close();
-    stream.destroy();
-  }
 }
 
 /** The lines `klyro session restore` and the runner print for a run; every reason through `safeText`. */
@@ -444,29 +415,4 @@ export function restoreLines(report: RestoreReport): string[] {
 /** What `--json` prints and the runner's JSON carries under `restore`: raw reasons. */
 export function restoreJson(report: RestoreReport): object {
   return { dryRun: report.dryRun, restored: report.restored, failed: report.failed, skipped: report.skipped };
-}
-
-/** Codex records the thread id and working directory in the first session_meta event. */
-export async function codexConversation(stateDir: string, record: SessionRecord, root = process.env.CODEX_HOME ?? join(homedir(), ".codex")) {
-  const fail = { fail: "no matching Codex session transcript" };
-  const path = (await readActivity(stateDir, record.name).catch(() => undefined))?.transcriptPath;
-  if (!path) return fail;
-  const dir = join(root, "sessions");
-  if (!path.startsWith(dir + "/") || !/^\d{4}\/\d\d\/\d\d\/rollout-[^/]+\.jsonl$/.test(path.slice(dir.length + 1))) return fail;
-  const canonicalRoot = await realpath(root).catch(() => undefined);
-  if (!canonicalRoot || await realpath(path).catch(() => "") !== join(canonicalRoot, path.slice(root.length))) return fail;
-  if (!(await lstat(path).catch(() => undefined))?.isFile()) return fail;
-  const stream = createReadStream(path, { encoding: "utf8", end: 1024 * 1024 });
-  const lines = createInterface({ input: stream, crlfDelay: Infinity });
-  try {
-    for await (const line of lines) {
-      const first = JSON.parse(line);
-      const id: unknown = first?.payload?.id;
-      if (first?.type !== "session_meta" || typeof id !== "string" || !UUID.test(id) ||
-          !path.endsWith("-" + id + ".jsonl") || first.payload.cwd !== record.cwd) return fail;
-      return { id };
-    }
-  } catch { return fail; }
-  finally { lines.close(); stream.destroy(); }
-  return fail;
 }

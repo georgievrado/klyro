@@ -6,21 +6,22 @@ import { fileURLToPath } from "node:url";
 import type { z } from "zod";
 import type { Clock } from "../clock.js";
 import type { Inbox } from "../decisions/inbox.js";
-import { isTrustDecision, type PublicDecision } from "../decisions/model.js";
+import { isClerkFindingQuestion, isTrustDecision, type PublicDecision } from "../decisions/model.js";
 import { type PasskeyStore, SignatureError, type SignedAction, Signer } from "../decisions/passkey.js";
+import type { IdentityStore } from "../identity/store.js";
 import { DecisionError } from "../decisions/store.js";
 import { ConfigError } from "../config.js";
 import { isNotFound } from "../fsutil.js";
 import type { ChangeSource, SettingsService } from "../settings.js";
 import { RegistryError } from "../tracks/registry.js";
-import { IssueRefError } from "../tickets/ref.js";
+import { TicketRefError } from "../refs.js";
 import { checkAdditions, RoleError } from "../roles.js";
 import type { RolesView } from "./shared.js";
 import { ADMIN_ROUTE_IDS, API_ROUTES, apiPath, assertHandlers, type Handlers, matchRoute, openApiText, type RouteHandler, type ServerSide, servesRoute, STREAMED } from "./api.js";
 import type { LiveFeed } from "./feed.js";
 import { withoutPaths } from "./paths-text.js";
 import { answerBody, batchAnswerBody, batchChallengeBody, challengeBody, emptyBody, passkeyOptionsBody, promptBody, promptChallengeBody, registerBody, roleSetBody, settingsBody } from "./schemas.js";
-import type { WebViews } from "./views.js";
+import { withDecisionRelated, type WebViews } from "./views.js";
 import type { SessionTerminals } from "./terminal.js";
 import { UpdateRefused, type UpdatesService } from "../updates.js";
 import { InvalidRequest, Refusal } from "../refusal.js";
@@ -46,8 +47,18 @@ import type {
 } from "./schemas-actions.js";
 import { actionCommand } from "./shared-actions.js";
 import type { AdminService } from "./admin.js";
-import type { adminActionBody, adminChallengeBody, configSetBody, healthActionBody, memoryForgetBody, signedBody } from "./schemas-admin.js";
-import { adminCommand, configChangeSigned, switchChangeSigned } from "./shared-admin.js";
+import type {
+  adminActionBody,
+  adminChallengeBody,
+  configSetBody,
+  healthActionBody,
+  memoryForgetBody,
+  memoryForgetChallengeBody,
+  memoryRulingBody,
+  memoryRulingChallengeBody,
+  signedBody,
+} from "./schemas-admin.js";
+import { adminCommand, configChangeSigned, type ImproveView, switchChangeSigned } from "./shared-admin.js";
 import { SETTINGS_HELP } from "./shared-settings-help.js";
 
 /** Where Vite writes the web app: dist/ui beside the compiled dist/web/server.js. */
@@ -100,6 +111,10 @@ export interface InboxServerDeps {
   readonly away?: AwayControl;
   /** Health, Improve and the admin sections of Settings; absent, their routes answer 404. */
   readonly admin?: AdminService;
+  /** Sign-in devices and sessions; absent, a passkey replacement leaves them as they are. */
+  readonly identity?: IdentityStore;
+  /** Where the server reports what it could not do after a change succeeded; absent, standard error. */
+  readonly log?: (line: string) => void;
   /** 0 picks a free port (tests). */
   readonly port: number;
   /** The built web app; tests pass their own. */
@@ -159,6 +174,8 @@ export async function startInboxServer(deps: InboxServerDeps): Promise<RunningIn
     },
   );
   signer = new Signer({ passkeys: deps.passkeys, clock: deps.clock, origin: `http://localhost:${port}` });
+  // A passkey registered before owner rulings existed gets its public copy here; a stale or orphan copy is fixed.
+  await syncOwnerKey(deps);
   return {
     port,
     url: `http://localhost:${port}/now`,
@@ -186,6 +203,21 @@ export function close(server: Server): Promise<void> {
     server.closeAllConnections();
     server.close(() => resolve());
   });
+}
+
+/**
+ * Brings `memory/owner-key.json` in line with `passkey.json` and logs one line
+ * when it changed it. A failure is logged, not thrown: owner rulings then
+ * verify against whatever key recall can read.
+ */
+async function syncOwnerKey(deps: Pick<InboxServerDeps, "passkeys" | "log">): Promise<void> {
+  const log = deps.log ?? ((line: string) => process.stderr.write(`${line}\n`));
+  try {
+    const line = await deps.passkeys.syncOwnerKey();
+    if (line !== undefined) log(line);
+  } catch (error) {
+    log(`The owner's public key copy could not be checked: ${(error as Error).message}`);
+  }
 }
 
 export interface Handling extends InboxServerDeps {
@@ -256,7 +288,7 @@ export async function dispatch(req: IncomingMessage, res: ServerResponse, url: U
       return fail(409, error.message);
     }
     if (error instanceof InvalidRequest) return fail(400, error.message);
-    if (error instanceof ConfigError || error instanceof RegistryError || error instanceof IssueRefError || error instanceof RoleError) return fail(400, error.message.replace(/^[^:]*config: /, ""));
+    if (error instanceof ConfigError || error instanceof RegistryError || error instanceof TicketRefError || error instanceof RoleError) return fail(400, error.message.replace(/^[^:]*config: /, ""));
     throw error;
   }
 }
@@ -339,7 +371,7 @@ function localHandlers(deps: Handling, mode: HandlerMode): Handlers {
       const decisions = await deps.inbox.store.list();
       const shown = all ? decisions.slice(-100) : decisions.filter((d) => d.status === "open" || (d.status === "answered" && d.acted === undefined));
       const views = await Promise.all(shown.map((d) => deps.inbox.viewOf(d)));
-      return { decisions: views.reverse(), passkey: await deps.signer.registered() };
+      return { decisions: withDecisionRelated(views.reverse()), passkey: await deps.signer.registered() };
     },
     getSessions: async () => {
       const rows = await deps.views.sessionRows();
@@ -453,7 +485,16 @@ function localHandlers(deps: Handling, mode: HandlerMode): Handlers {
       return deps.signer.registrationOptions();
     },
     postPasskeyRegister: async ({ body }) => {
-      await deps.signer.register((body as z.infer<typeof registerBody>).response as never);
+      const result = await deps.signer.register((body as z.infer<typeof registerBody>).response as never);
+      if (result.replaced !== undefined && deps.identity !== undefined) {
+        // The devices the old passkey signed in follow the new one; the replacement stands if this fails.
+        try {
+          await deps.identity.moveCredential(result.replaced, result.id, (await deps.passkeys.read())?.publicKey);
+        } catch (error) {
+          // A store that does not parse, a held lock or a failed write alike: the passkey is replaced already.
+          deps.log?.(`The passkey was replaced, but its sign-in devices were not moved to it: ${(error as Error).message}`);
+        }
+      }
       return { registered: true };
     },
     ...adminHandlers(deps, mode),
@@ -519,8 +560,12 @@ export const TRUST_ONLY_CLERK = (id: string): string =>
 export async function withdraw(inbox: Pick<Inbox, "store">, id: string, reason: string): Promise<{ command: string; text: string }> {
   if (isTrustDecision(await inbox.store.get(id))) throw new Refusal(TRUST_ONLY_CLERK(id));
   // The store checks under its lock that the owner did not answer "ask-each-time", so a late answer cannot slip past.
-  await inbox.store.withdraw(id, reason, { keepDeclined: true });
-  return { command: actionCommand({ kind: "decision-withdraw", id, reason }), text: `Withdrew ${id}.` };
+  const decision = await inbox.store.withdraw(id, reason, { keepDeclined: true });
+  // The CLI refuses to withdraw a held-finding question, so the page names no command line for it.
+  const command = isClerkFindingQuestion(decision)
+    ? "the Decisions page withdraw (no CLI command: klyro refuses to withdraw a held-finding question)"
+    : actionCommand({ kind: "decision-withdraw", id, reason });
+  return { command, text: `Withdrew ${id}.` };
 }
 
 /** Checks, once a passkey is registered, that `assertion` signs exactly `action`; with none registered, nothing is needed. */
@@ -553,6 +598,7 @@ function adminHandlers(deps: Handling, mode: HandlerMode): Handlers {
     }
   };
   // A key or action that weakens a safety check needs a passkey to exist first: until then a local process could change it with nothing asked.
+  const rulingSigner = mode.by === "remote" ? undefined : deps.signer;
   const signedAdmin: SignedCheck = async (action, assertion, what) => {
     if (!(await deps.signer.registered())) throw new Refusal(`${what} needs your passkey; register one under Passkey in Settings first`);
     await signed(action, assertion, what);
@@ -563,13 +609,40 @@ function adminHandlers(deps: Handling, mode: HandlerMode): Handlers {
       const { action, assertion } = body as z.infer<typeof healthActionBody>;
       // Uninstalling stops every job and this page: once a passkey exists, a local process cannot do it unasked.
       if (action === "uninstall") await signed({ kind: "admin", action: { id: "uninstall" } }, assertion, "klyro uninstall");
-      return admin.run(action);
+      const result = await admin.run(action);
+      // Over Tailscale no local path leaves the machine, as for Improve.
+      return mode.by === "remote" ? { ...result, lines: result.lines.map(withoutPaths) } : result;
     },
     getHealthJobs: async () => {
       const run = await admin.jobs();
-      return run !== undefined ? { run } : {};
+      if (run === undefined) return {};
+      // Over Tailscale no local path leaves the machine, as for Improve.
+      return { run: mode.by === "remote" ? { ...run, command: withoutPaths(run.command), lines: run.lines.map(withoutPaths) } : run };
     },
-    getImprove: async () => admin.improve(),
+    getImprove: async () => {
+      const view = await admin.improve();
+      if (mode.by !== "remote") return view;
+      // Over Tailscale no local path leaves the machine, as for Memory.
+      return {
+        ...view,
+        friction: view.friction.map((r) => ({
+          ...r,
+          what: withoutPaths(r.what),
+          workaround: withoutPaths(r.workaround),
+          cause: withoutPaths(r.cause),
+          detail: withoutPaths(r.detail),
+          ...(r.handled !== undefined ? { handled: { ...r.handled, detail: withoutPaths(r.handled.detail) } } : {}),
+        })),
+        findings: view.findings.map((f) => ({
+          ...f,
+          what: withoutPaths(f.what),
+          tracks: f.tracks.map(withoutPaths),
+          ...(f.promotion !== undefined ? { promotion: { track: withoutPaths(f.promotion.track), ...(f.promotion.issue !== undefined ? { issue: withoutPaths(f.promotion.issue) } : {}) } } : {}),
+        })),
+        ...(view.findingsError !== undefined ? { findingsError: withoutPaths(view.findingsError) } : {}),
+        ...(view.scorecard !== undefined ? { scorecard: { ...view.scorecard, file: withoutPaths(view.scorecard.file) } } : {}),
+      } satisfies ImproveView;
+    },
     getMemoryDigest: async () => admin.memoryDigest(),
     getMemory: async ({ query }) => {
       const repo = query.get("repo");
@@ -584,8 +657,23 @@ function adminHandlers(deps: Handling, mode: HandlerMode): Handlers {
       };
     },
     postMemoryForget: async ({ body }) => {
-      const { repo, id, reason } = body as z.infer<typeof memoryForgetBody>;
-      return admin.forgetFact(repo, id, reason);
+      const { repo, id, reason, at, assertion } = body as z.infer<typeof memoryForgetBody>;
+      return admin.forgetFact(repo, id, reason, { at, assertion }, rulingSigner);
+    },
+    // Owner rulings are signed only on the localhost page with the local passkey: over Tailscale there is no ruling signer.
+    postMemoryForgetChallenge: async ({ body }) => {
+      const { repo, id, reason } = body as z.infer<typeof memoryForgetChallengeBody>;
+      await syncOwnerKey(deps);
+      return admin.forgetChallenge(repo, id, reason, rulingSigner);
+    },
+    postMemoryRulingChallenge: async ({ body }) => {
+      const { repo, text } = body as z.infer<typeof memoryRulingChallengeBody>;
+      await syncOwnerKey(deps);
+      return admin.rulingChallenge(repo, text, rulingSigner);
+    },
+    postMemoryRuling: async ({ body }) => {
+      const { repo, id, text, at, assertion } = body as z.infer<typeof memoryRulingBody>;
+      return admin.rule({ repo, id, text, at }, assertion, rulingSigner);
     },
     getConfig: async () => admin.config(await deps.signer.registered()),
     postConfig: async ({ body }) => {

@@ -1,38 +1,36 @@
 import { createHash } from "node:crypto";
 import { recordSent } from "../away.js";
-import { readFile, realpath, rm, stat } from "node:fs/promises";
+import { readFile, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import type { Clock } from "../clock.js";
 import type { KlyroConfig } from "../config.js";
-import { additionsBlock, buildRolePlugin, checkAdditions, readAdditions, RoleError, rolePluginTarget, sessionParams } from "../roles.js";
+import { additionsBlock, agentOverrides, checkAdditions, readAdditions, readAgents, RoleError, sessionParams } from "../roles.js";
 import { ensurePrivateDir, writeFileAtomic } from "../fsutil.js";
 import { LockTimeoutError, withLock } from "../lock.js";
-import { listTranscripts, projectFolderName } from "../transcripts.js";
-import { MENU_PROMPT, readTrustPrompt, TRUST_OPTION, type TrustProblem } from "./trust-prompt.js";
-import { ticketIdentity, ticketPathSegments } from "../refs.js";
-import { formatIssueRef, type IssueRef, parseIssueRef, sameIssue, toTicketRef } from "../tickets/ref.js";
+import { formatTicketRef, parseTicketRef, sameTicket, type TicketRef, ticketIdentity, ticketPathSegments } from "../refs.js";
 import {
   activityFile,
   deriveActivity,
-  menuOptions,
   readActivity,
   SAFE_NAME,
   sessionDir,
   type SessionActivity,
   screenChangedAt,
-  transcriptWrittenAt,
 } from "./activity.js";
 import type { Workspaces } from "./git.js";
+import { DEFAULT_RUNTIME_ID, type DeliveryInput, type KnownRuntime, resolveRuntime, roleRuntime, runtimeScreenFor, type TranscriptRole } from "../runtimes/index.js";
+import type { RuntimeScreen, ScreenReader, ScreenState, TranscriptSource, TrustProblem } from "../runtimes/types.js";
+import type { Env } from "../paths.js";
 import type { LaunchCurrent, LaunchRecord } from "./launch-record.js";
 import type { Role, SessionRecord, SessionRegistry } from "./registry.js";
-import { codexCommand } from "./codex.js";
 import { buildBaseSettings, buildSessionSettings, type SandboxSupport, settingsFile } from "./sandbox.js";
+import { plainScreen } from "./screen-redact.js";
 import type { Tmux, TmuxSession } from "./tmux.js";
 
 /** The one triage session's tmux name. */
-import { claudeProjectsDir, TRIAGE_SESSION } from "../triage-cost.js";
+import { TRIAGE_SESSION } from "../triage-cost.js";
 export { TRIAGE_SESSION };
 
 export class SessionError extends Error {
@@ -44,16 +42,8 @@ export class SessionError extends Error {
 
 export type SessionState = "running" | "needs-trust" | "needs-attention" | "exited" | "gone";
 
-/**
- * Claude Code asks whether to trust each folder it has not seen,
- * and its default answer is "No, exit". Klyro answers it only through
- * `answerTrust`, from the owner's passkey-signed answer to the clerk's trust
- * decision or the owner's standing approval for the repository. Until then nothing is sent, so an Enter cannot pick the default.
- */
-const TRUST_PROMPT = /Yes, I trust this folder|Do you trust the files in this folder/;
-
-/** Said by every `answerTrust` failure after `Down` was sent. */
-export const CURSOR_MOVED = "the cursor may now be on Yes, I trust this folder; check it before pressing Enter";
+/** Said by every `answerTrust` failure after the key that moves the cursor to the trust option was sent. */
+export const CURSOR_MOVED = "the cursor may now be on the trust option; check it before pressing Enter";
 
 /** How long after `Down` `answerTrust` waits for the cursor to reach the trust option, and how often it looks. */
 const TRUST_POLL_MS = 2_000;
@@ -92,7 +82,7 @@ export interface SessionServiceDeps {
   readonly config: KlyroConfig;
   readonly stateDir: string;
   readonly clock: Clock;
-  /** Klyro's plugin folder, passed as `--plugin-dir` when `sessions.plugin` is on. */
+  /** Klyro's plugin folder, passed as `--plugin-dir` when the role's runtime has `plugin` on (`runtimes.<id>.plugin`). */
   readonly pluginDir?: string;
   /** The Node binary the plugin's hooks and `klyro` shim run with. */
   readonly node?: string;
@@ -116,10 +106,12 @@ export interface SessionServiceDeps {
    * owner's (src/roles.ts).
    */
   readonly roles?: RolesHost;
-  /** Claude Code's projects folder (`claudeProjectsDir`); read, never written, to see whether a session had a turn. */
-  readonly claudeProjectsDir?: string;
+  /** The owner's environment, from which a runtime finds its transcripts (read, never written); default none. */
+  readonly env?: Env;
   /** The owner's home folder, for a `~/` path on a session's screen. */
   readonly home?: string;
+  /** A role's runtime's screen reader and display name, as one pair; unset, each role's runtime's own (`runtimeScreenFor`). Tests pass stubs. */
+  readonly screens?: (role: Role) => RuntimeScreen;
 }
 
 /** What a trust answer was given for: one session instance and its folder. */
@@ -128,8 +120,6 @@ export interface TrustPromptTarget {
   readonly role: "worker" | "manager";
   readonly startedAt: string;
 }
-
-export { NO_OPTION, readTrustPrompt, TRUST_FOOTER, TRUST_HEADER, TRUST_OPTION, type TrustProblem } from "./trust-prompt.js";
 
 export interface RolesHost {
   /** Holds `prompts/<role>.md`. */
@@ -148,7 +138,7 @@ export interface StartOptions {
   /** The first message. Without one, a short default points the session at its issue. */
   readonly prompt?: string;
   /** The track a worker's ticket belongs to, kept on its record so `klyro worker ask` knows whom to ask. */
-  readonly track?: IssueRef;
+  readonly track?: TicketRef;
   /** A worker only: `"small"` starts it on `sessions.worker.small`'s model and effort; the runner sets it from the brief. */
   readonly size?: "small";
 }
@@ -160,7 +150,9 @@ export interface ListOptions {
 
 /** What `resume` starts: the recorded command with its resume flags, its folder and variables, and the prompt. */
 export interface ResumeStart {
-  /** The command before `--` and the prompt. */
+  /** The runtime id the session runs on, which passes the prompt (`promptArgs`). */
+  readonly runtime: string;
+  /** The command before the prompt. */
   readonly argv: readonly string[];
   readonly cwd: string;
   readonly env: Readonly<Record<string, string>>;
@@ -171,10 +163,18 @@ export type ResumeOutcome =
   | { readonly kind: "started"; readonly startedAt: string }
   /** The record is gone or another run, or tmux has a session of that name: nothing started. */
   | { readonly kind: "not-gone" }
-  /** tmux refused; the record is as it was. */
+  /** tmux refused, or the session's runtime no longer resolves; nothing started and the record is as it was. */
   | { readonly kind: "tmux-failed"; readonly message: string }
   /** It started, but its record still names the old run. */
-  | { readonly kind: "record-failed"; readonly message: string };
+  | { readonly kind: "record-failed"; readonly message: string }
+  /** `restart` only: the session is no longer stalled on that run of failures; nothing changed. */
+  | { readonly kind: "not-stalled" }
+  /** `restart` only: tmux could not end it, or a check before the kill failed; nothing started. */
+  | { readonly kind: "kill-failed"; readonly message: string };
+
+/** How long `restart` waits for tmux to stop listing a killed session, and how often it looks. */
+const KILL_WAIT_MS = 5_000;
+const KILL_POLL_MS = 200;
 
 /** `sessions/<session>/exited.json`: a pane `list` saw exited, for the run that started at `startedAt`. */
 export interface Exited {
@@ -210,15 +210,29 @@ export interface StopOptions {
 export class SessionService {
   constructor(private readonly deps: SessionServiceDeps) {}
 
+  /** A role's runtime's screen reader and name, from one source so the two never disagree. */
+  private runtimeScreenOf(role: Role): RuntimeScreen {
+    return this.deps.screens?.(role) ?? runtimeScreenFor(this.deps.config, role);
+  }
+
+  /** The screen reader for a role's sessions. */
+  private screenOf(role: Role): ScreenReader {
+    return this.runtimeScreenOf(role).reader;
+  }
+
+  /** The name owner texts give a role's runtime, such as `Claude Code`. */
+  private displayNameOf(role: Role): string {
+    return this.runtimeScreenOf(role).runtimeName;
+  }
+
   /**
    * tmux reserves `.` and `:` in targets, so names keep to a plain set. The
    * readable part can be the same for two issues (`a-b/c#1`, `a/b-c#1`), so
    * a short hash of the issue keeps each name to one issue.
    */
-  static nameFor(role: Role, ref: IssueRef): string {
-    const ticket = toTicketRef(ref);
-    const key = ticketIdentity(ticket);
-    const slug = ticketPathSegments(ticket).join("-").toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+  static nameFor(role: Role, ref: TicketRef): string {
+    const key = ticketIdentity(ref);
+    const slug = ticketPathSegments(ref).join("-").toLowerCase().replace(/[^a-z0-9_-]/g, "-");
     const hash = createHash("sha256").update(key).digest("hex").slice(0, 6);
     return `klyro-${role}-${slug}-${hash}`;
   }
@@ -229,11 +243,11 @@ export class SessionService {
   }
 
   /** Starts the worker for a ticket in the ticket's own worktree. */
-  startWorker(ref: IssueRef, options: StartOptions = {}): Promise<SessionView> {
+  startWorker(ref: TicketRef, options: StartOptions = {}): Promise<SessionView> {
     return this.locked(() => this.startWorkerLocked(ref, options));
   }
 
-  private async startWorkerLocked(ref: IssueRef, options: StartOptions): Promise<SessionView> {
+  private async startWorkerLocked(ref: TicketRef, options: StartOptions): Promise<SessionView> {
     const name = SessionService.nameFor("worker", ref);
     await this.refuseIfRunning(name);
     const working = (await this.list()).filter((v) => v.record.role === "worker" && LIVE.has(v.state)).length;
@@ -248,34 +262,34 @@ export class SessionService {
     const worktree = await this.deps.workspaces.ensureWorktree(ref);
     const prompt =
       options.prompt ??
-      `You are the Klyro worker for ${formatIssueRef(ref)}. Load the klyro:worker skill and follow it to deliver this ticket as one pull request from branch ${worktree.branch}.`;
+      `You are the Klyro worker for ${formatTicketRef(ref)}. Load the klyro:worker skill and follow it to deliver this ticket as one pull request from branch ${worktree.branch}.`;
     return this.launch({
       name,
       role: "worker",
-      ref: formatIssueRef(ref),
+      ref: formatTicketRef(ref),
       cwd: worktree.path,
       worktree,
       prompt,
       settings,
-      ...(options.track !== undefined ? { track: formatIssueRef(options.track) } : {}),
+      ...(options.track !== undefined ? { track: formatTicketRef(options.track) } : {}),
       ...(options.size !== undefined ? { size: options.size } : {}),
     });
   }
 
   /** Starts the manager for a track, in its own folder under the state directory. */
-  startManager(ref: IssueRef, options: StartOptions = {}): Promise<SessionView> {
+  startManager(ref: TicketRef, options: StartOptions = {}): Promise<SessionView> {
     return this.locked(() => this.startManagerLocked(ref, options));
   }
 
-  private async startManagerLocked(ref: IssueRef, options: StartOptions): Promise<SessionView> {
+  private async startManagerLocked(ref: TicketRef, options: StartOptions): Promise<SessionView> {
     const name = SessionService.nameFor("manager", ref);
     await this.refuseIfRunning(name);
-    const cwd = join(this.deps.stateDir, "managers", ...ticketPathSegments(toTicketRef(ref)));
+    const cwd = join(this.deps.stateDir, "managers", ...ticketPathSegments(ref));
     await ensurePrivateDir(cwd);
     const prompt =
       options.prompt ??
-      `You are the Klyro manager for the track ${formatIssueRef(ref)}. Load the klyro:manager skill and follow it.`;
-    return this.launch({ name, role: "manager", ref: formatIssueRef(ref), cwd, prompt });
+      `You are the Klyro manager for the track ${formatTicketRef(ref)}. Load the klyro:manager skill and follow it.`;
+    return this.launch({ name, role: "manager", ref: formatTicketRef(ref), cwd, prompt });
   }
 
   /** Starts the daily friction triage, in its own folder under the state directory. */
@@ -334,8 +348,9 @@ export class SessionService {
       const screen = await this.deps.tmux.capture(v.record.name).catch(() => undefined);
       if (screen !== undefined) {
         read = true;
-        state = screenState(screen);
-        changedAt = await screenChangedAt(this.deps.stateDir, v.record.name, screen, now).catch(() => undefined);
+        const reader = this.screenOf(v.record.role);
+        state = sessionState(reader.state(screen));
+        changedAt = await screenChangedAt(this.deps.stateDir, v.record.name, screen, now, reader).catch(() => undefined);
       }
     }
     const record = await readActivity(this.deps.stateDir, v.record.name).catch(() => undefined);
@@ -343,7 +358,8 @@ export class SessionService {
     // screen right after launch reads as running before the prompt is drawn, so the screen alone never counts.
     const seen = ((state === "running" && read) || state === "needs-attention" || state === "exited") && hadTurn(record, v.record.startedAt);
     const marked = seen && recordSeen ? await this.markLeftTrust(v.record) : v.record;
-    const transcriptAt = await transcriptWrittenAt(record?.transcriptPath);
+    const path = record?.transcriptPath;
+    const transcriptAt = path === undefined ? undefined : await this.transcriptsFor(v.record.role)?.lastWorkAt(path);
     const activity = deriveActivity({
       tmux: state,
       ...(record !== undefined ? { record } : {}),
@@ -372,23 +388,19 @@ export class SessionService {
     }
   }
 
+  /**
+   * The screen reader for the session named `nameOrRef`, or running that
+   * ticket or track, from the registry alone (no tmux): its role's runtime's
+   * reader. Matched as `find` matches, and refused where `find` refuses.
+   */
+  async screenReaderOf(nameOrRef: string): Promise<ScreenReader> {
+    const record = matchSession(await this.deps.registry.list(), (r) => r, nameOrRef);
+    return this.screenOf(record.role);
+  }
+
   /** Finds a session by its name, or by the ticket or track it runs. */
   async find(nameOrRef: string): Promise<SessionView> {
-    const all = await this.list();
-    const byName = all.find((v) => v.record.name === nameOrRef);
-    if (byName !== undefined) return byName;
-    let ref: IssueRef | undefined;
-    try {
-      ref = parseIssueRef(nameOrRef);
-    } catch {
-      ref = undefined;
-    }
-    const matches = ref === undefined ? [] : all.filter((v) => v.record.role !== "triage" && sameIssue(parseIssueRef(v.record.ref), ref));
-    if (matches.length === 1 && matches[0] !== undefined) return matches[0];
-    if (matches.length > 1) {
-      throw new SessionError(`${nameOrRef} has several sessions: ${matches.map((m) => m.record.name).join(", ")}; name one`);
-    }
-    throw new SessionError(`no Klyro session is named or runs ${nameOrRef}; \`klyro session list\` shows them`);
+    return matchSession(await this.list(), (v) => v.record, nameOrRef);
   }
 
   async send(nameOrRef: string, text: string): Promise<SessionView> {
@@ -396,17 +408,44 @@ export class SessionService {
     const session = await this.find(nameOrRef);
     if (session.state === "needs-trust") {
       throw new SessionError(
-        `${session.record.name} waits for you to trust its folder; \`klyro session attach ${session.record.name}\` and answer Claude Code's prompt first`,
+        `${session.record.name} waits for you to trust its folder; \`klyro session attach ${session.record.name}\` and answer ${this.displayNameOf(session.record.role)}'s prompt first`,
       );
     }
     if (session.state === "needs-attention") {
       throw new SessionError(
-        `${session.record.name} shows a Claude Code menu waiting for a choice; \`klyro session attach ${session.record.name}\` and answer it first`,
+        `${session.record.name} shows a ${this.displayNameOf(session.record.role)} menu waiting for a choice; \`klyro session attach ${session.record.name}\` and answer it first`,
       );
     }
     if (session.state !== "running") throw new SessionError(`${session.record.name} is ${session.state}; start it again first`);
     await recordSent(this.deps.stateDir, session.record.name, text);
     await this.deps.tmux.send(session.record.name, text);
+    return session;
+  }
+
+  /**
+   * Types `/compact` into a running session that is idle or waits on its
+   * manager, with an empty input box and no menu. It checks no caller:
+   * `klyro session compact` and the stall watchdog do. The screen is read once,
+   * right before the send; a typed line is never put in the refusal.
+   */
+  async compact(nameOrRef: string): Promise<SessionView> {
+    const session = await this.find(nameOrRef);
+    const name = session.record.name;
+    if (session.state !== "running") throw new SessionError(`${name} is ${session.state}; only an idle session is compacted`);
+    const activity = session.activity?.state;
+    if (activity === undefined) throw new SessionError(`${name} has no activity record; only an idle session is compacted`);
+    if (activity !== "idle" && activity !== "waiting-manager") throw new SessionError(`${name} is ${activity}; only an idle session is compacted`);
+    // One read decides, right before the send: the screen shown now, not the one `find` saw.
+    const screen = await this.deps.tmux.capture(name, undefined, { styles: true });
+    const reader = this.screenOf(session.record.role);
+    const state = sessionState(reader.state(plainScreen(screen)));
+    if (state !== "running") {
+      throw new SessionError(`${name} shows a ${this.displayNameOf(session.record.role)} menu or prompt waiting for a choice (${state}); nothing was typed`);
+    }
+    if (reader.boxShowsMenu(screen)) throw new SessionError(`${name} shows a menu in its input box; nothing was typed`);
+    if (reader.typedText(screen) !== undefined) throw new SessionError(`${name} has text typed in its input box; nothing was typed`);
+    await recordSent(this.deps.stateDir, name, "/compact");
+    await this.deps.tmux.send(name, "/compact");
     return session;
   }
 
@@ -423,11 +462,12 @@ export class SessionService {
     if (session.state === "exited" || session.state === "gone") throw new SessionError(`${session.record.name} is ${session.state}`);
     // One read decides, right before the key: the menu shown now, not the one `find` saw.
     const screen = await this.deps.tmux.capture(session.record.name);
-    const state = screenState(screen);
+    const reader = this.screenOf(session.record.role);
+    const state = sessionState(reader.state(screen));
     if (state === "needs-trust") {
       throw new SessionError(`${session.record.name} waits for the owner to trust its folder; only the owner answers that`);
     }
-    const options = state === "needs-attention" ? menuOptions(screen) : [];
+    const options = state === "needs-attention" ? reader.menuOptions(screen) : [];
     if (options.length === 0) throw new SessionError(`${session.record.name} shows no menu that waits for a choice`);
     if (!options.includes(option)) {
       throw new SessionError(`${session.record.name}'s menu has no option ${option}; read it with \`klyro session peek ${session.record.name}\``);
@@ -450,12 +490,13 @@ export class SessionService {
     }
   }
 
-  async capture(nameOrRef: string, lines?: number): Promise<string> {
+  async capture(nameOrRef: string, lines?: number, options?: { readonly styles?: boolean }): Promise<string> {
     const session = await this.find(nameOrRef);
     if (session.state === "gone") throw new SessionError(`${session.record.name} has no tmux session left to read`);
-    const screen = await this.deps.tmux.capture(session.record.name, lines);
+    const screen = await this.deps.tmux.capture(session.record.name, lines, options);
     // Only a whole screen tells: a few lines from its bottom may miss the prompt.
-    if (lines === undefined && screenState(screen) !== "needs-trust") {
+    // A styled capture holds SGR codes, which can split the prompt's words.
+    if (lines === undefined && this.screenOf(session.record.role).state(options?.styles === true ? plainScreen(screen) : screen) !== "needs-trust") {
       const activity = await readActivity(this.deps.stateDir, session.record.name).catch(() => undefined);
       if (hadTurn(activity, session.record.startedAt)) await this.markLeftTrust(session.record);
     }
@@ -490,16 +531,19 @@ export class SessionService {
       add("c", `${name}'s screen cannot be read`);
       return problems;
     }
-    if (screenState(screen) !== "needs-trust") add("c", `${name} does not show the folder-trust prompt`);
-    for (const problem of readTrustPrompt(screen, expected.folder, this.deps.home ?? homedir(), cursorOn)) problems.push(problem);
+    const reader = this.screenOf(record.role);
+    if (reader.state(screen) !== "needs-trust") add("c", `${name} does not show the folder-trust prompt`);
+    for (const problem of reader.trust.read(screen, expected.folder, this.deps.home ?? homedir(), cursorOn)) problems.push(problem);
     return problems;
   }
 
   /**
-   * Answers the folder-trust prompt of `name` with "Yes, I trust this folder":
-   * once every check passes with the cursor on `No, exit`, it presses `Down`,
-   * waits until a capture passes every check with the cursor on the trust
-   * option, and presses `Enter` straight after it. The only code that answers
+   * Answers the folder-trust prompt of `name` with its trust option (Claude
+   * Code's "Yes, I trust this folder"): once every check passes with the
+   * cursor on the no option, it presses the role's runtime's `trust.keys.toTrust`
+   * (`Down` on Claude Code), waits until a capture passes every check with the
+   * cursor on the trust option, and presses `trust.keys.confirm` (`Enter`)
+   * straight after it. The only code that answers
    * the trust prompt; the clerk calls it on the owner's signed trust answer
    * (src/pipeline/trust.ts).
    */
@@ -511,15 +555,16 @@ export class SessionService {
     const clock = this.deps.clock;
     try {
       await withLock(join(this.deps.stateDir, `trust-${name}.lock`), { clock, waitMs: 0 }, async () => {
+        const trust = this.screenOf(expected.role).trust;
         const before = await this.trustProblems(name, expected, "no");
         if (before.length > 0) throw new SessionError(`${name}'s folder-trust prompt is not answered: ${before.map((p) => p.text).join("; ")}`);
-        await sendNamedKey(name, "Down");
+        await sendNamedKey(name, trust.keys.toTrust);
         const deadline = clock.now() + TRUST_POLL_MS;
         let first = true;
         for (;;) {
           if (!first) {
             if (clock.now() + TRUST_POLL_EVERY_MS > deadline) {
-              throw new SessionError(`${name}'s folder-trust prompt is not answered: (g) the cursor did not reach "${TRUST_OPTION}" in time; ${CURSOR_MOVED}`);
+              throw new SessionError(`${name}'s folder-trust prompt is not answered: (g) the cursor did not reach "${trust.option}" in time; ${CURSOR_MOVED}`);
             }
             await clock.sleep(TRUST_POLL_EVERY_MS);
           }
@@ -527,7 +572,7 @@ export class SessionService {
           const after = await this.trustProblems(name, expected, "trust");
           if (after.length === 0) {
             // No await between the passing capture and Enter.
-            await sendNamedKey(name, "Enter");
+            await sendNamedKey(name, trust.keys.confirm);
             return;
           }
           if (after.length === 1 && after[0]?.cursorStillOnNo === true) continue;
@@ -545,15 +590,9 @@ export class SessionService {
     const found: string[] = [];
     if (record.leftTrustAt !== undefined) found.push(`Klyro saw ${record.name} past the trust prompt at ${record.leftTrustAt}`);
     const started = Date.parse(record.startedAt);
-    const projects = this.deps.claudeProjectsDir ?? claudeProjectsDir({}, this.deps.home ?? homedir());
-    const folders = new Set([record.cwd, ...(realCwd !== undefined ? [realCwd] : [])].map((p) => join(projects, projectFolderName(p))));
-    let written = false;
-    for (const dir of folders) {
-      for (const transcript of await listTranscripts(dir)) {
-        const mtime = await stat(transcript.file).then((s) => s.mtimeMs, () => undefined);
-        if (mtime !== undefined && mtime > started) written = true;
-      }
-    }
+    // Without a transcript source this sign is not found; the others still decide.
+    const source = this.transcriptsFor(record.role);
+    const written = source !== undefined && (await source.writtenAfter([record.cwd, ...(realCwd !== undefined ? [realCwd] : [])], started));
     if (written) found.push(`${record.name}'s folder has a transcript written after it started`);
     // An extra signal only: the session's hooks write it, and /clear or a resume sets it back to start.
     // A record an earlier run of the same name left (only stop removes it) is not this run's turn.
@@ -604,20 +643,19 @@ export class SessionService {
     const role = registryRecord.role;
     const settings = await sessionSettingsJson(deps, registryRecord.name, role);
     const file = await readFile(settingsFile(stateDir, registryRecord.name)).catch(() => undefined);
-    let plugin: string | null = null;
-    if (config.sessions.plugin && deps.pluginDir !== undefined) {
-      plugin = deps.roles === undefined
-        ? deps.pluginDir
-        : (await rolePluginTarget({ pluginDir: deps.pluginDir, stateDir, configDir: deps.roles.configDir, config, bin: deps.roles.bin })).dir;
-    }
+    const runtimeId = roleRuntime(config, role);
+    const runtime = resolveRuntime(config, runtimeId);
+    const shipped = deps.pluginDir;
+    const plugin = shipped === undefined ? null : (await runtime.delivery.plan(() => this.deliveryInput(shipped))).pluginDir;
     const additions = deps.roles === undefined ? "" : checkAdditions(await readAdditions(deps.roles.configDir, role));
     const params = sessionParams(config, role);
     // A worker may have started small; a restore accepts either pair the owner set.
     const small = role === "worker" ? sessionParams(config, "worker", "small") : undefined;
     return {
-      ...(config.sessions.runtime === "codex" ? { codex: await codexArgv(deps, role, plugin ?? undefined, additions) } : {}),
-      claude: config.sessions.claude,
-      permissionMode: config.sessions.permissionMode,
+      runtime: runtimeId,
+      parser: runtime,
+      command: runtime.command,
+      options: runtime.launchOptions(),
       sandbox: (settings.sandbox as { enabled?: boolean } | undefined)?.enabled === true,
       settingsSha256: sha256(settingsBytes(settings)),
       settingsFileSha256: file === undefined ? null : sha256(file),
@@ -646,25 +684,84 @@ export class SessionService {
       const record = await this.deps.registry.get(name);
       if (record === undefined || record.startedAt !== startedAt) return { kind: "not-gone" };
       if ((await this.deps.tmux.list()).some((s) => s.name === name)) return { kind: "not-gone" };
-      const now = new Date(this.deps.clock.now()).toISOString();
-      const argv = [...start.argv, "--", start.prompt];
-      const command = this.deps.keepAwake !== undefined ? await this.deps.keepAwake(argv) : argv;
-      // Klyro's prompt, not the owner's: it must not end away mode.
-      await recordSent(this.deps.stateDir, name, start.prompt);
-      await rm(exitedFile(this.deps.stateDir, name), { force: true });
+      return this.startAgain(name, record, start);
+    });
+  }
+
+  /**
+   * Restarts a running session stalled on an API error with its own
+   * conversation, for the stall watchdog (src/pipeline/watchdog.ts): under the
+   * sessions lock it checks that the record is the run the scan saw and that
+   * the activity record is still the stop-failure of the run of failures
+   * starting at `expectRunAt`, kills the tmux session, waits until tmux no
+   * longer lists it, and starts it again as `resume` does. It never removes
+   * the worktree, the record, the activity folder or `failures.json`. An
+   * error after the kill returns `tmux-failed`. Throws only from the sessions
+   * lock: `LockTimeoutError` when its wait ends, or another error taking it
+   * (before any kill) or releasing it (after one).
+   */
+  restart(name: string, startedAt: string, expectRunAt: number, start: ResumeStart): Promise<ResumeOutcome> {
+    return this.locked(async () => {
+      let record: SessionRecord | undefined;
+      // Nothing is killed before these checks pass, so an error in them is a kill that did not happen.
       try {
-        await this.deps.tmux.newSession({ name, cwd: start.cwd, command, env: { ...start.env } });
+        record = await this.deps.registry.get(name);
+        if (record === undefined || record.startedAt !== startedAt) return { kind: "not-gone" };
+        // Someone may have sent it a message since the scan, or it failed again in a new run.
+        const activity = await readActivity(this.deps.stateDir, name).catch(() => undefined);
+        if (activity === undefined || activity.event !== "stop-failure") return { kind: "not-stalled" };
+        if (Date.parse(activity.runAt ?? activity.at) !== expectRunAt) return { kind: "not-stalled" };
+        if (!(await this.deps.tmux.list()).some((s) => s.name === name)) return { kind: "not-gone" };
+        await this.deps.tmux.kill(name);
+      } catch (error) {
+        return { kind: "kill-failed", message: (error as Error).message };
+      }
+      // Killed: an error from here on is a start that did not happen, never a throw the caller would take for no kill.
+      try {
+        const deadline = this.deps.clock.now() + KILL_WAIT_MS;
+        while ((await this.deps.tmux.list()).some((s) => s.name === name)) {
+          if (this.deps.clock.now() >= deadline) return { kind: "kill-failed", message: "tmux still lists it 5 s after the kill" };
+          await this.deps.clock.sleep(KILL_POLL_MS);
+        }
+        return await this.startAgain(name, record, start);
       } catch (error) {
         return { kind: "tmux-failed", message: (error as Error).message };
       }
-      const { leftTrustAt: _old, ...rest } = record;
-      try {
-        await this.deps.registry.put({ ...rest, startedAt: now });
-      } catch (error) {
-        return { kind: "record-failed", message: (error as Error).message };
-      }
-      return { kind: "started", startedAt: now };
     });
+  }
+
+  /** The start steps `resume` and `restart` share, under the sessions lock, once tmux no longer lists the session. */
+  private async startAgain(name: string, record: SessionRecord, start: ResumeStart): Promise<ResumeOutcome> {
+    let runtime: KnownRuntime;
+    try {
+      runtime = this.runtimeOf(start.runtime);
+    } catch {
+      // Nothing started: a config problem, so the message names the runtime and what to do.
+      return { kind: "tmux-failed", message: `its runtime ${start.runtime} is no longer in the config; add runtimes.${start.runtime} back, or start the session again` };
+    }
+    const now = new Date(this.deps.clock.now()).toISOString();
+    const argv = [...start.argv, ...runtime.promptArgs(start.prompt)];
+    const command = this.deps.keepAwake !== undefined ? await this.deps.keepAwake(argv) : argv;
+    // Klyro's prompt, not the owner's: it must not end away mode.
+    await recordSent(this.deps.stateDir, name, start.prompt);
+    await rm(exitedFile(this.deps.stateDir, name), { force: true });
+    try {
+      await this.deps.tmux.newSession({ name, cwd: start.cwd, command, env: { ...start.env } });
+    } catch (error) {
+      return { kind: "tmux-failed", message: (error as Error).message };
+    }
+    const { leftTrustAt: _old, ...rest } = record;
+    try {
+      await this.deps.registry.put({ ...rest, startedAt: now });
+    } catch (error) {
+      return { kind: "record-failed", message: (error as Error).message };
+    }
+    return { kind: "started", startedAt: now };
+  }
+
+  /** The runtime configured under `id`, from the service's config. Throws for an id the config does not name. */
+  runtimeOf(id: string): KnownRuntime {
+    return resolveRuntime(this.deps.config, id);
   }
 
   /** Whether the Bash sandbox can run here, or undefined when the service has no sandbox host. */
@@ -672,9 +769,9 @@ export class SessionService {
     return this.deps.sandbox?.support();
   }
 
-  /** Claude Code's projects folder, where each session's transcripts are. */
-  projectsDir(): string {
-    return this.deps.claudeProjectsDir ?? claudeProjectsDir({}, this.deps.home ?? homedir());
+  /** The transcripts of a role's runtime, or undefined when it has none. */
+  transcriptsFor(role: TranscriptRole): TranscriptSource | undefined {
+    return this.runtimeOf(roleRuntime(this.deps.config, role)).transcripts?.(this.deps.env ?? {}, this.deps.home ?? homedir());
   }
 
   get stateDir(): string {
@@ -696,13 +793,27 @@ export class SessionService {
     }
   }
 
-  /** The plugin folder to load: the shipped one, or a generated copy with the owner's agent settings. */
-  private async plugin(): Promise<string | undefined> {
-    const { pluginDir, roles } = this.deps;
-    if (pluginDir === undefined || roles === undefined) return pluginDir;
+  /**
+   * What a runtime's delivery reads, for the launch and the launch-record check
+   * alike: the shipped helper agents and the owner's change to each. It is read
+   * only when the delivery calls for it. With no
+   * `roles` (no config folder) there is no helper-agent change, so the
+   * delivery keeps the shipped plugin and nothing is read.
+   */
+  private async deliveryInput(pluginDir: string): Promise<DeliveryInput> {
+    const { roles, stateDir, config } = this.deps;
+    if (roles === undefined) return { pluginDir, stateDir, bin: "", agents: [], overrides: new Map() };
+    const agents = await readAgents(pluginDir);
+    return { pluginDir, stateDir, bin: roles.bin, agents, overrides: await agentOverrides(config, roles.configDir, agents) };
+  }
+
+  /** The plugin folder to load, as the runtime's delivery builds it: for Claude Code, the shipped one or a generated copy with the owner's agent settings. */
+  private async plugin(runtime: KnownRuntime): Promise<string | null> {
+    const { pluginDir } = this.deps;
+    if (pluginDir === undefined) return null;
     const inUse = (await this.deps.registry.list()).flatMap((r) => (r.plugin !== undefined ? [r.plugin] : []));
     try {
-      return await buildRolePlugin({ pluginDir, stateDir: this.deps.stateDir, configDir: roles.configDir, config: this.deps.config, bin: roles.bin, inUse, now: this.deps.clock.now() });
+      return (await runtime.delivery.prepare(() => this.deliveryInput(pluginDir), { inUse, now: this.deps.clock.now() })).pluginDir;
     } catch (error) {
       if (error instanceof RoleError) throw new SessionError(error.message);
       throw error;
@@ -729,26 +840,23 @@ export class SessionService {
     /** A worker only: start on `sessions.worker.small`'s model and effort. */
     size?: "small";
   }): Promise<SessionView> {
-    const { sessions } = this.deps.config;
+    const runtimeId = roleRuntime(this.deps.config, input.role, input.size);
+    const runtime = resolveRuntime(this.deps.config, runtimeId);
     // The triage session uses the manager's model and effort for what it leaves unset.
     const role = sessionParams(this.deps.config, input.role, input.size);
     const settings = input.settings ?? await writeSessionSettings(this.deps, input.name, input.role);
     const additions = await this.additions(input.role);
-    const plugin = sessions.plugin ? await this.plugin() : undefined;
-    const claude = sessions.runtime === "codex" ? await codexArgv(this.deps, input.role, plugin, additions) : [
-      sessions.claude,
-      "--name",
-      input.name,
-      ...(role.model !== null ? ["--model", role.model] : []),
-      ...(role.effort !== null ? ["--effort", role.effort] : []),
-      ...(sessions.permissionMode !== null ? ["--permission-mode", sessions.permissionMode] : []),
-      ...(plugin !== undefined ? ["--plugin-dir", plugin] : []),
-      "--settings",
-      settings.file,
-      ...(additions !== "" ? ["--append-system-prompt", additionsBlock(input.role, additions)] : []),
-    ];
-    // `--` ends the options, so a prompt that starts with `-` stays a prompt.
-    const argv = [...claude, "--", input.prompt];
+    const plugin = await this.plugin(runtime);
+    const launchArgv = runtime.launchArgs({
+      name: input.name,
+      model: role.model,
+      effort: role.effort,
+      settingsFile: settings.file,
+      pluginDir: plugin,
+      appendSystemPrompt: additions !== "" ? additionsBlock(input.role, additions) : null,
+    });
+    // The runtime ends the options first, so a prompt that starts with `-` stays a prompt.
+    const argv = [...launchArgv, ...runtime.promptArgs(input.prompt)];
     const command = this.deps.keepAwake !== undefined ? await this.deps.keepAwake(argv) : argv;
     const ref = input.ref;
     const env: Record<string, string> = {
@@ -769,11 +877,12 @@ export class SessionService {
       cwd: input.cwd,
       ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
       ...(input.track !== undefined ? { track: input.track } : {}),
-      ...(plugin !== undefined && plugin !== this.deps.pluginDir ? { plugin } : {}),
+      ...(plugin !== null && plugin !== this.deps.pluginDir ? { plugin } : {}),
       startedAt: new Date(this.deps.clock.now()).toISOString(),
     };
     // How it starts, kept for a later restore to check (src/sessions/launch-record.ts). A failed write starts nothing.
-    const launchRecord: LaunchRecord = { version: 1, argv: claude, env, cwd: input.cwd, sandbox: settings.sandbox, settingsSha256: settings.sha256 };
+    // The runtime id only off the default, so a default setup's record stays readable by an older Klyro.
+    const launchRecord: LaunchRecord = { version: 1, ...(runtimeId !== DEFAULT_RUNTIME_ID ? { runtime: runtimeId } : {}), argv: launchArgv, env, cwd: input.cwd, sandbox: settings.sandbox, settingsSha256: settings.sha256 };
     await writeFileAtomic(launchRecordFile(this.deps.stateDir, input.name), `${JSON.stringify(launchRecord, null, 2)}\n`);
     // Recorded first: a session that starts is never left untracked.
     await this.deps.registry.put(record);
@@ -798,18 +907,9 @@ export class SessionService {
   }
 }
 
-/** What the bottom of a running session's screen says: a trust prompt, another menu, or neither. */
-async function codexArgv(deps: SessionServiceDeps, role: Role, plugin: string | undefined, additions: string) {
-  if (!plugin || !deps.node || !deps.roles) throw new SessionError("Codex needs Klyro's plugin and hook paths");
-  return codexCommand(role, plugin, deps.node, deps.roles.bin, additions);
-}
-
-function screenState(screen: string): SessionState {
-  if (/Would you like to run the following command|Do you trust the contents of this directory|Would you like to make the following edits/i.test(screen.slice(-1500))) return "needs-attention";
-  const bottom = screen.trimEnd().split("\n").slice(-25).join("\n");
-  if (TRUST_PROMPT.test(bottom)) return "needs-trust";
-  if (MENU_PROMPT.test(bottom)) return "needs-attention";
-  return "running";
+/** A running session's state from what its screen shows: a menu waits on `needs-attention`. */
+function sessionState(state: ScreenState): SessionState {
+  return state === "menu" ? "needs-attention" : state;
 }
 
 /**
@@ -829,12 +929,9 @@ function hadTurn(activity: { readonly event: string; readonly at: string } | und
  */
 export async function sessionSettingsJson(deps: SessionServiceDeps, _name: string, role: Role): Promise<Record<string, unknown>> {
   const { sandbox: host, config, stateDir } = deps;
-  if (config.sessions.runtime === "codex") {
-    if (!config.sessions.plugin) throw new SessionError("Codex requires the Klyro role files");
-    const support = await host?.support();
-    if (!support?.ok) throw new SessionError(support?.detail ?? "No Codex readiness probe");
-    return { runtime: "codex", sandbox: { enabled: true }, mode: "workspace-write", approval: "untrusted" };
-  }
+  const runtime = resolveRuntime(config, roleRuntime(config, role));
+  const missing = (["pre-tool-hook", "file-deny-rules"] as const).filter(cap => !runtime.capabilities.has(cap));
+  if (missing.length) throw new SessionError(`${role} cannot run on runtime ${runtime.id}: it lacks ${missing.join(", ")}`);
   const options = config.sessions.sandbox;
   const { autoCompactPercent, remoteControl } = config.sessions[role];
   if (host === undefined || !options.enabled) return buildBaseSettings({ autoCompactPercent, remoteControl });
@@ -899,6 +996,27 @@ async function writeSessionSettings(deps: SessionServiceDeps, name: string, role
   await writeFileAtomic(file, bytes);
   const sandbox = (settings.sandbox as { enabled?: unknown } | undefined)?.enabled === true;
   return { file, sha256: createHash("sha256").update(bytes).digest("hex"), sandbox };
+}
+
+/**
+ * The one item whose session is named `nameOrRef`, or runs that ticket or
+ * track (triage aside); `find` and `screenReaderOf` both match through it.
+ */
+function matchSession<T>(items: readonly T[], recordOf: (item: T) => SessionRecord, nameOrRef: string): T {
+  const byName = items.find((item) => recordOf(item).name === nameOrRef);
+  if (byName !== undefined) return byName;
+  let ref: TicketRef | undefined;
+  try {
+    ref = parseTicketRef(nameOrRef);
+  } catch {
+    ref = undefined;
+  }
+  const matches = ref === undefined ? [] : items.filter((item) => recordOf(item).role !== "triage" && sameTicket(parseTicketRef(recordOf(item).ref), ref));
+  if (matches.length === 1 && matches[0] !== undefined) return matches[0];
+  if (matches.length > 1) {
+    throw new SessionError(`${nameOrRef} has several sessions: ${matches.map((m) => recordOf(m).name).join(", ")}; name one`);
+  }
+  throw new SessionError(`no Klyro session is named or runs ${nameOrRef}; \`klyro session list\` shows them`);
 }
 
 function view(record: SessionRecord, live: TmuxSession | undefined): SessionView {

@@ -2,13 +2,13 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { parseConfig } from "../src/config.js";
-import { codexCommand, codexReadiness } from "../src/sessions/codex.js";
-import { codexConversation } from "../src/sessions/restore.js";
-import { recordActivity } from "../src/sessions/activity.js";
+import { codexReadiness } from "../src/runtimes/codex/cli.js";
+import { resolveRuntime } from "../src/runtimes/index.js";
+import { codexTranscripts, usageLines } from "../src/runtimes/codex/transcripts.js";
 import { tempDir } from "./helpers.js";
 
 it("keeps Claude as the default and rejects unknown runtime values", () => {
-  expect(parseConfig({}).sessions.runtime).toBe("claude");
+  expect(parseConfig({}).defaultRuntime).toBe("claude-code");
   expect(() => parseConfig({ sessions: { runtime: "other" } })).toThrow();
 });
 it("requires a signed-in Codex CLI with hooks", async () => {
@@ -16,9 +16,14 @@ it("requires a signed-in Codex CLI with hooks", async () => {
   expect((await codexReadiness(async () => ({ code: 0, stdout: "hooks stable true", stderr: "" }))).ok).toBe(true);
 });
 it("uses the role rules, lifecycle hooks and native approval policy", async () => {
-  const args = await codexCommand("worker", join(import.meta.dirname, "../plugin"), "/bin/node", "/dir with space/cli", "owner additions");
+  const runtime = resolveRuntime(parseConfig({ runtimes: { cx: { kind: "codex" } } }), "cx");
+  const input = { name: "klyro-worker-test", settingsFile: "/data/settings", pluginDir: join(import.meta.dirname, "../plugin"), model: null, effort: "high", appendSystemPrompt: "owner additions" };
+  const args = runtime.launchArgs(input);
+  expect(runtime.parseLaunchArgs(args)).toMatchObject(input);
+  expect(runtime.parseLaunchArgs([...args, "--extra"])).toBeUndefined();
+  expect(runtime.capabilities.has("file-deny-rules")).toBe(false);
   expect(args.slice(0, 5)).toEqual(["codex", "--sandbox", "workspace-write", "--ask-for-approval", "on-request"]);
-  expect(args.join(" ")).toContain("skills/worker/SKILL.md");
+  expect(args.join(" ")).toContain("Klyro");
   expect(args.join(" ")).toContain("owner additions");
   expect(args.join(" ")).toContain("hook guard-bash");
   expect(args.join(" ")).not.toContain("bypass-approvals");
@@ -31,13 +36,13 @@ it("resumes only a thread with matching Codex session metadata and folder", asyn
   await mkdir(dir, { recursive: true });
   const path = join(dir, "rollout-test-" + id + ".jsonl");
   await writeFile(path, JSON.stringify({ type: "session_meta", payload: { id, cwd: record.cwd } }));
-  await recordActivity(root, record.name, { event: "start", transcriptPath: path }, Date.now());
-  expect(await codexConversation(root, record, root)).toEqual({ id });
-  expect(await codexConversation(root, { ...record, cwd: "/other" }, root)).toHaveProperty("fail");
+  const source = codexTranscripts({ CODEX_HOME: root }, root);
+  expect(await source.conversation(path, record.cwd)).toEqual({ id });
+  expect(await source.conversation(path, "/other")).toHaveProperty("fail");
 });
 
 it("requires enabled, trusted hooks for the actual Klyro executable", async () => {
-  const { pendingHooks } = await import("../src/sessions/codex-trust.js");
+  const { pendingHooks } = await import("../src/runtimes/codex/trust.js");
   const hooks = ["sessionStart", "userPromptSubmit", "preToolUse", "stop"].map((eventName, i) => ({
     eventName, source: "sessionFlags", enabled: true, trustStatus: "trusted", matcher: i === 2 ? "^Bash$" : null,
     command: "'node' 'bin' hook " + ["session-start", "prompt", "guard-bash", "stop"][i],
@@ -48,4 +53,35 @@ it("requires enabled, trusted hooks for the actual Klyro executable", async () =
   hooks[1]!.trustStatus = "modified";
   hooks[2]!.trustStatus = "untrusted";
   expect(pendingHooks(hooks.slice(0, 3), "node", "bin")).toHaveLength(4);
+});
+
+it("reads incremental usage once and separates cached input", () => {
+  const tokens = { input_tokens: 100, cached_input_tokens: 75, output_tokens: 10 };
+  const line = JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: { last_token_usage: tokens, total_token_usage: tokens } } });
+  expect(usageLines(line + "\n" + line).flatMap(l => l.usage ? [l.usage] : [])).toEqual([{ input: 25, cacheRead: 75, cacheCreation: 0, output: 10 }]);
+});
+
+it("uses a separate read-only one-shot process and rejects any tool activity", async () => {
+  const runtime = resolveRuntime(parseConfig({ runtimes: { cx: { kind: "codex" } } }), "cx");
+  const ask = (tool: boolean) => runtime.ask(async (_, args, opts) => {
+    expect(args).toContain("--ephemeral");
+    expect(args).toContain("read-only");
+    expect(opts?.input).toBe("question");
+    const events = [{ type: "thread.started" }, { type: "turn.started" },
+      ...(tool ? [{ type: "item.started", item: { type: "command_execution" } }] : []),
+      { type: "item.completed", item: { type: "agent_message", phase: "final_answer", text: "answer" } },
+      { type: "turn.completed" }];
+    return { code: 0, stdout: events.map(e => JSON.stringify(e)).join("\n"), stderr: "" };
+  }, { prompt: "question", model: null, env: {}, timeoutMs: 2000 });
+  expect(await ask(false)).toEqual({ ok: true, reply: "answer" });
+  expect(await ask(true)).toMatchObject({ ok: false });
+});
+
+it("recognizes trust and permission prompts without granting trust", () => {
+  const rt = resolveRuntime(parseConfig({ runtimes: { cx: { kind: "codex" } } }), "cx");
+  expect(rt.screen.state("Do you trust the contents of this directory?")).toBe("needs-trust");
+  expect(rt.screen.state("Would you like to run this command?")).toBe("menu");
+  expect(rt.screen.trust.read("", "/", "/", "trust")).not.toEqual([]);
+  expect(rt.hooks.event("guard-bash", JSON.stringify({ tool_input: { command: "pwd" } }))).toMatchObject({ command: "pwd", tool: "shell" });
+  expect(JSON.parse(rt.hooks.reply("guard-bash", { kind: "deny", reason: "held" })).hookSpecificOutput.permissionDecision).toBe("deny");
 });

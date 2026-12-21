@@ -1,16 +1,45 @@
-import type { CodeHost, LinkedPull, ReviewSnapshot, StatusWrite } from "../codehost/codehost.js";
+import type { BranchProtection, ChangeRead, CiRun, CodeHost, FindingThreadsRead, LinkedPull, ReviewSnapshot, StatusWrite } from "../codehost/codehost.js";
+import type { Runner } from "../exec.js";
+import type { Env } from "../paths.js";
 import type { PullFile } from "../pipeline/dependencies.js";
 import type { ChangeRef, TicketRef } from "../refs.js";
-import { fetchViewer, type GitHubClient } from "./client.js";
+import { latestCiRun, rerunFailedJobs, runJobs } from "./actions.js";
+import { createGitHubClient, fetchTokenAccess, fetchViewer, type GitHubClient, type GitHubClientOptions, type TokenAccess, type ViewerInfo } from "./client.js";
+import { readBranchProtection } from "./protection.js";
 import {
+  fetchFindingThreads,
   fetchLinkedPulls,
   fetchPullFiles,
+  postPullComment,
   readPull,
   readReviewSnapshot,
   setCommitStatus,
   setPullBody,
   squashMerge,
 } from "./pulls.js";
+import { resolveToken, type TokenSource } from "./token.js";
+
+export type { GitHubClient, TokenAccess, ViewerInfo } from "./client.js";
+export type { TokenSource } from "./token.js";
+
+/** How the client reaches GitHub; tests pass a fake fetch. */
+export type GitHubConnection = Pick<GitHubClientOptions, "fetch" | "throttle" | "maxRetryAfterSeconds" | "onWarn" | "budget">;
+
+/** The owner's sign-in: a client that carries the token, and where the token came from. Never the token itself. */
+export interface GitHubCredentials {
+  readonly client: GitHubClient;
+  readonly source: TokenSource;
+}
+
+/**
+ * Obtain credentials (SPEC.md "Providers"): finds the owner's token and builds
+ * a client with it. The resolved token wins over any `token` a connection
+ * carries. Throws a NotSignedInError or a SignInTimeoutError.
+ */
+export async function obtainCredentials(env: Env, run: Runner, connection: GitHubConnection = {}): Promise<GitHubCredentials> {
+  const token = await resolveToken(env, run);
+  return { client: createGitHubClient({ ...connection, token: token.token }), source: token.source };
+}
 
 /**
  * GitHub as a code host: each method is one call into src/github/pulls.ts,
@@ -30,7 +59,7 @@ export class GitHubCodeHost implements CodeHost {
     return fetchLinkedPulls(this.client, ticket, options);
   }
 
-  readChange(change: ChangeRef): Promise<{ body: string; headSha: string }> {
+  readChange(change: ChangeRef): Promise<ChangeRead> {
     return readPull(this.client, change);
   }
 
@@ -46,11 +75,45 @@ export class GitHubCodeHost implements CodeHost {
     return setPullBody(this.client, change, body);
   }
 
+  findingThreads(change: ChangeRef): Promise<FindingThreadsRead> {
+    return fetchFindingThreads(this.client, change);
+  }
+
+  commentOnChange(change: ChangeRef, body: string): Promise<void> {
+    return postPullComment(this.client, change, body);
+  }
+
   setStatus(change: ChangeRef, sha: string, status: StatusWrite): Promise<void> {
     return setCommitStatus(this.client, change, sha, status);
   }
 
   merge(change: ChangeRef, headSha: string): Promise<void> {
     return squashMerge(this.client, change, headSha);
+  }
+
+  branchProtection(owner: string, repo: string): Promise<BranchProtection> {
+    return readBranchProtection(this.client, owner, repo);
+  }
+
+  /** The newest `ci.yml` run on headSha and its jobs: one runs read, then one jobs read when there is a run. */
+  async ciJobs(change: ChangeRef, headSha: string): Promise<CiRun | undefined> {
+    const run = await latestCiRun(this.client, change, headSha);
+    if (run === undefined) return undefined;
+    const jobs = await runJobs(this.client, change, run.id);
+    return { id: run.id, status: run.status, attempt: run.attempt, url: run.url, jobs };
+  }
+
+  rerunFailedJobs(change: ChangeRef, runId: number): Promise<void> {
+    return rerunFailedJobs(this.client, change, runId);
+  }
+
+  /** The signed-in login and GitHub's rate limit; GitHub's alone, so not on CodeHost. */
+  viewer(): Promise<ViewerInfo> {
+    return fetchViewer(this.client);
+  }
+
+  /** The token's scopes and push access on one repo, read once without retries; GitHub's alone, so not on CodeHost. */
+  tokenAccess(owner: string, repo: string): Promise<TokenAccess> {
+    return fetchTokenAccess(this.client, owner, repo);
   }
 }

@@ -3,7 +3,7 @@ import type { Clock } from "../clock.js";
 import { type Brief, BriefMarkerError, briefHash, extractBrief, parseBrief, RESULT_MARKER, renderBrief, withBrief } from "../tickets/brief.js";
 import type { ReviewRecord } from "../tickets/review.js";
 import { isTicketStatus, STATUSES } from "../tickets/status.js";
-import type { SearchCache, SearchResult } from "../github/search-cache.js";
+import type { ReadCache, ReadResult } from "../tracker/tracker.js";
 import type { Track } from "../tickets/model.js";
 import { formatTicketRef, ticketIdentity, type TicketRef } from "../refs.js";
 import { trackFromJson, type TrackJson, trackToJson } from "../github/ref-json.js";
@@ -21,7 +21,7 @@ export interface TrackServiceDeps {
    * Reads go through this cache: it keeps the last good copy of each track
    * and serves it while GitHub's GraphQL limit is used up.
    */
-  readonly cache: SearchCache;
+  readonly cache: ReadCache;
   readonly clock: Clock;
 }
 
@@ -42,7 +42,7 @@ export class TrackService {
 
   /** Reads a track from GitHub, or its last good copy while rate limited. */
   async read(ref: TicketRef): Promise<TrackView> {
-    const result: SearchResult<TrackJson> = await this.deps.cache.search(trackKey(ref), async () =>
+    const result: ReadResult<TrackJson> = await this.deps.cache.search(trackKey(ref), async () =>
       trackToJson(await this.tracker(ref).readTrack(ref, () => this.deps.clock.now())),
     );
     const entry = await this.deps.registry.get(ref);
@@ -64,7 +64,7 @@ export class TrackService {
 
   /**
    * Starts running a parent issue as a track: checks it exists, labels it
-   * `klyro:track`, and registers it here.
+   * with the track label, and registers it here.
    */
   async add(ref: TicketRef): Promise<{ view: TrackView; added: boolean }> {
     const track = await this.tracker(ref).readTrack(ref, () => this.deps.clock.now());
@@ -75,7 +75,7 @@ export class TrackService {
   }
 
   /**
-   * Stops running a track here and removes its `klyro:track` label. Tickets
+   * Stops running a track here and removes its track label. Tickets
    * are left as they are. The label goes first: if that fails, the track stays
    * registered, so running remove again retries it.
    */

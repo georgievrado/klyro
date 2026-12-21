@@ -105,23 +105,9 @@ GitHub Issues is the only tracker and GitHub the only code host. They are the on
 - macOS (launchd) or Linux (systemd user units)
 - Node 26 or newer
 - `git`, `tmux`, and the GitHub CLI (`gh`) signed in with `gh auth login`
-- Claude Code (`claude`) 2.1.314 or newer, or Codex CLI for experimental sessions
+- Claude Code (`claude`) 2.1.314 or newer
 - `gitleaks`, for the quality gate's secret scan
 - Optional: Tailscale, to reach Klyro from your phone
-
-### Codex CLI sessions (experimental)
-
-Claude Code is the default. To use a signed-in Codex CLI on PATH for new workers, managers and triage sessions, run the following before setup or after installation.
-
-```bash
-codex login
-klyro config set sessions.runtime codex
-klyro doctor
-```
-
-Codex uses its own model selection, workspace-write sandbox and on-request command approvals. Klyro loads the role rules and points the session to its playbook. It supplies inline hooks for session start, prompts, shell guards and stop events. Open `/hooks` inside a Klyro-launched Codex session. Review the Node executable, Klyro entry point and each hook command (`session-start`, `prompt`, `guard-bash`, `stop`). Only approve commands and working directories you trust. Run `klyro doctor` to recheck hook trust. Older CLIs may lack the hooks/list API, in which case check manually. The CLI may ask for permission to perform GitHub and network operations. Do not leave a session unattended while permissions or hook trust are unresolved.
-
-The runtime switch affects new sessions. It does not convert an existing Claude conversation. Restore requires a hook-recorded Codex transcript whose folder and thread ID match the original session. Claude-specific helper agent configuration, file hooks, usage reports, Remote Control and blind picks do not transfer to Codex. If an independent reviewer is unavailable, the worker must stop at that gate. Use `klyro config set sessions.runtime claude` to return to Claude Code.
 
 ## Install
 
@@ -261,6 +247,8 @@ klyro role set worker model opus
 
 The Settings page changes the same files through the same service, under a lock, and logs every change to `settings.log`.
 
+`providers.tracker` and `providers.codeHost` choose the tracker and the default code host. Both are `github`, the only provider today. `providers.repoCodeHosts` gives a repo its own code host, keyed by lowercase owner/repo. `klyro doctor` lists the providers in use.
+
 ## Update
 
 ```bash
@@ -297,7 +285,7 @@ The build is a [Zuke](https://github.com/zuke-build/zuke) build in `build.ts`. T
 ./zuke --list      # every target
 ```
 
-CI (`.github/workflows/ci.yml`) is generated from `build.ts`; running any target regenerates it, and CI fails when the committed file is stale. It runs the full check on macOS and Ubuntu.
+CI (`.github/workflows/ci.yml`) is generated from `build.ts`; running any target regenerates it, and CI fails when the committed file is stale. It runs the full check on Ubuntu, and on macOS once Ubuntu passes.
 
 There are no npm scripts. To try the CLI from a checkout, run `./zuke compile` first, then `node dist/bin.js doctor`. The compile step writes `dist/build.json` with the commit it built, which `klyro doctor` and `klyro update` read.
 
@@ -324,3 +312,16 @@ Klyro is heavily influenced by Devflow, an internal project at Payhawk created b
 ## License
 
 Klyro is released under the [MIT License](LICENSE).
+
+### Codex CLI preview
+
+Claude Code remains the default. To try the existing one-shot blind pick with a signed-in Codex CLI, merge these keys into your configuration and run `klyro doctor`.
+
+```json
+{
+  "runtimes": { "cx": { "kind": "codex", "command": "codex" } },
+  "inbox": { "blindPickRuntime": "cx", "blindPickModel": null }
+}
+```
+
+Doctor checks the CLI, sign-in and hook feature. Interactive manager, worker, triage and helper sessions remain unavailable pending full policy enforcement and the shared runtime suite. No hook or folder trust is granted automatically. Codex does not load Claude plugins or accept Claude permission modes. Keep the existing independent review and security gates.

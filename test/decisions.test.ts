@@ -1,15 +1,16 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { formatTicketRef } from "../src/refs.js";
 import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { buildProgram } from "../src/cli.js";
 import { BATCH_MAX, type Decision, decisionSchema, digestOf, needsSignature, postProblems } from "../src/decisions/model.js";
-import { batchList, checkSignedAnswer, PasskeyStore, Signer } from "../src/decisions/passkey.js";
+import { actionChallenge, answerChallenge, batchList, checkSignedAnswer, PasskeyStore, rulingChallenge, rulingRetireChallenge, Signer } from "../src/decisions/passkey.js";
 import { trustQuestion } from "../src/pipeline/trust.js";
 import { DecisionStore } from "../src/decisions/store.js";
 import { BLIND_TIMEOUT_MS } from "../src/decisions/blind.js";
 import { Inbox } from "../src/decisions/inbox.js";
 import { TrackRegistry } from "../src/tracks/registry.js";
+import { IdentityStore } from "../src/identity/store.js";
 import { sampleDecision, sampleTrustDecision } from "./decision-fixtures.js";
 import { SoftAuthenticator } from "./soft-authenticator.js";
 import { FakeClock, tempDir, tempPaths } from "./helpers.js";
@@ -278,6 +279,10 @@ describe("trust-folder decisions", () => {
     const repoTrust = { posted: { askFirst: "loosen-access", repoTrust: { repo: "o/r", expiresAt: "2026-01-31T00:00:00.000Z" } } } as unknown as Decision;
     expect(needsSignature(repoTrust, false)).toBe(true);
     expect(needsSignature({ posted: { askFirst: "loosen-access" } } as unknown as Decision, false)).toBe(false);
+    // The clerk's held-finding question posts an accept from the owner's login: signed whatever the switch says.
+    const held = { posted: { id: "finding-abc-0123456789", session: "clerk", kind: "approval", askFirst: "merge" } } as unknown as Decision;
+    expect(needsSignature(held, false)).toBe(true);
+    expect(needsSignature({ posted: { ...held.posted, session: "klyro-worker-o-r-2" } } as unknown as Decision, false)).toBe(false);
   });
 
   it("accepts a complete trust decision and refuses each broken one", () => {
@@ -331,6 +336,9 @@ describe("trust-folder decisions", () => {
     expect((await w.store.get("accept-1-x")).posted.id).toBe(decision.posted.id);
     // Another id is posted as before.
     expect((await inbox.post({ ...sampleDecision(), id: "accepted-1" })).created).toBe(true);
+    // A held-finding question is the clerk's too.
+    await expect(inbox.post({ ...sampleDecision(), id: "finding-x-0123456789" })).rejects.toThrow('a session cannot post a decision whose id starts with "finding-"');
+    expect((await inbox.post({ ...sampleDecision(), id: "finding-x-0123456789" }, { clerk: true })).created).toBe(true);
   });
 
   it("stops counting as signed when the file is edited after signing, for every kind", async () => {
@@ -696,5 +704,132 @@ describe("batch answers to trust decisions", () => {
     expect((await w.store.get("trust-a")).status).toBe("answered");
     expect(await w.verify("trust-a")).toMatch(/^SIGNED "trust"/);
     expect((await w.store.get("trust-b")).status).toBe("open");
+  });
+});
+
+describe("klyro passkey remove", () => {
+  /** A state dir with a registered passkey, one sign-in device for it and that device's session. */
+  async function removeWorld(options: { identity?: boolean } = {}) {
+    const paths = await tempPaths();
+    await mkdir(paths.configDir, { recursive: true });
+    await writeFile(paths.configFile, JSON.stringify({ timeZone: "UTC" }));
+    const clock = new FakeClock();
+    const passkeys = new PasskeyStore(join(paths.stateDir, "passkey.json"));
+    const signer = new Signer({ passkeys, clock, origin: "http://localhost:6767" });
+    await signer.register(new SoftAuthenticator("http://localhost:6767").register(await signer.registrationOptions()) as never);
+    const record = await passkeys.read();
+    if (record === undefined) throw new Error("no passkey");
+    const identity = new IdentityStore(paths.stateDir, clock);
+    if (options.identity !== false) {
+      const device = await identity.addDevice({ kind: "local-browser", label: "Safari", credentialId: record.id, publicKey: record.publicKey });
+      await identity.startSession(device.id, "http://localhost:6767");
+    }
+    let failed = false;
+    const remove = async () => {
+      let output = "";
+      failed = false;
+      const program = buildProgram({
+        env: {},
+        paths,
+        run: async () => ({ code: 0, stdout: "", stderr: "" }),
+        out: (text) => {
+          output += text;
+        },
+        fail: () => {
+          failed = true;
+        },
+        interactive: async () => 0,
+        clock,
+        stdin: async () => "",
+        untilStopped: async () => {},
+      });
+      program.exitOverride();
+      await program.parseAsync(["node", "klyro", "passkey", "remove"]);
+      return output;
+    };
+    return { paths, passkeys, identity, remove, failed: () => failed };
+  }
+
+  it("forgets the removed key's devices and their sessions, and prints today's text", async () => {
+    const w = await removeWorld();
+    expect(await w.remove()).toBe("Removed the passkey. Register a new one on the inbox page.\n");
+    expect(await w.passkeys.read()).toBeUndefined();
+    expect(await w.identity.devices()).toEqual([]);
+    expect(JSON.parse(await readFile(join(w.paths.stateDir, "identity", "sessions.json"), "utf8"))).toEqual({ version: 1, sessions: [] });
+    expect(w.failed()).toBe(false);
+  });
+
+  it("leaves no identity folder where none was", async () => {
+    const w = await removeWorld({ identity: false });
+    expect(await w.remove()).toBe("Removed the passkey. Register a new one on the inbox page.\n");
+    await expect(stat(join(w.paths.stateDir, "identity"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("removes the passkey and says so when the device store fails with any other error", async () => {
+    const w = await removeWorld();
+    const sessions = join(w.paths.stateDir, "identity", "sessions.json");
+    // A folder where the sessions file should be: reading it fails with EISDIR, not an IdentityStoreError.
+    await rm(sessions);
+    await mkdir(sessions);
+    const out = await w.remove();
+    expect(out).toMatch(/^Removed the passkey\. Register a new one on the inbox page\.\nCould not forget the devices it signed in: .*EISDIR/);
+    expect(await w.passkeys.read()).toBeUndefined();
+    expect(w.failed()).toBe(true);
+  });
+
+  it("forgets every sign-in device when the passkey file cannot be read, and still removes it", async () => {
+    const w = await removeWorld();
+    const file = join(w.paths.stateDir, "passkey.json");
+    await writeFile(file, "{");
+    expect(await w.remove()).toBe("Removed the passkey. Register a new one on the inbox page.\nThe passkey file could not be read, so every sign-in device was forgotten.\n");
+    await expect(stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await w.identity.devices()).toEqual([]);
+    expect(JSON.parse(await readFile(join(w.paths.stateDir, "identity", "sessions.json"), "utf8"))).toEqual({ version: 1, sessions: [] });
+    expect(w.failed()).toBe(false);
+  });
+
+  it("still removes an unreadable passkey and exits 1 when its devices cannot be forgotten", async () => {
+    const w = await removeWorld();
+    const file = join(w.paths.stateDir, "passkey.json");
+    await writeFile(file, "{");
+    // A folder where the devices file should be: the rewrite fails.
+    const devices = join(w.paths.stateDir, "identity", "devices.json");
+    await rm(devices);
+    await mkdir(devices);
+    expect(await w.remove()).toMatch(/^Removed the passkey\. Register a new one on the inbox page\.\nCould not forget the devices it signed in: /);
+    await expect(stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(w.failed()).toBe(true);
+  });
+
+  it("creates no identity folder when the unreadable passkey signed nothing in", async () => {
+    const w = await removeWorld({ identity: false });
+    await writeFile(join(w.paths.stateDir, "passkey.json"), "{");
+    expect(await w.remove()).toMatch(/^Removed the passkey\./);
+    await expect(stat(join(w.paths.stateDir, "identity"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("removes the passkey even when the device store does not parse, and leaves that file as it was", async () => {
+    const w = await removeWorld();
+    const devices = join(w.paths.stateDir, "identity", "devices.json");
+    await writeFile(devices, "{");
+    expect(await w.remove()).toMatch(/^Removed the passkey\. Register a new one on the inbox page\.\n/);
+    expect(await w.passkeys.read()).toBeUndefined();
+    expect(await readFile(devices, "utf8")).toBe("{");
+  });
+});
+
+describe("ruling challenges", () => {
+  it("bind their own prefix, so no other challenge's bytes match", () => {
+    const nonce = new Uint8Array(16).fill(7);
+    const ruling = Buffer.from(rulingChallenge(nonce, { repo: "o/r", id: "M-000001", text: "x", at: "2026-12-01T10:00:00.000Z" }));
+    const retire = Buffer.from(rulingRetireChallenge(nonce, { repo: "o/r", id: "M-000001", reason: "x", at: "2026-12-01T10:00:00.000Z" }));
+    const decision = { digest: "d".repeat(64), posted: { id: "cache" } } as never;
+    const answer = Buffer.from(answerChallenge(nonce, decision, "a", ""));
+    const action = Buffer.from(actionChallenge(nonce, "http://localhost:6767", { kind: "update" }));
+    expect(ruling.equals(retire)).toBe(false);
+    for (const other of [answer, action]) {
+      expect(ruling.equals(other)).toBe(false);
+      expect(retire.equals(other)).toBe(false);
+    }
   });
 });

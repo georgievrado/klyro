@@ -7,28 +7,32 @@ import { autoUpdateView } from "./autoupdate.js";
 import { runBlindPick } from "./decisions/blind.js";
 import { Inbox } from "./decisions/inbox.js";
 import { EnrollmentStore, RemoteKeyStore } from "./decisions/remote-keys.js";
+import { IdentityStore } from "./identity/store.js";
 import { ServeRecordStore } from "./remote/serve.js";
 import { PasskeyStore } from "./decisions/passkey.js";
 import { DecisionStore } from "./decisions/store.js";
 import type { Runner } from "./exec.js";
 import { EventBus } from "./events/bus.js";
-import { createGitHubClient, type GitHubClient, type GitHubClientOptions } from "./github/client.js";
-import { Clerk } from "./pipeline/clerk.js";
+import { budgetTarget } from "./github/budget.js";
+import { type GitHubClient, type GitHubConnection, obtainCredentials } from "./github/codehost.js";
+import { putLinked } from "./github/linked-cache.js";
+import { fetchReviewDetail } from "./github/review-panel.js";
+import { Clerk, type ClerkDeps } from "./pipeline/clerk.js";
 import { PipelineRunner } from "./pipeline/runner.js";
 import { pluginDir } from "./plugin/hooks.js";
 import { ClerkStateStore, healthStalls } from "./pipeline/state.js";
-import { SearchCache } from "./github/search-cache.js";
-import { resolveToken } from "./github/token.js";
+import { liveWaits, RunnerWaitsStore } from "./pipeline/waits.js";
+import { ciRunLinks } from "./pipeline/ci-runs.js";
 import { Workspaces } from "./sessions/git.js";
 import { SessionRegistry } from "./sessions/registry.js";
 import { SessionRestore } from "./sessions/restore.js";
 import { SessionService } from "./sessions/service.js";
 import { type SandboxSupport, sandboxReadiness } from "./sessions/sandbox.js";
 import { Tmux } from "./sessions/tmux.js";
-import type { Env, KlyroPaths } from "./paths.js";
+import { type Env, type KlyroPaths, ownerKeyFile, passkeyFile } from "./paths.js";
 import { TrackRegistry } from "./tracks/registry.js";
 import { TrackService } from "./tracks/service.js";
-import { createTrackers, trackerFor } from "./tracker/registry.js";
+import { createReadCache, createTrackers, trackerFor } from "./tracker/registry.js";
 import { type CodeHosts, codeHostFor, createCodeHosts } from "./codehost/registry.js";
 import type { McpReadServices } from "./mcp/server.js";
 import { runDoctor } from "./doctor.js";
@@ -36,13 +40,13 @@ import { AwayMode, awayFile } from "./away.js";
 import { detectPlatform, type Platform } from "./platform/index.js";
 import { SettingsService } from "./settings.js";
 import { promptsDir, rolesView } from "./roles.js";
+import { blindPickRuntime, resolveRuntime, roleRuntime, runtimeScreenFor } from "./runtimes/index.js";
 import type { FeedChange, RolesView } from "./web/shared.js";
 import { WebViews } from "./web/views.js";
 import { SessionTerminals } from "./web/terminal.js";
 import { UPDATE_FILES, UpdatesService, updateDir } from "./updates.js";
 import { reportsDir } from "./scorecard.js";
-import { codexReadiness } from "./sessions/codex.js";
-import { claudeProjectsDir, triageResumedFile, triageRunsFile } from "./triage-cost.js";
+import { triageResumedFile, triageRunsFile } from "./triage-cost.js";
 import { FindingStore, findingsFile } from "./findings.js";
 import { MemoryStore } from "./memory.js";
 import type { PromoteDeps } from "./findings-promote.js";
@@ -55,7 +59,7 @@ import { cleanEndedSession, Janitor, trackClosures } from "./janitor/janitor.js"
 export const klyroFiles = {
   sessions: (stateDir: string) => join(stateDir, "sessions.json"),
   clerk: (stateDir: string) => join(stateDir, "clerk.json"),
-  passkey: (stateDir: string) => join(stateDir, "passkey.json"),
+  passkey: passkeyFile,
   remoteKeys: (stateDir: string) => join(stateDir, "remote-keys.json"),
   remoteServe: (stateDir: string) => join(stateDir, "remote-serve.json"),
   tracks: (configDir: string) => join(configDir, "tracks.json"),
@@ -71,7 +75,7 @@ export interface ContextDeps {
   /** Klyro's plugin folder; tests pass their own. */
   readonly pluginDir?: string;
   /** Lets tests reach a fake GitHub. */
-  readonly github?: Pick<GitHubClientOptions, "fetch" | "throttle">;
+  readonly github?: Pick<GitHubConnection, "fetch" | "throttle">;
   /** Starts a process that outlives this one; tests pass a fake. Defaults to the platform's. */
   readonly detach?: Platform["detach"];
   /** The folder a command runs in; tests pass their own. Defaults to the process's. */
@@ -229,6 +233,7 @@ export function feedWatch(deps: ContextDeps): Array<{ readonly what: FeedChange;
 export function createWebViews(deps: ContextDeps, inbox: Inbox): WebViews {
   let tracks: Promise<TrackService> | undefined;
   let sessions: Promise<SessionService> | undefined;
+  let github: Promise<GitHubClient> | undefined;
   return new WebViews({
     registry: trackRegistry(deps.paths),
     tracks: () => {
@@ -255,9 +260,28 @@ export function createWebViews(deps: ContextDeps, inbox: Inbox): WebViews {
     clock: deps.clock ?? systemClock,
     escalations: async () => Object.values((await clerkStateStore(deps).read()).escalated),
     stalls: async () => healthStalls((await clerkStateStore(deps).read()).watchdog),
+    waits: async () => liveWaits(await new RunnerWaitsStore({ stateDir: deps.paths.stateDir }).read(), Object.values((await clerkStateStore(deps).read()).watchdog)),
     mergeHolds: async () => {
       const state = await clerkStateStore(deps).read();
       return new Map(Object.keys(state.heldForMerge).map((key) => [key.toLowerCase(), state.tickets[key]?.pull?.pr]));
+    },
+    openPulls: async () => {
+      const state = await clerkStateStore(deps).read();
+      const pulls = new Map<string, string>();
+      for (const [key, ticket] of Object.entries(state.tickets)) {
+        if (ticket.pull !== undefined) pulls.set(key.toLowerCase(), ticket.pull.pr);
+      }
+      return pulls;
+    },
+    ciRuns: () => ciRunLinks(deps.paths.stateDir, clerkStateStore(deps)),
+    reviewDetail: async (pr) => {
+      github ??= signIn(deps);
+      // A failed sign-in is tried again on the next view.
+      const client = await github.catch((error: unknown) => {
+        github = undefined;
+        throw error;
+      });
+      return fetchReviewDetail(client, pr);
     },
   });
 }
@@ -296,9 +320,8 @@ export async function createTrackService(deps: ContextDeps): Promise<TrackServic
 }
 
 /** A GitHub client signed in with the owner's token. */
-export async function signIn(deps: ContextDeps): Promise<GitHubClient> {
-  const token = await resolveToken(deps.env, deps.run);
-  return createGitHubClient({ token: token.token, ...deps.github });
+async function signIn(deps: ContextDeps): Promise<GitHubClient> {
+  return (await obtainCredentials(deps.env, deps.run, { ...deps.github, budget: budgetTarget(deps.paths.stateDir, deps.env, deps.clock) })).client;
 }
 
 /** The code hosts, signed in with the owner's token. */
@@ -311,9 +334,7 @@ function trackServiceFor(deps: ContextDeps, client: GitHubClient): TrackService 
   return new TrackService({
     trackers: createTrackers(client),
     registry: trackRegistry(deps.paths),
-    // GraphQL reads have their own rate limit, separate from search's, so
-    // they keep their own pause; they need no spacing.
-    cache: new SearchCache({ dir: join(deps.paths.cacheDir, "graphql"), clock, spacingMs: 0 }),
+    cache: createReadCache(deps.paths.cacheDir, clock),
     clock,
   });
 }
@@ -332,7 +353,7 @@ export async function createSessionService(deps: ContextDeps): Promise<SessionSe
     stateDir: deps.paths.stateDir,
     clock,
     home,
-    claudeProjectsDir: claudeProjectsDir(deps.env, home),
+    env: deps.env,
     pluginDir: deps.pluginDir ?? pluginDir(),
     node: process.execPath,
     roles: { configDir: deps.paths.configDir, bin: fileURLToPath(new URL("./bin.js", import.meta.url)) },
@@ -341,7 +362,7 @@ export async function createSessionService(deps: ContextDeps): Promise<SessionSe
     sandbox: {
       configDir: deps.paths.configDir,
       // Probed once, when the first worker starts: the OS sandbox and Claude Code's version.
-      support: () => (support ??= config.sessions.runtime === "codex" ? codexReadiness(deps.run) : sandboxReadiness(process.platform, deps.run, config.sessions.claude)),
+      support: () => (support ??= sandboxReadiness(process.platform, deps.run, resolveRuntime(config, roleRuntime(config, "worker")).command)),
     },
   });
 }
@@ -384,7 +405,7 @@ function withKeepAwake(deps: ContextDeps): { keepAwake?: (argv: readonly string[
 export async function createInbox(deps: ContextDeps): Promise<{ inbox: Inbox; passkeys: PasskeyStore; remoteKeys: RemoteKeyStore; config: KlyroConfig }> {
   const clock = deps.clock ?? systemClock;
   const { config } = await loadConfig(deps.paths.configFile);
-  const passkeys = new PasskeyStore(klyroFiles.passkey(deps.paths.stateDir));
+  const passkeys = new PasskeyStore(klyroFiles.passkey(deps.paths.stateDir), ownerKeyFile(deps.paths.stateDir));
   const remoteKeys = remoteKeyStore(deps);
   const inbox = new Inbox({
     store: new DecisionStore({ dir: join(deps.paths.stateDir, "decisions"), clock }),
@@ -393,7 +414,7 @@ export async function createInbox(deps: ContextDeps): Promise<{ inbox: Inbox; pa
     registry: trackRegistry(deps.paths),
     events: eventBus(deps),
     blindPick: (decision) =>
-      runBlindPick(decision, { run: deps.run, env: deps.env, claude: config.sessions.claude, model: config.inbox.blindPickModel }),
+      runBlindPick(decision, { run: deps.run, env: deps.env, runtime: resolveRuntime(config, blindPickRuntime(config)), model: config.inbox.blindPickModel }),
     url: inboxUrl(config),
     now: () => clock.now(),
   });
@@ -403,6 +424,19 @@ export async function createInbox(deps: ContextDeps): Promise<{ inbox: Inbox; pa
 /** Passkeys registered from the owner's other devices over Tailscale. */
 export function remoteKeyStore(deps: Pick<ContextDeps, "paths" | "clock">): RemoteKeyStore {
   return new RemoteKeyStore(klyroFiles.remoteKeys(deps.paths.stateDir), deps.clock ?? systemClock);
+}
+
+/** What taking a sign-in code says when none is waiting. */
+export const NO_SIGN_IN_CODE = "no sign-in code is waiting; run `klyro identity code` in a terminal on Klyro's machine";
+
+/** The sign-in devices and sessions in `<state>/identity/`. */
+export function identityStore(deps: Pick<ContextDeps, "paths" | "clock">): IdentityStore {
+  return new IdentityStore(deps.paths.stateDir, deps.clock ?? systemClock);
+}
+
+/** One-time codes from `klyro identity code`, in `<state>/identity/enroll.json`. */
+export function identityCodes(deps: Pick<ContextDeps, "paths" | "clock">): EnrollmentStore {
+  return new EnrollmentStore(join(deps.paths.stateDir, "identity", "enroll.json"), deps.clock ?? systemClock, NO_SIGN_IN_CODE);
 }
 
 /** One-time codes from `klyro remote enroll`. */
@@ -439,7 +473,8 @@ export async function createRunner(deps: ContextDeps): Promise<PipelineRunner> {
     overlaps: overlapCheckerFor(deps, client, tracks),
     sessions: await createSessionService(deps),
     events: eventBus(deps),
-    config,
+    stalls: async () => Object.values((await clerkStateStore(deps).read()).watchdog),
+    config: { ...config, budgetGuardPercent: config.github.budgetGuardPercent },
     stateDir: deps.paths.stateDir,
     clock,
   });
@@ -456,14 +491,33 @@ export async function createClerk(deps: ContextDeps, options: { dryRun?: boolean
     tracks: trackServiceFor(deps, client),
     registry: trackRegistry(deps.paths),
     sessions: await createSessionService(deps),
+    restorer: await createRestore(deps),
     events: eventBus(deps),
     pulls: {
       // Only the clerk reads check runs, and only from the owner's own App.
-      linked: (ticket) => codeHostFor(hosts, ticket).changesClosing(ticket, { checksApp: config.github.checksApp.id }),
+      // Each successful read is kept a short while for the worker's own reads (src/github/linked-cache.ts); a dry run writes nothing.
+      linked: async (ticket) => {
+        const pulls = await codeHostFor(hosts, ticket).changesClosing(ticket, { checksApp: config.github.checksApp.id });
+        if (options.dryRun !== true) await putLinked(deps.paths.cacheDir, ticket, pulls, clock.now());
+        return pulls;
+      },
       merge: (pull, sha) => codeHostFor(hosts, pull).merge(pull, sha),
       closeIssue: (ref) => trackerFor(trackers, ref).closeTicket(ref),
       files: (pull) => codeHostFor(hosts, pull).changeFiles(pull),
       body: (pull) => codeHostFor(hosts, pull).readChange(pull).then((p) => p.body),
+      findingThreads: (pull) => codeHostFor(hosts, pull).findingThreads(pull),
+      comment: (pull, body) => codeHostFor(hosts, pull).commentOnChange(pull, body),
+      writeBody: (pull, body) => codeHostFor(hosts, pull).writeChangeBody(pull, body),
+      // A host that cannot both read CI jobs and re-run them has no runs to act on, so the macOS re-run skips it quietly.
+      ciJobs: async (pull, sha) => {
+        const host = codeHostFor(hosts, pull);
+        return host.ciJobs === undefined || host.rerunFailedJobs === undefined ? undefined : host.ciJobs(pull, sha);
+      },
+      rerunFailedJobs: async (pull, runId) => {
+        const host = codeHostFor(hosts, pull);
+        if (host.rerunFailedJobs === undefined) throw new Error(`${host.provider} cannot re-run CI jobs`);
+        await host.rerunFailedJobs(pull, runId);
+      },
       // The owner's login on GitHub, the only code host until a repo can name its own (klyro-sh/klyro#161).
       viewer: async () => (login ??= await hosts.github.owner()),
     },
@@ -472,9 +526,18 @@ export async function createClerk(deps: ContextDeps, options: { dryRun?: boolean
     stateDir: deps.paths.stateDir,
     clock,
     watchdog: config.watchdog,
+    // Each role's runtime reads its sessions' screens and names itself in owner texts.
+    screens: clerkScreens(config),
     checksApp: config.github.checksApp.id,
+    sensitivePaths: config.sensitivePaths,
+    budgetGuardPercent: config.github.budgetGuardPercent,
     ...(options.dryRun ? { dryRun: true } : {}),
   });
+}
+
+/** Each role's runtime's screen reader and display name, as the clerk and its stall watchdog read sessions with them. */
+export function clerkScreens(config: KlyroConfig): NonNullable<ClerkDeps["screens"]> {
+  return (role) => runtimeScreenFor(config, role);
 }
 
 /** The janitor, with the sessions and the clerk's last read of the tickets; it needs no GitHub sign-in. */
@@ -490,7 +553,7 @@ export async function createJanitor(deps: ContextDeps): Promise<{ janitor: Janit
     registry: sessionRegistry(deps.paths),
     clerkState: () => clerkStateStore(deps).read(),
     // The copies restore's track reads keep; read without calling GitHub.
-    tracks: () => trackClosures(trackRegistry(deps.paths), new SearchCache({ dir: join(deps.paths.cacheDir, "graphql"), clock, spacingMs: 0 })),
+    tracks: () => trackClosures(trackRegistry(deps.paths), createReadCache(deps.paths.cacheDir, clock)),
     events: eventBus(deps),
   });
   return { janitor, config };

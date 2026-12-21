@@ -31,7 +31,7 @@ export function resolvePaths(env: Env = process.env, home: string = homedir()): 
     join(home, ".local", "state", "klyro");
   return {
     configDir,
-    configFile: join(configDir, "config.json"),
+    configFile: configFileIn(configDir),
     stateDir,
     logsDir: join(stateDir, "logs"),
     cacheDir: join(stateDir, "cache"),
@@ -44,4 +44,22 @@ function absolute(value: string | undefined): string | undefined {
 
 function joinIf(base: string | undefined, child: string): string | undefined {
   return base === undefined ? undefined : join(base, child);
+}
+
+/** The owner's local passkey record, `<state>/passkey.json`: the one place its path is spelt. */
+export function passkeyFile(stateDir: string): string {
+  return join(stateDir, "passkey.json");
+}
+
+/**
+ * The public copy of the owner's passkey that repo memory checks owner rulings
+ * against, `<state>/memory/owner-key.json`: the one place its path is spelt.
+ */
+export function ownerKeyFile(stateDir: string): string {
+  return join(stateDir, "memory", "owner-key.json");
+}
+
+/** The config file in a config folder; the guard hook, which gets only the folder, finds it the same way. */
+export function configFileIn(configDir: string): string {
+  return join(configDir, "config.json");
 }

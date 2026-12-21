@@ -11,6 +11,7 @@ import { PipelineRunner } from "../src/pipeline/runner.js";
 import { guardBash } from "../src/plugin/hooks.js";
 import { additionsFile } from "../src/roles.js";
 import { activityFile } from "../src/sessions/activity.js";
+import { failuresFile } from "../src/sessions/failures.js";
 import { Workspaces } from "../src/sessions/git.js";
 import { LAUNCH_MISMATCH, LOOSER, SETTINGS_CHANGED } from "../src/sessions/launch-record.js";
 import { SessionRegistry } from "../src/sessions/registry.js";
@@ -41,9 +42,9 @@ import {
 } from "../src/sessions/service.js";
 import type { NewSessionOptions, TmuxSession } from "../src/sessions/tmux.js";
 import type { Ticket, Track } from "../src/tickets/model.js";
-import { formatIssueRef, type IssueRef, parseIssueRef, toTicketRef } from "../src/tickets/ref.js";
-import { formatTicketRef, parseTicketRef } from "../src/refs.js";
-import { projectFolderName } from "../src/transcripts.js";
+import { githubParts } from "../src/github/refs.js";
+import { formatTicketRef, parseTicketRef, type TicketRef } from "../src/refs.js";
+import { projectFolderName } from "../src/runtimes/claude-code/transcripts.js";
 import { FakeClock, tempDir, tempPaths } from "./helpers.js";
 
 const noRun: Runner = () => Promise.reject(new Error("no program runs here"));
@@ -75,44 +76,45 @@ class FakeTmux implements TmuxHost {
   }
 }
 
-const TRACK = parseIssueRef("o/r#1");
-const TICKET = parseIssueRef("o/r#12");
+const TRACK = parseTicketRef("o/r#1");
+const TICKET = parseTicketRef("o/r#12");
 
-function ticket(ref: IssueRef, over: Partial<Ticket> = {}): Ticket {
-  return { ref: toTicketRef(ref), title: "t", url: "", closed: false, status: "working", labels: [], blockedBy: [], blockersUnread: 0, askBeforeMerge: false, ...over };
+function ticket(ref: TicketRef, over: Partial<Ticket> = {}): Ticket {
+  return { ref: ref, title: "t", url: "", closed: false, status: "working", labels: [], blockedBy: [], blockersUnread: 0, askBeforeMerge: false, ...over };
 }
 
 type Result = Awaited<ReturnType<TrackReader["readAll"]>>[number];
 
-function trackResult(ref: IssueRef, tickets: Ticket[], over: { closed?: boolean; fresh?: boolean } = {}): Result {
-  const track = { ref: toTicketRef(ref), title: "track", url: "", closed: over.closed ?? false, labelled: true, tickets, ticketsTruncated: false } as unknown as Track;
-  const entry = { ref: toTicketRef(ref), addedAt: "2026-12-01T00:00:00.000Z", switches: {} } as Result["entry"];
+function trackResult(ref: TicketRef, tickets: Ticket[], over: { closed?: boolean; fresh?: boolean } = {}): Result {
+  const track = { ref: ref, title: "track", url: "", closed: over.closed ?? false, labelled: true, tickets, ticketsTruncated: false } as unknown as Track;
+  const entry = { ref: ref, addedAt: "2026-12-01T00:00:00.000Z", switches: {} } as Result["entry"];
   return { entry, view: { entry, track, fresh: over.fresh ?? true } };
 }
 
-function trackError(ref: IssueRef, message: string): Result {
-  return { entry: { ref: toTicketRef(ref), addedAt: "2026-12-01T00:00:00.000Z", switches: {} } as Result["entry"], error: new Error(message) };
+function trackError(ref: TicketRef, message: string): Result {
+  return { entry: { ref: ref, addedAt: "2026-12-01T00:00:00.000Z", switches: {} } as Result["entry"], error: new Error(message) };
 }
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
 async function world(config: Record<string, unknown> = {}, extra: Partial<SessionServiceDeps> = {}) {
   const stateDir = await tempDir();
-  const projects = await tempDir();
+  const projects = join(await tempDir(), "projects");
+  await mkdir(projects);
   const home = await tempDir();
   const tmux = new FakeTmux();
   const clock = new FakeClock();
   const paths = new Workspaces(noRun, stateDir);
   const workspaces = {
-    ensureWorktree: async (ref: IssueRef) => {
+    ensureWorktree: async (ref: TicketRef) => {
       const path = paths.worktreePath(ref);
       await mkdir(path, { recursive: true });
-      return { repoDir: paths.repoDir(ref.owner, ref.repo), path, branch: `klyro/${ref.number}` };
+      return { repoDir: paths.repoDir(githubParts(ref).owner, githubParts(ref).repo), path, branch: `klyro/${githubParts(ref).number}` };
     },
     removeWorktree: async () => {},
   };
   const registry = new SessionRegistry(join(stateDir, "sessions.json"));
-  const deps: SessionServiceDeps = { tmux, workspaces, registry, config: parseConfig(config), stateDir, clock, claudeProjectsDir: projects, home, ...extra };
+  const deps: SessionServiceDeps = { tmux, workspaces, registry, config: parseConfig(config), stateDir, clock, env: { CLAUDE_CONFIG_DIR: dirname(projects) }, home, ...extra };
   const svc = new SessionService(deps);
   const counts = { created: 0, reads: 0 };
   let results: Result[] = [trackResult(TRACK, [ticket(TICKET)])];
@@ -152,7 +154,7 @@ async function world(config: Record<string, unknown> = {}, extra: Partial<Sessio
   };
 
   /** Starts a session, gives it a conversation, then ends its tmux session: it is gone. */
-  const gone = async (role: "worker" | "manager", ref: IssueRef = role === "worker" ? TICKET : TRACK, options: { track?: IssueRef | null } = {}) => {
+  const gone = async (role: "worker" | "manager", ref: TicketRef = role === "worker" ? TICKET : TRACK, options: { track?: TicketRef | null } = {}) => {
     const track = options.track === null ? undefined : (options.track ?? TRACK);
     const view = role === "worker" ? await svc.startWorker(ref, track !== undefined ? { track } : {}) : await svc.startManager(ref);
     const name = view.record.name;
@@ -226,7 +228,7 @@ describe("restore: starts what a reboot ended", () => {
   it("starts a restored worker even when maxWorkingSessions workers are live", async () => {
     const w = await world({ maxWorkingSessions: 1 });
     const { name } = await w.gone("worker");
-    const other = parseIssueRef("o/r#13");
+    const other = parseTicketRef("o/r#13");
     await w.svc.startWorker(other, { track: TRACK });
     w.setResults([trackResult(TRACK, [ticket(TICKET), ticket(other)])]);
     w.tmux.started.length = 0;
@@ -279,16 +281,16 @@ it("still reports what it restored when restore.json cannot be written", async (
 describe("restore: silent skips", () => {
   it("starts and reports none of: running, exited, triage, an exited.json of this run, an exit or logout of this run", async () => {
     const w = await world();
-    const running = await w.svc.startManager(parseIssueRef("o/r#2"));
-    const exited = await w.svc.startManager(parseIssueRef("o/r#3"));
+    const running = await w.svc.startManager(parseTicketRef("o/r#2"));
+    const exited = await w.svc.startManager(parseTicketRef("o/r#3"));
     w.tmux.sessions.set(exited.record.name, { name: exited.record.name, alive: false, exitCode: 0, createdAt: "" });
     await w.svc.startTriage("triage");
     w.tmux.sessions.delete(TRIAGE_SESSION);
-    const marked = await w.gone("manager", parseIssueRef("o/r#4"));
+    const marked = await w.gone("manager", parseTicketRef("o/r#4"));
     await writeFile(exitedFile(w.stateDir, marked.name), JSON.stringify({ at: iso(w.clock.now()), startedAt: marked.record.startedAt }));
-    const quit = await w.gone("manager", parseIssueRef("o/r#5"));
+    const quit = await w.gone("manager", parseTicketRef("o/r#5"));
     await w.activity(quit.name, { event: "session-end", message: "prompt_input_exit", transcriptPath: quit.file });
-    const logout = await w.gone("manager", parseIssueRef("o/r#6"));
+    const logout = await w.gone("manager", parseTicketRef("o/r#6"));
     await w.activity(logout.name, { event: "session-end", message: "logout", transcriptPath: logout.file });
     w.tmux.started.length = 0;
     const report = await w.restore().run({ dryRun: false });
@@ -344,13 +346,13 @@ describe("restore: silent skips", () => {
 
   it("restores a session whose logout is from an earlier run, and one whose exited.json is older or unreadable", async () => {
     const w = await world();
-    const early = await w.gone("manager", parseIssueRef("o/r#2"));
+    const early = await w.gone("manager", parseTicketRef("o/r#2"));
     await writeFile(activityFile(w.stateDir, early.name), JSON.stringify({ event: "session-end", message: "logout", at: "2020-01-01T00:00:00.000Z", transcriptPath: early.file }));
-    const older = await w.gone("manager", parseIssueRef("o/r#3"));
+    const older = await w.gone("manager", parseTicketRef("o/r#3"));
     await writeFile(exitedFile(w.stateDir, older.name), JSON.stringify({ at: "2020-01-01T00:00:00.000Z", startedAt: "2020-01-01T00:00:00.000Z" }));
-    const broken = await w.gone("manager", parseIssueRef("o/r#4"));
+    const broken = await w.gone("manager", parseTicketRef("o/r#4"));
     await writeFile(exitedFile(w.stateDir, broken.name), "{not json");
-    w.setResults([2, 3, 4].map((n) => trackResult(parseIssueRef(`o/r#${n}`), [])));
+    w.setResults([2, 3, 4].map((n) => trackResult(parseTicketRef(`o/r#${n}`), [])));
     const report = await w.restore().run({ dryRun: false });
     expect(report.restored.map((r) => r.session).sort()).toEqual([early.name, older.name, broken.name].sort());
   });
@@ -422,6 +424,54 @@ describe("restore: reported reasons", () => {
     await expectFailed(w, name, LAUNCH_MISMATCH);
   });
 
+  it("reports a launch record whose runtime the config no longer has as a mismatch, not an unknown runtime", async () => {
+    const w = await world();
+    const { name } = await w.gone("worker");
+    const file = launchRecordFile(w.stateDir, name);
+    const launch = JSON.parse(await readFile(file, "utf8"));
+    await writeFile(file, JSON.stringify({ ...launch, runtime: "gone" }));
+    await expectFailed(w, name, LAUNCH_MISMATCH);
+  });
+
+  it("reports a runtime that cannot resume, and starts nothing, before it reads the conversation", async () => {
+    const w = await world();
+    const { name, record } = await w.gone("worker");
+    await rm(activityFile(w.stateDir, name));
+    const { resumeArgs: _resume, ...noResume } = w.svc.runtimeOf("claude-code");
+    const sessions: RestoreDeps["sessions"] = {
+      list: (o) => w.svc.list(o),
+      launchCurrent: (r) => w.svc.launchCurrent(r),
+      runtimeOf: () => noResume as ReturnType<SessionService["runtimeOf"]>,
+      sandboxSupport: () => w.svc.sandboxSupport(),
+      transcriptsFor: (role) => w.svc.transcriptsFor(role),
+      stateDir: w.stateDir,
+      resume: (n, s, start) => w.svc.resume(n, s, start),
+    };
+    const reason = "its runtime claude-code cannot resume a session";
+    expect(await w.restore(sessions).resumeStart(record)).toEqual({ fail: reason });
+    // With resume, the same session fails on its missing conversation instead.
+    expect(await w.restore().resumeStart(record)).not.toEqual({ fail: reason });
+    await expectFailed(w, name, reason, await w.restore(sessions).run({ dryRun: false }));
+  });
+
+  it("finds no conversation to resume, and starts nothing, when the role's runtime has no transcripts", async () => {
+    const w = await world();
+    const { name, record } = await w.gone("worker");
+    const sessions: RestoreDeps["sessions"] = {
+      list: (o) => w.svc.list(o),
+      launchCurrent: (r) => w.svc.launchCurrent(r),
+      runtimeOf: (id) => w.svc.runtimeOf(id),
+      sandboxSupport: () => w.svc.sandboxSupport(),
+      transcriptsFor: () => undefined,
+      stateDir: w.stateDir,
+      resume: (n, s, start) => w.svc.resume(n, s, start),
+    };
+    // With the Claude source, the same session resumes.
+    expect(await w.restore().resumeStart(record)).toHaveProperty("start");
+    expect(await w.restore(sessions).resumeStart(record)).toEqual({ fail: "no conversation to resume" });
+    await expectFailed(w, name, "no conversation to resume", await w.restore(sessions).run({ dryRun: false }));
+  });
+
   it("reports the owner's additions that are not valid with the error's message", async () => {
     const configDir = await tempDir();
     const w = await world({}, { roles: { configDir, bin: "/opt/klyro/dist/bin.js" } });
@@ -475,7 +525,7 @@ describe("restore: reported reasons", () => {
   });
 
   describe("tracks and tickets", () => {
-    const other = parseIssueRef("o/r#2");
+    const other = parseTicketRef("o/r#2");
     const cases: Array<[string, () => Result[], string]> = [
       ["the ticket on no track", () => [trackResult(TRACK, [])], "its ticket is on no track Klyro reads"],
       ["the ticket on no track while another track is stale", () => [trackResult(TRACK, []), trackResult(other, [], { fresh: false })], "GitHub is rate limited; its track was not read fresh"],
@@ -548,6 +598,20 @@ describe("restore: reported reasons", () => {
   });
 });
 
+describe("resume of a runtime the config no longer has", () => {
+  it("returns tmux-failed naming the runtime and what to do, and starts nothing", async () => {
+    const w = await world();
+    const { name, record } = await w.gone("worker");
+    const start = { runtime: "gone", argv: ["claude", "--resume", "1"], cwd: record.cwd, env: {}, prompt: "Klyro: restarted" };
+    expect(await w.svc.resume(name, record.startedAt, start)).toEqual({
+      kind: "tmux-failed",
+      message: "its runtime gone is no longer in the config; add runtimes.gone back, or start the session again",
+    });
+    expect(w.tmux.started).toEqual([]);
+    expect(await w.registry.get(name)).toEqual(record);
+  });
+});
+
 describe("resume: never two copies", () => {
   it("starts a session once when two runs start together", async () => {
     const w = await world();
@@ -564,8 +628,9 @@ describe("resume: never two copies", () => {
     const sessions: RestoreDeps["sessions"] = {
       list: (o) => w.svc.list(o),
       launchCurrent: (r) => w.svc.launchCurrent(r),
+      runtimeOf: (id) => w.svc.runtimeOf(id),
       sandboxSupport: () => w.svc.sandboxSupport(),
-      projectsDir: () => w.svc.projectsDir(),
+      transcriptsFor: (role) => w.svc.transcriptsFor(role),
       stateDir: w.stateDir,
       resume: async (n, s, start) => {
         await w.registry.put({ ...record, startedAt: iso(w.clock.now() + 60_000) });
@@ -611,13 +676,165 @@ describe("resume: never two copies", () => {
   });
 });
 
+describe("SessionService.restart: a running session stalled on an API error", () => {
+  const RUN = Date.UTC(2026, 11, 10, 11, 0, 0);
+  const START = { runtime: "claude-code", argv: ["claude", "--resume", "11111111-1111-4111-8111-111111111111"], cwd: "/w", env: { A: "1" }, prompt: "Klyro: restarted" };
+
+  /** A running worker whose last record is a stop-failure in the run of failures that began at RUN, with a failures.json. */
+  async function stalled() {
+    const ended = vi.fn(async () => {});
+    const w = await world({}, { ended });
+    const view = await w.svc.startWorker(TICKET, { track: TRACK });
+    const name = view.record.name;
+    await w.activity(name, { event: "stop-failure", error: "overloaded", retries: 3, runAt: iso(RUN) });
+    await writeFile(failuresFile(w.stateDir, name), JSON.stringify({ failures: [{ at: RUN, error: "overloaded" }] }));
+    w.tmux.started.length = 0;
+    const calls: string[] = [];
+    const kill = w.tmux.kill.bind(w.tmux);
+    const newSession = w.tmux.newSession.bind(w.tmux);
+    vi.spyOn(w.tmux, "kill").mockImplementation(async (n) => {
+      calls.push(`kill ${n}`);
+      return kill(n);
+    });
+    vi.spyOn(w.tmux, "newSession").mockImplementation(async (o) => {
+      calls.push(`new ${o.name}`);
+      return newSession(o);
+    });
+    const removeWorktree = vi.spyOn(w.deps.workspaces, "removeWorktree");
+    const remove = vi.spyOn(w.registry, "remove");
+    return { ...w, name, record: view.record, calls, ended, removeWorktree, remove };
+  }
+
+  it("kills, then starts it again with its conversation in its folder, and keeps its worktree, record, activity and failures", async () => {
+    const w = await stalled();
+    w.clock.advance(5000);
+    const outcome = await w.svc.restart(w.name, w.record.startedAt, RUN, START);
+    expect(outcome).toEqual({ kind: "started", startedAt: iso(w.clock.now()) });
+    expect(w.calls).toEqual([`kill ${w.name}`, `new ${w.name}`]);
+    expect(w.tmux.started).toEqual([{ name: w.name, cwd: "/w", command: [...START.argv, "--", START.prompt], env: { A: "1" } }]);
+    const after = await w.registry.get(w.name);
+    expect(after?.startedAt).toBe(iso(w.clock.now()));
+    expect(after?.leftTrustAt).toBeUndefined();
+    expect(w.removeWorktree).not.toHaveBeenCalled();
+    expect(w.remove).not.toHaveBeenCalled();
+    expect(w.ended).not.toHaveBeenCalled();
+    await expect(stat(activityFile(w.stateDir, w.name))).resolves.toBeDefined();
+    await expect(stat(failuresFile(w.stateDir, w.name))).resolves.toBeDefined();
+  });
+
+  it("returns not-gone and kills nothing for another run's record, a missing record, or a session tmux does not list", async () => {
+    const w = await stalled();
+    expect(await w.svc.restart(w.name, iso(0), RUN, START)).toEqual({ kind: "not-gone" });
+    expect(await w.svc.restart("klyro-worker-nobody", w.record.startedAt, RUN, START)).toEqual({ kind: "not-gone" });
+    w.tmux.sessions.delete(w.name);
+    expect(await w.svc.restart(w.name, w.record.startedAt, RUN, START)).toEqual({ kind: "not-gone" });
+    expect(w.calls).toEqual([]);
+  });
+
+  it("returns not-stalled and kills nothing once a prompt replaced the record, or for another run of failures", async () => {
+    const w = await stalled();
+    expect(await w.svc.restart(w.name, w.record.startedAt, RUN - 60_000, START)).toEqual({ kind: "not-stalled" });
+    await w.activity(w.name, { event: "prompt" });
+    expect(await w.svc.restart(w.name, w.record.startedAt, RUN, START)).toEqual({ kind: "not-stalled" });
+    expect(w.calls).toEqual([]);
+  });
+
+  it("reads the run start from the record's time when it has no runAt", async () => {
+    const w = await stalled();
+    await w.activity(w.name, { event: "stop-failure", error: "overloaded", retries: 3 });
+    const at = w.clock.now();
+    expect(await w.svc.restart(w.name, w.record.startedAt, at, START)).toMatchObject({ kind: "started" });
+  });
+
+  it("returns kill-failed and starts nothing when the kill throws", async () => {
+    const w = await stalled();
+    vi.spyOn(w.tmux, "kill").mockRejectedValue(new Error("no server running"));
+    expect(await w.svc.restart(w.name, w.record.startedAt, RUN, START)).toEqual({ kind: "kill-failed", message: "no server running" });
+    expect(w.tmux.started).toEqual([]);
+  });
+
+  it("returns kill-failed and kills nothing when a check before the kill throws", async () => {
+    const w = await stalled();
+    vi.spyOn(w.registry, "get").mockRejectedValueOnce(new Error("sessions.json is broken"));
+    expect(await w.svc.restart(w.name, w.record.startedAt, RUN, START)).toEqual({ kind: "kill-failed", message: "sessions.json is broken" });
+    w.tmux.listError = new Error("no server running");
+    expect(await w.svc.restart(w.name, w.record.startedAt, RUN, START)).toEqual({ kind: "kill-failed", message: "no server running" });
+    expect(w.calls).toEqual([]);
+    expect(w.tmux.started).toEqual([]);
+  });
+
+  it("returns kill-failed and starts nothing while tmux still lists it 5 s after the kill", async () => {
+    const w = await stalled();
+    vi.spyOn(w.tmux, "kill").mockResolvedValue(true);
+    const t = w.clock.now();
+    expect(await w.svc.restart(w.name, w.record.startedAt, RUN, START)).toEqual({ kind: "kill-failed", message: "tmux still lists it 5 s after the kill" });
+    expect(w.clock.now() - t).toBe(5000);
+    expect(new Set(w.clock.sleeps)).toEqual(new Set([200]));
+    expect(w.tmux.started).toEqual([]);
+  });
+
+  it("returns tmux-failed, never a throw, when a step after the kill throws", async () => {
+    const w = await stalled();
+    const list = w.tmux.list.bind(w.tmux);
+    let calls = 0;
+    vi.spyOn(w.tmux, "list").mockImplementation(async () => {
+      calls += 1;
+      if (calls === 2) throw new Error("no server running");
+      return list();
+    });
+    expect(await w.svc.restart(w.name, w.record.startedAt, RUN, START)).toEqual({ kind: "tmux-failed", message: "no server running" });
+    expect(w.calls).toEqual([`kill ${w.name}`]);
+    expect(w.tmux.started).toEqual([]);
+  });
+
+  it("returns record-failed when the record cannot be written after the start", async () => {
+    const w = await stalled();
+    vi.spyOn(w.registry, "put").mockRejectedValue(new Error("disk full"));
+    expect(await w.svc.restart(w.name, w.record.startedAt, RUN, START)).toEqual({ kind: "record-failed", message: "disk full" });
+    expect(w.tmux.started).toHaveLength(1);
+  });
+});
+
+describe("SessionRestore and the restart outcomes", () => {
+  it("resumeStart gives the start that run uses", async () => {
+    const w = await world();
+    const { record, id } = await w.gone("worker");
+    const built = await w.restore().resumeStart(record);
+    if (!("start" in built)) throw new Error(`no start: ${built.fail}`);
+    expect(built.start.argv.slice(-2)).toEqual(["--resume", id]);
+    await w.restore().run({ dryRun: false });
+    expect(w.tmux.started[0]?.command).toEqual([...built.start.argv, "--", built.start.prompt]);
+    expect(w.tmux.started[0]?.cwd).toBe(built.start.cwd);
+  });
+
+  it.each([
+    [{ kind: "kill-failed", message: "no server" } as const, "failed"],
+    [{ kind: "not-stalled" } as const, "skipped"],
+  ])("reports %o as %s", async (outcome, how) => {
+    const w = await world();
+    const { name } = await w.gone("worker");
+    const sessions: RestoreDeps["sessions"] = {
+      list: (o) => w.svc.list(o),
+      launchCurrent: (r) => w.svc.launchCurrent(r),
+      runtimeOf: (id) => w.svc.runtimeOf(id),
+      sandboxSupport: () => w.svc.sandboxSupport(),
+      transcriptsFor: (role) => w.svc.transcriptsFor(role),
+      stateDir: w.stateDir,
+      resume: async () => outcome,
+    };
+    const report = await w.restore(sessions).run({ dryRun: false });
+    if (how === "failed") expect(report.failed).toEqual([{ session: name, ref: "o/r#12", reason: "tmux could not stop it: no server" }]);
+    else expect(report.skipped).toEqual([{ session: name, ref: "o/r#12", why: NOT_GONE }]);
+  });
+});
+
 describe("restore --dry-run", () => {
   it("takes no lock, writes nothing, starts nothing, and says what it would do", async () => {
     const w = await world();
     const ok = await w.gone("worker");
     const bad = await w.gone("manager");
     await rm(bad.record.cwd, { recursive: true });
-    const exited = await w.svc.startManager(parseIssueRef("o/r#3"));
+    const exited = await w.svc.startManager(parseTicketRef("o/r#3"));
     w.tmux.sessions.set(exited.record.name, { name: exited.record.name, alive: false, exitCode: 1, createdAt: "" });
     await w.svc.startTriage("triage");
     w.tmux.sessions.delete(TRIAGE_SESSION);
@@ -831,7 +1048,7 @@ describe("awaitsRestore agrees with a restore dry run", () => {
     const tracks = new Map(results.map((r) => [formatTicketRef(r.entry.ref).toLowerCase(), r.view?.track.closed === true]));
     const view = (await w.svc.list({ record: false })).find((v) => v.record.name === g.name);
     expect(view?.state).toBe("gone");
-    const waiting = await awaitsRestore(w.stateDir, view as SessionView, { track: formatIssueRef(TRACK), status: arranged.status ?? "working", closed: false }, tracks);
+    const waiting = await awaitsRestore(w.stateDir, view as SessionView, { track: formatTicketRef(TRACK), status: arranged.status ?? "working", closed: false }, tracks);
     expect({ restores, waiting }).toEqual({ restores: waits, waiting: waits });
   });
 });

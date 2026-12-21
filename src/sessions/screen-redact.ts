@@ -1,29 +1,10 @@
 /**
- * Reading a session's screen for the stall watchdog: where Claude Code's
- * input box is, the screen without its escape codes, and its rows without the
- * text drawn dim. Nothing here shows screen text to the owner.
+ * Plain terminal handling for a session's screen: its rows, the screen
+ * without its escape codes, the escape-sequence tokenizer and the control
+ * filter. What a runtime's own screen means (its input box, menus and
+ * prompts) is read behind the runtime seam, as in
+ * src/runtimes/claude-code/screen.ts.
  */
-
-/** A trimmed line of 10 or more U+2500 and nothing else: the prompt box's border. */
-const RULE = /^\u2500{10,}$/;
-/** A top rule that carries a title, such as the session name: rule characters, a space, the title, a space, rule characters. */
-const TITLED_RULE = /^\u2500{3,} .*\S.* \u2500+$/;
-/** A prompt line, after its leading spaces: `>` or U+276F, then a space or the end of the line. */
-const PROMPT_MARK = /^[>\u276f](?:[ \u00a0]|$)/;
-
-/** Whether a trimmed row is the input box's top rule: a plain rule, or a titled one with at least 10 rule characters. */
-function isTopRule(row: string): boolean {
-  if (RULE.test(row)) return true;
-  if (!TITLED_RULE.test(row)) return false;
-  let n = 0;
-  for (const c of row) if (c === "\u2500") n++;
-  return n >= 10;
-}
-
-/** The line without its leading prompt mark and the one space after it. */
-export function withoutPromptMark(line: string): string {
-  return line.replace(PROMPT_MARK, "");
-}
 
 /** The screen's lines, without the blank ones tmux pads its bottom with. */
 export function screenRows(screen: string): string[] {
@@ -45,7 +26,7 @@ const BEL = "\x07";
  * next byte. A sequence that is not finished before a newline or the end is
  * dropped up to, not including, that newline, so rows never shift.
  */
-function* tokens(screen: string): Generator<Token> {
+export function* screenTokens(screen: string): Generator<Token> {
   let i = 0;
   let text = "";
   const flush = function* (): Generator<Token> {
@@ -123,60 +104,11 @@ function lineEnd(screen: string, from: number): number {
 /** The screen with every escape sequence removed; newlines are kept, so its rows match the styled screen's. */
 export function plainScreen(screen: string): string {
   let out = "";
-  for (const t of tokens(screen)) if ("text" in t) out += t.text;
+  for (const t of screenTokens(screen)) if ("text" in t) out += t.text;
   return out;
 }
 
-/** The dim state after one SGR sequence's parameters, from the state before it. */
-function sgrDim(params: string, dim: boolean): boolean {
-  const list = params === "" ? ["0"] : params.split(";");
-  for (let k = 0; k < list.length; k++) {
-    const p = list[k] === "" ? "0" : (list[k] ?? "0");
-    if (p === "0" || p === "22") dim = false;
-    else if (p === "2") dim = true;
-    else if (p === "38" || p === "48" || p === "58") {
-      // A colour takes its arguments with it: 5;n or 2;r;g;b. A colon form is one param.
-      const mode = list[k + 1];
-      if (mode === "5") k += 2;
-      else if (mode === "2") k += 4;
-    }
-  }
-  return dim;
-}
-
-/**
- * The screen's rows, split as `screenRows` splits them but with trailing
- * rows kept, with every escape sequence and every character drawn dim
- * (SGR 2) removed. The SGR state carries across rows.
- */
-export function undimmedRows(screen: string): string[] {
-  let dim = false;
-  let out = "";
-  for (const t of tokens(screen)) {
-    if ("text" in t) {
-      // Newlines always stay, so rows never shift.
-      out += dim ? t.text.replace(/[^\r\n]/g, "") : t.text;
-    } else if (t.final === "m") dim = sgrDim(t.params ?? "", dim);
-  }
-  return out.split(/\r?\n/);
-}
-
-/**
- * Where Claude Code's input box is in the last 25 lines: the rule line above
- * the prompt line and the rule line below, as indexes into the screen's
- * lines. The top rule may carry a title; the lower rule must be at most 6
- * lines below the prompt line. The screen may hold escape codes.
- */
-export function promptBox(screen: string): { readonly top: number; readonly bottom: number } | undefined {
-  const rows = screenRows(plainScreen(screen));
-  const from = Math.max(0, rows.length - 25);
-  for (let top = rows.length - 2; top >= from; top--) {
-    if (!isTopRule((rows[top] ?? "").trim()) || !PROMPT_MARK.test((rows[top + 1] ?? "").trimStart())) continue;
-    const prompt = top + 1;
-    for (let end = prompt + 1; end <= prompt + 6 && end < rows.length; end++) {
-      if (RULE.test((rows[end] ?? "").trim())) return { top, bottom: end };
-    }
-    return undefined;
-  }
-  return undefined;
+/** A row with a tab as one space and every other C0 control, DEL and C1 control removed. */
+export function printable(row: string): string {
+  return row.replace(/\t/g, " ").replace(/[\x00-\x1f\x7f-\x9f]/g, "");
 }

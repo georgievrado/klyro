@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { systemClock } from "./clock.js";
 import { runFastHook } from "./plugin/fast-hooks.js";
 import { safeText } from "./text.js";
 
@@ -13,12 +14,12 @@ async function readStdin(): Promise<string> {
 }
 
 try {
-  if (command === "hook" && hook !== undefined && (await runFastHook(hook, { env: process.env, stdin: readStdin, now: Date.now }))) {
+  if (command === "hook" && hook !== undefined && (await runFastHook(hook, { env: process.env, stdin: readStdin, clock: systemClock }))) {
     // A hook of every turn end and notification: recorded without the whole CLI.
   } else if (command === "hook" && hook !== undefined && GUARD_HOOKS.includes(hook)) {
     const [{ runGuardHook }, { resolvePaths }] = await Promise.all([import("./plugin/guard-hook.js"), import("./paths.js")]);
     const paths = resolvePaths();
-    const output = runGuardHook(hook, process.env, await readStdin(), paths.stateDir, paths.configDir);
+    const output = await runGuardHook(hook, process.env, await readStdin(), paths.stateDir, paths.configDir);
     if (output !== "") process.stdout.write(`${output}\n`);
   } else {
     const { buildProgram } = await import("./cli.js");

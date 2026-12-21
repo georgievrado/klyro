@@ -109,6 +109,21 @@ export interface FakeRequest {
   readonly authorization?: string;
   /** The JSON body a REST request sent. */
   readonly body?: Record<string, unknown>;
+  /** The query string an Actions request sent. */
+  readonly query?: string;
+}
+
+/** A workflow run of a repo's ci.yml, with its jobs as the jobs list gives them. */
+export interface FakeCiRun {
+  repo: string;
+  id: number;
+  runNumber: number;
+  headSha: string;
+  status: string;
+  attempt: number;
+  /** The repo the run's head came from; `repo` when missing, a fork's name for a fork PR's run. */
+  headRepo?: string;
+  jobs: Array<{ name: string; status: string; conclusion: string | null; runner_name: string | null; steps: number }>;
 }
 
 /** A check run as the App posted it, with the requests that made it. */
@@ -156,6 +171,15 @@ export class FakeGitHub {
   readonly installationToken = "ghs_FakeInstallationToken0123456789";
   /** Answers `GET /repos/{o}/{r}/installation` with this status, when set. */
   failInstallation: number | undefined;
+  /** Repos (`owner/repo`, lowercase) the App is not installed on: their installation read answers 404. */
+  readonly notInstalledOn = new Set<string>();
+  /** The installation's permissions and `suspended_at`, as `GET /repos/{o}/{r}/installation` answers them. */
+  installationPermissions: Record<string, string> = { checks: "write", metadata: "read" };
+  installationSuspendedAt: string | null = null;
+  /** The App as `GET /app` answers it, or that call's status when `failApp` is set. */
+  appSlug = "klyro-checks";
+  appPermissions: Record<string, string> = { checks: "write", metadata: "read" };
+  failApp: number | undefined;
   /** Answers `POST /app/installations/{id}/access_tokens` with this status, when set. */
   failAccessToken: number | undefined;
   /** Answers the nth check-run call (0 the create, then each PATCH) with this status. */
@@ -164,6 +188,10 @@ export class FakeGitHub {
   readonly checkRuns: FakeCheckRun[] = [];
   readonly checkRunCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
   private nextCheckRunId = 900;
+  /** ci.yml runs the Actions routes answer with. */
+  readonly ciRuns: FakeCiRun[] = [];
+  /** The run ids `POST .../rerun-failed-jobs` was called with. */
+  readonly reruns: number[] = [];
 
   /** The time the fake stamps on issues it creates. */
   now = "2026-12-10T12:00:00Z";
@@ -269,6 +297,7 @@ export class FakeGitHub {
       path: decodeURIComponent(url.pathname),
       ...(authorization !== undefined ? { authorization } : {}),
       ...(body !== undefined ? { body } : {}),
+      ...(url.pathname.includes("/actions/") ? { query: url.search } : {}),
     });
     return this.rest(method, decodeURIComponent(url.pathname), body, url.search);
   }) as typeof fetch;
@@ -512,7 +541,17 @@ export class FakeGitHub {
     m = /^\/repos\/([^/]+)\/([^/]+)\/installation$/.exec(path);
     if (m && method === "GET") {
       if (this.failInstallation !== undefined) return json(this.failInstallation, { message: "Not Found" });
-      return json(200, { id: this.appInstallationId, account: { login: m[1] } });
+      if (this.notInstalledOn.has(`${m[1]}/${m[2]}`.toLowerCase())) return json(404, { message: "Not Found" });
+      return json(200, {
+        id: this.appInstallationId,
+        account: { login: m[1] },
+        permissions: this.installationPermissions,
+        suspended_at: this.installationSuspendedAt,
+      });
+    }
+    if (path === "/app" && method === "GET") {
+      if (this.failApp !== undefined) return json(this.failApp, { message: "A JSON web token could not be decoded" });
+      return json(200, { id: 1, slug: this.appSlug, permissions: this.appPermissions });
     }
     m = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(path);
     if (m && method === "POST") {
@@ -551,6 +590,47 @@ export class FakeGitHub {
       run.output.annotations.push(...(output.annotations ?? []));
       return json(200, { id: run.id, name: run.name, status: run.status });
     }
+    m = /^\/repos\/([^/]+)\/([^/]+)\/actions\/workflows\/ci\.yml\/runs$/.exec(path);
+    if (m && method === "GET") {
+      const repo = `${m[1]}/${m[2]}`.toLowerCase();
+      const sha = new URLSearchParams(search).get("head_sha");
+      const runs = this.ciRuns.filter((r) => r.repo.toLowerCase() === repo && r.headSha === sha);
+      return json(200, {
+        total_count: runs.length,
+        workflow_runs: runs.map((r) => ({
+          id: r.id,
+          run_number: r.runNumber,
+          status: r.status,
+          run_attempt: r.attempt,
+          html_url: `https://github.com/${r.repo}/actions/runs/${r.id}`,
+          head_repository: { full_name: r.headRepo ?? r.repo },
+        })),
+      });
+    }
+    m = /^\/repos\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)\/jobs$/.exec(path);
+    if (m && method === "GET") {
+      const run = this.ciRuns.find((r) => r.id === Number(m?.[3]));
+      if (run === undefined) return json(404, { message: "Not Found" });
+      return json(200, {
+        total_count: run.jobs.length,
+        jobs: run.jobs.map((j, i) => ({
+          id: run.id * 100 + i,
+          run_id: run.id,
+          run_attempt: run.attempt,
+          name: j.name,
+          status: j.status,
+          conclusion: j.conclusion,
+          runner_name: j.runner_name,
+          steps: Array.from({ length: j.steps }, (_, n) => ({ name: `step ${n}`, status: "completed", conclusion: "success", number: n + 1 })),
+          html_url: `https://github.com/${run.repo}/actions/runs/${run.id}/job/${run.id * 100 + i}`,
+        })),
+      });
+    }
+    m = /^\/repos\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)\/rerun-failed-jobs$/.exec(path);
+    if (m && method === "POST") {
+      this.reruns.push(Number(m[3]));
+      return json(201, {});
+    }
     m = /^\/repos\/([^/]+)\/([^/]+)\/statuses\/([0-9a-f]{40})$/.exec(path);
     if (m && method === "POST") {
       this.statuses.push({
@@ -574,7 +654,7 @@ export class FakeGitHub {
       const pull = this.pulls.find((p) => `${p.owner}/${p.repo}#${p.number}`.toLowerCase() === `${m?.[1]}/${m?.[2]}#${m?.[3]}`.toLowerCase());
       if (pull === undefined) return json(404, { message: "Not Found" });
       if (method === "PATCH" && typeof body?.body === "string") pull.body = body.body;
-      return json(200, { number: pull.number, body: pull.body, head: { sha: pull.headRefOid } });
+      return json(200, { number: pull.number, body: pull.body, state: pull.state === "OPEN" ? "open" : "closed", merged: pull.state === "MERGED", head: { sha: pull.headRefOid }, base: { ref: pull.baseRefName } });
     }
     m = /^\/repos\/([^/]+)\/([^/]+)\/issues$/.exec(path);
     if (m && method === "POST") {

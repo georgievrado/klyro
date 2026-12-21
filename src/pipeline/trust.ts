@@ -7,9 +7,11 @@ import { type Decision, isRepoTrustDecision, isTrustDecision, REPO_TRUST_ASK_EAC
 import type { EventBus } from "../events/bus.js";
 import { StatusConflictError } from "../tracker/tracker.js";
 import { worktreePathIn } from "../sessions/git.js";
-import { CURSOR_MOVED, type SessionService, type SessionView, type TrustProblem, type TrustPromptTarget } from "../sessions/service.js";
+// Claude Code's no option, read through the runtime seam; the session's own runtime names it once klyro-sh/klyro#265 does the same for the trust option's texts below.
+import { DEFAULT_SCREEN_READER } from "../runtimes/default-screen.js";
+import type { TrustProblem } from "../runtimes/types.js";
+import { CURSOR_MOVED, type SessionService, type SessionView, type TrustPromptTarget } from "../sessions/service.js";
 import { formatTicketRef, parseTicketRef, type TicketRef, ticketIdentity, ticketPathSegments, ticketRepoKey } from "../refs.js";
-import { githubParts } from "../github/refs.js";
 import type { TrackService } from "../tracks/service.js";
 import { isNotFound } from "../fsutil.js";
 import { type StandingApproval, standingApproval } from "./repo-trust.js";
@@ -84,7 +86,7 @@ const REASON = {
   folder: "the folder line no longer matches",
   turn: "the session has had a turn or shows another menu",
   unsigned: "the answer is not signed",
-  cursor: 'the cursor is not on "No, exit"',
+  cursor: `the cursor is not on "${DEFAULT_SCREEN_READER.trust.noOption}"`,
 } as const;
 
 /**
@@ -281,7 +283,7 @@ class TrustWatch {
       }
       return;
     }
-    if (problems.some((p) => p.check === "g")) this.note(`${id}: the cursor is not on "No, exit"`);
+    if (problems.some((p) => p.check === "g")) this.note(`${id}: ${REASON.cursor}`);
   }
 
   /** Acts on an answered decision not yet acted on: only on a signed answer. */
@@ -616,7 +618,7 @@ async function standingProblem(
   const ref = formatTicketRef(ticket);
   const info = state.tickets[ticketIdentity(ticket)];
   if (info === undefined || info.closed || info.status !== "working") return { reason: "its ticket is not working" };
-  const expected = worktreePathIn(stateDir, githubParts(ticket));
+  const expected = worktreePathIn(stateDir, ticket);
   if (record.worktree === undefined || record.worktree.path !== expected || record.cwd !== expected) return { reason: `it is not Klyro's worktree for ${ref}` };
   // The worktree is `<state>/worktrees/<parent...>/<leaf>`: the leaf is the ticket's own folder.
   const segments = ticketPathSegments(ticket);

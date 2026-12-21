@@ -32,6 +32,7 @@ export const CREDENTIAL_PATHS: readonly string[] = [
   "~/.vault-token",
   "~/.terraform.d/credentials.tfrc.json",
   "~/.claude/.credentials.json",
+  "~/.codex/auth.json",
 ];
 
 /** One of Klyro's read-protected secrets: an absolute path, and whether everything under it is protected too. */
@@ -63,6 +64,8 @@ export function klyroSecretPaths(stateDir: string, configDir: string, realPaths?
   return [
     ...states.flatMap((d) => [
       folder(join(d, "decisions")),
+      // Sign-in devices, sessions and codes: what the web app's sign-in will trust.
+      folder(join(d, "identity")),
       file(join(d, "passkey.json")),
       file(join(d, "remote-keys.json")),
       file(join(d, "remote-enroll.json")),

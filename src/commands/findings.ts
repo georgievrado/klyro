@@ -3,7 +3,9 @@ import { type ContextDeps, findingPromoteDeps, findingStore } from "../context.j
 import { findingState, type LoggedFinding, parsePriority, parseWhere } from "../findings.js";
 import { InvalidRequest } from "../refusal.js";
 import { promoteFinding, promotedText, seenTimes } from "../findings-promote.js";
-import { formatIssueRef, parseIssueRef, parseRepoName } from "../tickets/ref.js";
+import { marksFor } from "../tracker/marks.js";
+import { formatTicketRef, parseTicketRef } from "../refs.js";
+import { parseRepoName } from "../github/refs.js";
 import { safeText } from "../text.js";
 import { actionCommand } from "../web/shared-actions.js";
 import type { CommandIo } from "./tracks.js";
@@ -29,7 +31,7 @@ function findingNote(f: LoggedFinding): string {
 function workerTicket(env: ContextDeps["env"]): string | undefined {
   if (env.KLYRO_ROLE !== "worker") return undefined;
   try {
-    return formatIssueRef(parseIssueRef(env.KLYRO_REF ?? ""));
+    return formatTicketRef(parseTicketRef(env.KLYRO_REF ?? ""));
   } catch {
     return undefined;
   }
@@ -104,7 +106,7 @@ export function registerFindingCommands(program: Command, deps: ContextDeps, io:
     });
   finding
     .command("promote <id>")
-    .description("Turn a finding into a klyro:new ticket on a track of its repo")
+    .description(`Turn a finding into a ${marksFor("github").status("new")} ticket on a track of its repo`)
     .requiredOption("--track <owner/repo#n>", "a track of the finding's repo, registered here")
     .action(async (id: string, options: { track: string }) => {
       const promoted = await promoteFinding(findingPromoteDeps(deps, session), id, options.track);

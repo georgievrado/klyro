@@ -1,18 +1,23 @@
 import type { Clock } from "../clock.js";
-import type { KlyroConfig } from "../config.js";
+import { GITHUB_BUDGET_CHECK } from "../github/budget.js";
+import { getConfigValue, type KlyroConfig, parseConfig } from "../config.js";
 import { optionLabel, type Decision } from "../decisions/model.js";
 import type { DecisionStore } from "../decisions/store.js";
-import { CLERK_SESSION, failedQuestionPull, isClerkMergeQuestion, reviewStuckPull } from "../pipeline/clerk.js";
+import { CLERK_SESSION, errorReason, failedQuestionPull, isClerkMergeQuestion, reviewStuckPull } from "../pipeline/clerk.js";
+import { FINDING_ACTION_FAILED, findingStuckPull } from "../pipeline/held-findings.js";
 import type { EventBus } from "../events/bus.js";
 import type { Escalation, StallEntry } from "../pipeline/state.js";
 import { stallLine } from "../pipeline/watchdog.js";
+import type { RunnerWait } from "../pipeline/waits.js";
+import { loginOf, severityOf, shown, type ReviewDetail } from "../github/review-panel.js";
+import { configRuntimeOf, runtimeChoices, sessionRoleRuntime } from "../runtimes/catalog.js";
+import { cut, safeText } from "../text.js";
 import { activityJson } from "../sessions/activity.js";
 import type { SessionService } from "../sessions/service.js";
 import type { SettingsService } from "../settings.js";
 import { whyNotStartable, type Ticket } from "../tickets/model.js";
-import { changeUrl, formatTicketRef, parseChangeRef, ticketUrl } from "../refs.js";
-import { formatIssueRef, type IssueRef, toTicketRef } from "../tickets/ref.js";
-import type { TrackEntry, TrackRegistry } from "../tracks/registry.js";
+import { changeUrl, formatChangeRef, formatTicketRef, parseChangeRef, parseTicketRef, ticketHostRunUrl, ticketUrl, type ChangeRef, type TicketRef } from "../refs.js";
+import { DEFAULT_SWITCHES, type TrackEntry, type TrackRegistry } from "../tracks/registry.js";
 import type { TrackService, TrackView } from "../tracks/service.js";
 import {
   activityText,
@@ -20,18 +25,21 @@ import {
   type HealthItem,
   type NeedItem,
   type NowView,
+  type RelatedLink,
   type SessionRow,
   type SettingsView,
+  sentValue,
   type ShippedItem,
   type ShippedView,
   TICKET_STATUSES,
   type TicketCard,
   type TicketStatusName,
   type TrackBoard,
+  WEB_CONFIG_KEYS,
+  type WebConfigKey,
 } from "./shared.js";
 import type { OwnerAction } from "./shared-actions.js";
 import type { HealthCheck } from "./shared-admin.js";
-import { githubParts } from "../github/refs.js";
 
 /** A track read from GitHub is reused this long, so a page left open does not use up the GraphQL limit. */
 export const TRACK_TTL_MS = 60_000;
@@ -57,8 +65,16 @@ export interface WebViewDeps {
   readonly escalations?: () => Promise<readonly Escalation[]>;
   /** Sessions the stall watchdog marked as a health issue (clerk.json watchdog entries with `health`). */
   readonly stalls?: () => Promise<readonly StallEntry[]>;
+  /** Ready tickets the runner holds behind a stalled worker's ticket (runner-waits.json), only those whose stall still stands in clerk.json. */
+  readonly waits?: () => Promise<readonly RunnerWait[]>;
   /** Tickets the clerk holds for the owner's merge approval (clerk.json heldForMerge), lowercased ref to the PR it recorded, if any. */
   readonly mergeHolds?: () => Promise<ReadonlyMap<string, string | undefined>>;
+  /** Each ticket's open PR as clerk.json last recorded it: lowercased ticket ref to PR ref. */
+  readonly openPulls?: () => Promise<ReadonlyMap<string, string>>;
+  /** Each ticket's failed CI run on its PR's current head (ci-runs.json matched against clerk.json): lowercased ticket ref to its GitHub Actions run URL. */
+  readonly ciRuns?: () => Promise<ReadonlyMap<string, string>>;
+  /** A stuck PR's title, change request and the AI reviewer's open findings, read from GitHub when the page is built. */
+  readonly reviewDetail?: (pr: ChangeRef) => Promise<ReviewDetail>;
 }
 
 interface Kept<T> {
@@ -70,17 +86,23 @@ interface Kept<T> {
 export class WebViews {
   private readonly boards = new Map<string, Kept<TrackBoard>>();
   private health: Kept<readonly HealthCheck[]> | undefined;
+  /** One read per PR, in flight or done; a success is kept for TRACK_TTL_MS, a rejection is dropped at once. */
+  private readonly reviews: ReviewCache;
 
-  constructor(private readonly deps: WebViewDeps) {}
+  constructor(private readonly deps: WebViewDeps) {
+    this.reviews = new ReviewCache(deps.clock);
+  }
 
   async now(options: { refresh?: boolean } = {}): Promise<NowView> {
     const entries = await this.deps.registry.list();
-    const [boards, sessions, health, decisions, holdsRead] = await Promise.all([
+    const [boards, sessions, health, decisions, holdsRead, pulls, runs] = await Promise.all([
       Promise.all(entries.map((entry) => this.board(entry, options.refresh === true))),
-      this.sessionRows(),
+      this.listSessions(),
       this.checks(options.refresh === true).then((checks) => checks.map(({ name, status, detail }): HealthItem => ({ name, status, detail }))),
       this.deps.store.list(),
       this.mergeHolds(),
+      this.relatedPulls(entries),
+      this.ciRunLinks(),
     ]);
     const holds = holdsRead.map;
     const open = decisions.filter((d) => d.status === "open");
@@ -88,29 +110,35 @@ export class WebViews {
     for (const d of decisions) {
       if (d.status === "answered" && d.acted === undefined && isClerkMergeQuestion(d) && (await this.deps.settled(d))) answered.push(d);
     }
-    const managers = await Promise.all(
-      entries.map((entry) =>
-        this.managerCheck(entry, sessions.rows).catch(
+    // Each manager check with the track it is about, so its Needs-you item links to that track.
+    const managerChecks = await Promise.all(
+      entries.map(async (entry) => ({
+        entry,
+        check: await this.managerCheck(entry, sessions.rows).catch(
           (error: unknown): HealthItem => ({ name: `manager ${formatTicketRef(entry.ref)}`, status: "warn", detail: `its events could not be read: ${(error as Error).message}` }),
         ),
-      ),
+      })),
     );
+    const managers = managerChecks.map(({ check }) => check);
     const allHealth = [...health, ...managers];
-    // Each held ticket that waits for the owner's merge approval, with its link; worked out once for the item and the card.
-    const waits = new Map<string, string>();
+    // Each held ticket that waits for the owner's merge approval, with its link and the merge question it opens, by lowercase ref; worked out once for the item and the card.
+    const waits = new Map<string, MergeWait>();
     for (const board of boards) {
       for (const t of board.columns.held) {
         // The owner answered; the clerk has yet to act on it.
         if (answered.some((d) => d.posted.ticket?.toLowerCase() === t.ref.toLowerCase())) continue;
-        const link = mergeWait(t, holds, decisions);
-        if (link !== undefined) waits.set(t.ref.toLowerCase(), link);
+        const wait = mergeWait(t, holds, decisions);
+        if (wait !== undefined) waits.set(t.ref.toLowerCase(), wait);
       }
     }
     const now = this.deps.clock.now();
+    const tracks = boards.map((board) => withRelated(withHeldReasons(withActivity(board, sessions.rows), waits, decisions), sessions.rows, pulls, runs));
 
     const needsYou: NeedItem[] = [];
-    for (const d of open) needsYou.push({ kind: "decision", text: `Decision: ${d.posted.question}`, link: "/decisions" });
-    for (const item of await this.stillStuck(sessions.rows)) needsYou.push(item);
+    for (const d of open) {
+      needsYou.push({ kind: "decision", text: `Decision: ${d.posted.question}`, link: "/decisions", related: [...ticketNeedRelated(d.posted.track, d.posted.ticket, sessions.rows, pulls, runs, d.posted.pr), decisionLink(d.posted.id)] });
+    }
+    for (const item of await this.stillStuck(sessions.rows, pulls, runs, boards, options.refresh === true)) needsYou.push(item);
     // One short line per stalled session, with no screen text; it replaces the `stalls` check's item.
     // When the stalled sessions cannot be read, the check's own item stays, so the warning is not lost.
     const stalls = await (this.deps.stalls?.() ?? Promise.resolve([])).then(
@@ -120,32 +148,46 @@ export class WebViews {
     for (const e of stalls ?? []) {
       const row = sessions.rows.find((r) => r.name === e.session);
       if (row === undefined) continue;
-      needsYou.push({ kind: "session", text: stallLine(e, now), actions: sessionActions(row, ["peek", "open-terminal"]) });
+      needsYou.push({ kind: "session", text: stallLine(e, now), actions: sessionActions(row, ["peek", "open-terminal"]), related: sessionNeedRelated(row, sessions.rows, pulls) });
+    }
+    // A ready ticket the runner holds behind a ticket whose worker has stalled; none when the waits cannot be read.
+    const runnerWaits = await (this.deps.waits?.() ?? Promise.resolve([])).catch((): readonly RunnerWait[] => []);
+    for (const w of runnerWaits) {
+      const row = sessions.rows.find((r) => r.name.toLowerCase() === w.session.toLowerCase());
+      const minutes = Math.max(0, Math.floor((now - w.since) / 60_000));
+      const pull = w.pull !== undefined ? ` (PR ${w.pull})` : "";
+      needsYou.push({
+        kind: "ticket",
+        text: `${w.ticket} waits on ${w.other}${pull}, whose worker has stalled ${minutes} min`,
+        ...(row !== undefined ? { actions: sessionActions(row, ["peek", "open-terminal"]) } : {}),
+        related: ticketNeedRelated(w.track, w.ticket, sessions.rows, pulls, runs),
+      });
     }
     for (const s of sessions.rows) {
       // The triage waiting, quiet or stalled; a manager's shows through its health check below.
       if (s.role !== "triage" || s.activity === undefined || !OWNER_NOW.has(s.activity.state)) continue;
-      needsYou.push({ kind: "session", text: `${s.name} is ${activityText(s.activity, now)}. ${s.activity.state === "stalled" ? STALLED_TEXT : "Answer it."}`, actions: sessionActions(s, ["open-terminal", "peek", "send"]) });
+      needsYou.push({ kind: "session", text: `${s.name} is ${activityText(s.activity, now)}. ${s.activity.state === "stalled" ? STALLED_TEXT : "Answer it."}`, actions: sessionActions(s, ["open-terminal", "peek", "send"]), related: sessionNeedRelated(s, sessions.rows, pulls) });
     }
     if (holdsRead.error !== undefined) {
-      needsYou.push({ kind: "health", text: `The clerk's record (clerk.json) could not be read: ${holdsRead.error}. Held tickets that wait for your merge approval do not show here until it can.` });
+      needsYou.push({ kind: "health", text: `The clerk's record (clerk.json) could not be read: ${holdsRead.error}. Held tickets that wait for your merge approval do not show here until it can.`, related: [] });
     }
-    for (const board of boards) {
-      if (board.error !== undefined) needsYou.push({ kind: "health", text: `${board.ref} could not be read: ${board.error}`, link: board.url });
+    for (const board of tracks) {
+      if (board.error !== undefined) needsYou.push({ kind: "health", text: `${board.ref} could not be read: ${board.error}`, link: board.url, related: [link("track", board.ref, board.url)] });
       for (const t of board.columns.held) {
-        const link = waits.get(t.ref.toLowerCase());
-        if (link === undefined) continue;
+        const wait = waits.get(t.ref.toLowerCase());
+        if (wait === undefined) continue;
         needsYou.push({
           kind: "held",
           text: `${t.ref} waits for your merge approval: ${t.title}`,
-          link,
+          link: wait.link,
           // Without the passkey switch an unsigned go-ahead counts; with it, only the signed answer on Decisions does.
           ...(board.requireSignature ? {} : { actions: [{ id: "approve-merge", label: "Approve merge", issue: t.ref }] }),
+          related: [...(t.related ?? []), ...(wait.decision !== undefined ? [decisionLink(wait.decision)] : [])],
         });
       }
       for (const status of TICKET_STATUSES) {
         for (const t of board.columns[status]) {
-          if (t.problem !== undefined) needsYou.push({ kind: "ticket", text: `${t.ref}: ${t.problem}`, link: t.url, actions: [{ id: "set-status", label: "Set status", issue: t.ref, status }] });
+          if (t.problem !== undefined) needsYou.push({ kind: "ticket", text: `${t.ref}: ${t.problem}`, link: t.url, actions: [{ id: "set-status", label: "Set status", issue: t.ref, status }], related: t.related ?? [] });
         }
       }
     }
@@ -154,24 +196,30 @@ export class WebViews {
         // Also the terminal's way in, should the page's terminal not be at hand.
         // Only when the clerk's question for this session waits in Decisions.
         const asked = open.some((d) => d.posted.trust?.session === s.name) ? "; Klyro's clerk asks in Decisions whether to trust it" : "";
-        needsYou.push({ kind: "session", text: `${s.name} waits for you to trust its folder${asked}`, command: s.attach, actions: sessionActions(s, ["open-terminal"]) });
+        needsYou.push({ kind: "session", text: `${s.name} waits for you to trust its folder${asked}`, command: s.attach, actions: sessionActions(s, ["open-terminal"]), related: sessionNeedRelated(s, sessions.rows, pulls) });
       }
     }
     // A setup check is fixed on the Health page; a manager's check names its own command.
+    // A failed setup check needs the owner here, and so does a GitHub budget that is
+    // not ok (running low, or its record unreadable); other warnings stay on the Health page.
     for (const h of health) {
-      // Each stalled session has its own item above, unless they could not be read.
-      if (h.name === "stalls" && stalls !== undefined) continue;
-      if (h.status !== "ok") needsYou.push({ kind: "health", text: `${h.name}: ${h.detail}`, link: "/health" });
+      if (h.name === "stalls") {
+        // Each stalled session has its own item above; the check stands in only when they could not be read.
+        if (stalls === undefined && h.status !== "ok") needsYou.push({ kind: "health", text: `${h.name}: ${h.detail}`, link: "/health", related: [] });
+        continue;
+      }
+      if (h.status === "fail" || (h.name === GITHUB_BUDGET_CHECK && h.status !== "ok")) needsYou.push({ kind: "health", text: `${h.name}: ${h.detail}`, link: "/health", related: [] });
     }
-    for (const h of managers) {
-      if (h.status !== "ok") needsYou.push({ kind: "health", text: `${h.name}: ${h.detail}`, ...(h.actions !== undefined ? { actions: h.actions } : {}) });
+    for (const { entry, check: h } of managerChecks) {
+      if (h.status === "ok") continue;
+      needsYou.push({ kind: "health", text: `${h.name}: ${h.detail}`, ...(h.actions !== undefined ? { actions: h.actions } : {}), related: managerNeedRelated(entry, sessions.rows) });
     }
 
     return {
       at: new Date(now).toISOString(),
       needsYou,
-      tracks: boards.map((board) => withHeldReasons(withActivity(board, sessions.rows), waits, decisions)),
-      sessions: sessions.rows,
+      tracks,
+      sessions: withSessionRelated(sessions.rows, pulls),
       ...(sessions.error !== undefined ? { sessionsError: sessions.error } : {}),
       health: allHealth,
     };
@@ -203,6 +251,11 @@ export class WebViews {
           ...(event.ticket !== undefined ? { ticket: event.ticket } : {}),
           ...(event.pr !== undefined ? { pr: event.pr } : {}),
           ...(title !== undefined ? { title } : {}),
+          related: [
+            link("track", formatTicketRef(entry.ref), ticketUrl(entry.ref)),
+            event.ticket !== undefined ? refLink("ticket", event.ticket, "Ticket") : { kind: "ticket", label: "Ticket", missing: "no ticket recorded" },
+            prLink(event.pr, "no PR recorded"),
+          ],
         });
       }
     }
@@ -220,17 +273,24 @@ export class WebViews {
 
   async settings(): Promise<SettingsView> {
     const [config, entries, log] = await Promise.all([this.deps.config(), this.deps.registry.list(), this.deps.settings.recent()]);
+    // A role's runtime id is in its choices only: the Roles page's runtime picker (klyro-sh/klyro#384) shows and changes it.
+    const runtimeOf = configRuntimeOf(config);
+    const choices = (role: "manager" | "worker" | "triage") => runtimeChoices(sessionRoleRuntime(config, role), runtimeOf);
+    const { runtime: _manager, ...manager } = { ...config.sessions.manager, choices: choices("manager") };
+    const { runtime: _worker, ...worker } = { ...config.sessions.worker, choices: choices("worker") };
+    const { runtime: _triage, ...triage } = { ...config.sessions.triage, choices: choices("triage") };
     return {
       settings: {
         maxWorkingSessions: config.maxWorkingSessions,
         timeZone: config.timeZone,
         awayHours: config.awayHours,
-        manager: config.sessions.manager,
-        worker: config.sessions.worker,
-        triage: config.sessions.triage,
+        manager,
+        worker,
+        triage,
       },
       tracks: entries.map((entry) => ({ ref: formatTicketRef(entry.ref), switches: entry.switches })),
       log,
+      defaults: { config: configDefaults(), switches: DEFAULT_SWITCHES },
     };
   }
 
@@ -251,6 +311,17 @@ export class WebViews {
   }
 
   async sessionRows(): Promise<{ rows: SessionRow[]; error?: string }> {
+    const [listed, pulls] = await Promise.all([
+      this.listSessions(),
+      this.deps.registry
+        .list()
+        .then((entries) => this.relatedPulls(entries))
+        .catch(() => new Map<string, string>()),
+    ]);
+    return { ...listed, rows: withSessionRelated(listed.rows, pulls) };
+  }
+
+  private async listSessions(): Promise<{ rows: SessionRow[]; error?: string }> {
     try {
       const views = await (await this.deps.sessions()).list();
       return {
@@ -280,15 +351,40 @@ export class WebViews {
    * waiting in review with no approval on its head (`review-stuck`) links to
    * the PR the same way, through `reviewStuckPull`. Each
    * failing run writes them again, so their age shows a clerk that stopped.
+   * Each item names the ticket and PR by title; a review-stuck one also says
+   * who holds the change request and what is open, read from GitHub now.
    */
-  private async stillStuck(rows: readonly SessionRow[]): Promise<NeedItem[]> {
+  private async stillStuck(rows: readonly SessionRow[], pulls: ReadonlyMap<string, string>, runs: ReadonlyMap<string, string>, boards: readonly TrackBoard[], refresh: boolean): Promise<NeedItem[]> {
     const now = this.deps.clock.now();
     const raised = await (this.deps.escalations?.() ?? Promise.resolve([])).catch((): readonly Escalation[] => []);
-    const items: NeedItem[] = [];
+    const titles = new Map<string, string>();
+    for (const board of boards) {
+      for (const status of TICKET_STATUSES) for (const t of board.columns[status]) titles.set(t.ref.toLowerCase(), t.title);
+    }
+    // A clerk item may wait on a GitHub read: start them all, then keep the escalations' order.
+    const items: Array<NeedItem | Promise<NeedItem>> = [];
     for (const e of raised) {
+      if (e.session === CLERK_SESSION && e.state === FINDING_ACTION_FAILED) {
+        // An accept of a held finding the clerk could not finish: its text says what to do.
+        const pull = findingStuckPull(e.text);
+        const link = pull === undefined ? undefined : changeUrl(pull);
+        items.push({
+          kind: "ticket",
+          text: `${e.text} (raised ${duration(now - e.at)} ago).`,
+          ...(link !== undefined ? { link } : {}),
+          related: ticketNeedRelated(e.track, e.ticket, rows, pulls, runs, pull === undefined ? undefined : formatChangeRef(pull)),
+        });
+        continue;
+      }
       if (e.session === CLERK_SESSION) {
         const stuck = e.state === "review-stuck";
         const pull = stuck ? reviewStuckPull(e.text) : failedQuestionPull(e.text);
+        const ticket = ticketOf(e.ticket);
+        // A failed question's reason comes from its own field; an entry an older clerk wrote has none and keeps its text.
+        if (pull !== undefined && ticket !== undefined && (stuck || e.reason !== undefined)) {
+          items.push(this.clerkItem(e, stuck, pull, ticket, { titles, rows, pulls, runs, refresh }));
+          continue;
+        }
         const link = pull === undefined ? undefined : changeUrl(pull);
         items.push({
           kind: "ticket",
@@ -296,6 +392,7 @@ export class WebViews {
             ? `${e.text} (raised ${duration(now - e.at)} ago). Read the PR's review, then tell the track's manager what the worker should do.`
             : `${e.text} (raised ${duration(now - e.at)} ago). Klyro asks again on each clerk run; tell the track's manager if it keeps failing.`,
           ...(link !== undefined ? { link } : {}),
+          related: ticketNeedRelated(e.track, e.ticket, rows, pulls, runs, pull === undefined ? undefined : formatChangeRef(pull)),
         });
         continue;
       }
@@ -303,13 +400,56 @@ export class WebViews {
       if (row?.activity === undefined || row.activity.state !== e.state || row.activity.since !== new Date(e.since).toISOString()) continue;
       // The stall watchdog's fixed text already says what to do.
       if (e.kind === "stall") {
-        items.push({ kind: "session", text: e.text, actions: sessionActions(row, ["peek", "open-terminal"]) });
+        items.push({ kind: "session", text: e.text, actions: sessionActions(row, ["peek", "open-terminal"]), related: sessionNeedRelated(row, rows, pulls) });
         continue;
       }
       const next = ESCALATION_ACTION[e.state] ?? ESCALATION_ACTION.quiet;
-      items.push({ kind: "session", text: `${e.text}. ${next?.text ?? ""}`, actions: sessionActions(row, next?.actions ?? ["open-terminal"]) });
+      items.push({ kind: "session", text: `${e.text}. ${next?.text ?? ""}`, actions: sessionActions(row, next?.actions ?? ["open-terminal"]), related: sessionNeedRelated(row, rows, pulls) });
     }
-    return items;
+    return Promise.all(items);
+  }
+
+  /** The Needs-you item for the clerk's failed merge question or review-stuck PR, once both its refs parse. */
+  private async clerkItem(
+    e: Escalation,
+    stuck: boolean,
+    pull: ChangeRef,
+    ticket: TicketRef,
+    page: { readonly titles: ReadonlyMap<string, string>; readonly rows: readonly SessionRow[]; readonly pulls: ReadonlyMap<string, string>; readonly runs: ReadonlyMap<string, string>; readonly refresh: boolean },
+  ): Promise<NeedItem> {
+    const { titles, rows, pulls, runs, refresh } = page;
+    const ref = formatTicketRef(ticket).toLowerCase();
+    const title = titles.get(ref);
+    const lead = title !== undefined && title !== "" ? `${shown(title)} (${shortRef(formatTicketRef(ticket))})` : shortRef(formatTicketRef(ticket));
+    const shortPr = shortRef(formatChangeRef(pull));
+    const ago = `raised ${duration(this.deps.clock.now() - e.at)} ago`;
+    const worker = rows.find((r) => r.role === "worker" && r.ref.toLowerCase() === ref && r.state !== "exited" && r.state !== "gone");
+    const extra = {
+      link: changeUrl(pull),
+      ...(worker !== undefined ? { actions: sessionActions(worker, ["open-terminal", "peek"]) } : {}),
+      related: ticketNeedRelated(e.track, e.ticket, rows, pulls, runs, formatChangeRef(pull)),
+    };
+    // Every form shares the header's start and the PR ref; `after` is the age, with the PR's title first once it was read.
+    const item = (reason: readonly string[], after = `, ${ago}.`): NeedItem => ({ ...laidOut(`${lead}: PR `, shortPr, after, reason), ...extra });
+    if (!stuck) {
+      // The reason is the clerk's `errorReason`, already escaped and cut, shown as it stored it.
+      const reason = [
+        `The merge question for ${formatTicketRef(ticket)} could not be posted to the inbox (${e.reason ?? ""}).`,
+        "Klyro asks again on each clerk run; tell the track's manager if it keeps failing.",
+      ];
+      return item(reason);
+    }
+    const last = worker !== undefined ? "Open the PR to accept a finding, or the worker's terminal to tell it what to change." : "Open the PR to accept a finding, or tell the track's manager what the worker should do.";
+    const read = this.deps.reviewDetail;
+    if (read === undefined) return item(["The PR's review could not be read (no GitHub reader).", last]);
+    let detail: ReviewDetail;
+    try {
+      detail = await this.reviews.get(pull, read, refresh);
+    } catch (error) {
+      return item([`The PR's review could not be read (${cut(safeText(errorReason(error)), 300)}).`, last]);
+    }
+    const prTitle = detail.title !== "" ? ` "${shown(detail.title)}"` : "";
+    return item([...reviewSentences(detail), last], `${prTitle}, ${ago}.`);
   }
 
   /**
@@ -323,6 +463,30 @@ export class WebViews {
     } catch (error) {
       return { map: new Map(), error: error instanceof Error ? error.message : String(error) };
     }
+  }
+
+  /**
+   * Each ticket's PR, keyed by lowercased ticket ref: the last `merged` event
+   * in its track's log, then the open PR clerk.json recorded, which wins. A
+   * failed read adds nothing; this never throws.
+   */
+  private async relatedPulls(entries: readonly TrackEntry[]): Promise<Map<string, string>> {
+    const pulls = new Map<string, string>();
+    // Read in parallel; the logs are applied in registry order, so a later track's event still wins.
+    const logs = await Promise.all(entries.map((entry) => this.deps.events.read(entry.ref).catch(() => [])));
+    for (const events of logs) {
+      for (const event of events) {
+        if (event.type === "merged" && event.ticket !== undefined && event.pr !== undefined) pulls.set(event.ticket.toLowerCase(), event.pr);
+      }
+    }
+    const open = await (this.deps.openPulls?.() ?? Promise.resolve(new Map<string, string>())).catch(() => new Map<string, string>());
+    for (const [ticket, pr] of open) pulls.set(ticket.toLowerCase(), pr);
+    return pulls;
+  }
+
+  /** Each ticket's CI run link from `ciRuns`; a failed read adds nothing, so this never throws. */
+  private async ciRunLinks(): Promise<ReadonlyMap<string, string>> {
+    return (this.deps.ciRuns?.() ?? Promise.resolve(new Map<string, string>())).catch(() => new Map<string, string>());
   }
 
   /** The setup checks, kept for HEALTH_TTL_MS unless `refresh`; the Now and Health views share them. */
@@ -364,6 +528,95 @@ export class WebViews {
   }
 }
 
+/** The most open findings an item names. */
+const FINDINGS_SHOWN = 5;
+
+/** The ticket the clerk recorded on its escalation, or undefined when it recorded none or it does not parse. */
+function ticketOf(ticket: string | undefined): TicketRef | undefined {
+  if (ticket === undefined) return undefined;
+  try {
+    return parseTicketRef(ticket);
+  } catch {
+    return undefined;
+  }
+}
+
+/** A ref without its owner: `klyro-sh/klyro#221` reads `klyro#221`. */
+function shortRef(ref: string): string {
+  return ref.slice(ref.indexOf("/") + 1);
+}
+
+/** A clerk item laid out: the header around the short PR ref, then the reason; `text` is the same words on one line. */
+function laidOut(before: string, ref: string, after: string, reason: readonly string[]): Pick<NeedItem, "kind" | "text" | "parts"> {
+  return { kind: "ticket", text: [`${before}${ref}${after}`, ...reason].join(" "), parts: { before, ref, after, reason } };
+}
+
+/** What a stuck PR's review says: who requests changes, what is open, and how many rounds. Every GitHub text is escaped and cut. */
+function reviewSentences(detail: ReviewDetail): string[] {
+  const out: string[] = [];
+  const r = detail.requester;
+  if (r === undefined) {
+    const decision = detail.reviewDecision === null ? "none" : shown(detail.reviewDecision.toLowerCase().replace(/_/g, " "));
+    out.push(`No review requests changes; GitHub's review decision is ${decision}.`);
+  } else {
+    const login = loginOf(r.login);
+    const who = r.bot ? (detail.panelFound ? `AI review (${login})` : `${login} (bot)`) : login;
+    const since = r.commit === null ? "on an older head" : `since ${shown(r.commit.slice(0, 7))}${r.commit !== detail.headSha ? " (older head)" : ""}`;
+    out.push(`${who} requests changes ${since}.`);
+  }
+  const findings = detail.findings;
+  if (findings === undefined) {
+    out.push(`${detail.openThreads} open review thread${detail.openThreads === 1 ? "" : "s"}, see the PR.`);
+  } else if (findings.length === 0) {
+    out.push("The last review panel lists no open finding.");
+  } else {
+    for (const f of findings.slice(0, FINDINGS_SHOWN)) {
+      const where = `${shown(f.file)}${f.line !== undefined ? `:${f.line}` : ""}`;
+      out.push(`Open finding ${shown(f.id)} (${severityOf(f.severity)}${f.contested ? ", contested and upheld" : ""}): ${shown(f.title)}, ${where}.`);
+    }
+    if (findings.length > FINDINGS_SHOWN) out.push(`And ${findings.length - FINDINGS_SHOWN} more open findings.`);
+  }
+  if (detail.panelFound) out.push(detail.rounds === 1 ? "1 review round." : `${detail.rounds} review rounds.`);
+  return out;
+}
+
+/**
+ * The review reads of stuck PRs, one per PR: concurrent views share a read in
+ * flight, a success is kept for TRACK_TTL_MS unless `refresh`, a rejection is
+ * dropped at once, and a read past its TTL is dropped when another starts.
+ */
+export class ReviewCache {
+  private readonly kept = new Map<string, Kept<Promise<ReviewDetail>>>();
+
+  constructor(private readonly clock: Clock) {}
+
+  /** How many reads are kept, in flight or done. */
+  get size(): number {
+    return this.kept.size;
+  }
+
+  get(pull: ChangeRef, read: (pr: ChangeRef) => Promise<ReviewDetail>, refresh = false): Promise<ReviewDetail> {
+    const key = formatChangeRef(pull).toLowerCase();
+    const now = this.clock.now();
+    const kept = this.kept.get(key);
+    if (!refresh && kept !== undefined && now - kept.at < TRACK_TTL_MS) return kept.value;
+    // Drop reads past their TTL, so PRs that stopped being stuck do not stay for the server's lifetime.
+    for (const [other, entry] of this.kept) if (now - entry.at >= TRACK_TTL_MS) this.kept.delete(other);
+    const value = read(pull);
+    const entry = { at: now, value };
+    this.kept.set(key, entry);
+    value.then(
+      () => {
+        if (this.kept.get(key) === entry) this.kept.set(key, { at: this.clock.now(), value });
+      },
+      () => {
+        if (this.kept.get(key) === entry) this.kept.delete(key);
+      },
+    );
+    return value;
+  }
+}
+
 /** Activity states of a manager or the triage that only the owner can clear. */
 const OWNER_NOW: ReadonlySet<string> = new Set(["waiting-permission", "waiting-input", "quiet", "stalled"]);
 
@@ -398,15 +651,226 @@ function sessionActions(row: Pick<SessionRow, "name" | "role">, ids: readonly Se
 function withActivity(board: TrackBoard, rows: readonly SessionRow[]): TrackBoard {
   const decorate = (status: TicketStatusName) =>
     board.columns[status].map((card): TicketCard => {
-      const row = rows.find((r) => r.role === "worker" && r.ref.toLowerCase() === card.ref.toLowerCase() && r.state !== "exited" && r.state !== "gone");
+      const row = liveWorker(card.ref, rows);
       if (row?.activity !== undefined) return { ...card, activity: row.activity };
       return status === "working" ? { ...card, activity: { state: "no-worker" } } : card;
     });
   return { ...board, columns: { ...board.columns, working: decorate("working"), review: decorate("review") } };
 }
 
+/**
+ * The href itself when the browser may open it: a Klyro route (one leading
+ * `/`, not `//` or `/\`, which leave the site) or an https URL. Undefined otherwise.
+ */
+export function safeHref(href: string): string | undefined {
+  if (href.startsWith("/")) return href[1] !== "/" && href[1] !== "\\" ? href : undefined;
+  try {
+    return new URL(href).protocol === "https:" ? href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether a session row is still running: not exited and not gone. */
+function isLive(row: SessionRow): boolean {
+  return row.state !== "exited" && row.state !== "gone";
+}
+
+/** The link to a session's row on the Sessions page, its name encoded so it cannot change the route. */
+function sessionLink(kind: "worker-session" | "manager-session", row: SessionRow): RelatedLink {
+  return link(kind, row.name, `/sessions?session=${encodeURIComponent(row.name)}`);
+}
+
+/** A link entry whose href passed `safeHref`, or the reason it was dropped. */
+function link(kind: RelatedLink["kind"], label: string, href: string): RelatedLink {
+  const safe = safeHref(href);
+  return safe !== undefined ? { kind, label, href: safe } : { kind, label, missing: "link is not https" };
+}
+
+/** A PR entry for a recorded PR ref when it parses; "not a PR ref" when it does not, or `missing` when none is recorded. */
+function prLink(pr: string | undefined, missing: string): RelatedLink {
+  if (pr !== undefined) {
+    try {
+      const ref = parseChangeRef(pr);
+      return link("change", formatChangeRef(ref), changeUrl(ref));
+    } catch {
+      // A ref that does not parse never becomes a link.
+      return { kind: "change", label: "PR", missing: "not a PR ref" };
+    }
+  }
+  return { kind: "change", label: "PR", missing };
+}
+
+/** A ticket's PR entry: the recorded PR when its ref parses, or why there is none. */
+function pullLink(ticket: string, pulls: ReadonlyMap<string, string>, missing: string): RelatedLink {
+  return prLink(pulls.get(ticket.toLowerCase()), missing);
+}
+
+/** A card's PR entry; before review a missing PR is expected. */
+function changeLink(card: TicketCard, status: TicketStatusName, pulls: ReadonlyMap<string, string>): RelatedLink {
+  const early = status === "new" || status === "ready" || status === "working";
+  return pullLink(card.ref, pulls, early ? "no PR yet" : "no PR known to Klyro");
+}
+
+/** A track or ticket entry for a ref read from a session record, or why it is not a link. */
+function refLink(kind: "track" | "ticket", text: string, fallback: string): RelatedLink {
+  try {
+    const ref = parseTicketRef(text);
+    return link(kind, formatTicketRef(ref), ticketUrl(ref));
+  } catch {
+    return { kind, label: fallback, missing: "not a ticket ref" };
+  }
+}
+
+/** A decision's place on the Decisions page, the id encoded so it cannot change the route. */
+function decisionHref(id: string): string {
+  return `/decisions?id=${encodeURIComponent(id)}`;
+}
+
+/** A decision entry: its place on the Decisions page, the id encoded so it cannot change the route. */
+export function decisionLink(id: string): RelatedLink {
+  return link("decision", id, decisionHref(id));
+}
+
+/** A decision's links: its track, ticket and PR, or why each is missing; built from the decision alone. */
+export function decisionRelated(posted: { readonly track: string; readonly ticket?: string | undefined; readonly pr?: string | undefined }): RelatedLink[] {
+  return [
+    refLink("track", posted.track, "Track"),
+    posted.ticket !== undefined ? refLink("ticket", posted.ticket, "Ticket") : { kind: "ticket", label: "Ticket", missing: "no ticket named" },
+    prLink(posted.pr, "no PR named"),
+  ];
+}
+
+/** Decision views as GET /decisions serves them, on the localhost page and over Tailscale: each with its links. */
+export function withDecisionRelated<T extends { readonly decision: { readonly posted: Parameters<typeof decisionRelated>[0] } }>(views: readonly T[]): (T & { readonly related: RelatedLink[] })[] {
+  return views.map((v) => ({ ...v, related: decisionRelated(v.decision.posted) }));
+}
+
+/** A finding entry: its row on the Improve page, the id encoded so it cannot change the route. */
+export function findingLink(id: string): RelatedLink {
+  return link("finding", id, `/improve?finding=${encodeURIComponent(id)}`);
+}
+
+/** A finding's links: its row, and an unfinished promotion's track and issue, or why each is missing; built from the finding alone. */
+export function findingRelated(id: string, promotion: { readonly track: string; readonly issue?: string | undefined } | undefined): RelatedLink[] {
+  if (promotion === undefined) return [findingLink(id), { kind: "ticket", label: "Ticket", missing: "not promoted" }];
+  return [
+    findingLink(id),
+    refLink("track", promotion.track, "Track"),
+    promotion.issue !== undefined ? refLink("ticket", promotion.issue, "Ticket") : { kind: "ticket", label: "Ticket", missing: "promoted; no issue made yet" },
+  ];
+}
+
+/** The track ref in canonical lowercase form, or undefined when it does not parse. */
+function trackKey(track: string): string | undefined {
+  try {
+    return formatTicketRef(parseTicketRef(track)).toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+/** A session's related links: a worker's track, ticket, manager session and PR; a manager's track; none for other roles. */
+function sessionRelated(row: SessionRow, rows: readonly SessionRow[], pulls: ReadonlyMap<string, string>): RelatedLink[] {
+  if (row.role === "manager") return [refLink("track", row.ref, "Track")];
+  if (row.role !== "worker") return [];
+  return [
+    row.track === undefined ? { kind: "track", label: "Track", missing: "no track recorded" } : refLink("track", row.track, "Track"),
+    refLink("ticket", row.ref, "Ticket"),
+    managerLink(row.track === undefined ? undefined : trackKey(row.track), rows),
+    pullLink(row.ref, pulls, "no PR known to Klyro"),
+  ];
+}
+
+/** The live worker session of a ticket, matched ignoring case, or undefined. */
+function liveWorker(ref: string, rows: readonly SessionRow[]): SessionRow | undefined {
+  return rows.find((r) => r.role === "worker" && r.ref.toLowerCase() === ref.toLowerCase() && isLive(r));
+}
+
+/** The manager-session entry of a track (its lowercase key): its live manager's session, or why there is none. */
+function managerLink(key: string | undefined, rows: readonly SessionRow[]): RelatedLink {
+  const row = key === undefined ? undefined : rows.find((r) => r.role === "manager" && isLive(r) && trackKey(r.ref) === key);
+  return row !== undefined
+    ? sessionLink("manager-session", row)
+    : { kind: "manager-session", label: "Manager session", missing: "no manager running" };
+}
+
+/** The worker-session entry of a ticket: its live worker's session, or why there is none. */
+function workerLink(ref: string, rows: readonly SessionRow[]): RelatedLink {
+  const row = liveWorker(ref, rows);
+  return row !== undefined
+    ? sessionLink("worker-session", row)
+    : { kind: "worker-session", label: "Worker session", missing: "no worker running" };
+}
+
+/** A ticket's failed CI run on its PR's current head: one entry when `runs` holds a URL for it, none otherwise; anything but a CI run page on the ticket's code host (checked by its ref codec; the PR may be in another repository) is never an href. */
+function ciRunEntry(ticket: string, runs: ReadonlyMap<string, string>): RelatedLink[] {
+  const value = runs.get(ticket.toLowerCase());
+  if (value === undefined) return [];
+  let href: string | undefined;
+  try {
+    href = ticketHostRunUrl(parseTicketRef(ticket), value);
+  } catch {
+    href = undefined;
+  }
+  return [href !== undefined ? link("ci-run", "CI run", href) : { kind: "ci-run", label: "CI run", missing: "not a GitHub Actions run" }];
+}
+
+/** A Needs-you item's links for a ticket: its track, issue, worker session, PR and failed CI run; only the track when it names no ticket. */
+function ticketNeedRelated(track: string, ticket: string | undefined, rows: readonly SessionRow[], pulls: ReadonlyMap<string, string>, runs: ReadonlyMap<string, string>, pr?: string): RelatedLink[] {
+  if (ticket === undefined) return [refLink("track", track, "Track")];
+  return [
+    refLink("track", track, "Track"),
+    refLink("ticket", ticket, "Ticket"),
+    workerLink(ticket, rows),
+    pr !== undefined ? prLink(pr, "no PR known to Klyro") : pullLink(ticket, pulls, "no PR known to Klyro"),
+    ...ciRunEntry(ticket, runs),
+  ];
+}
+
+/** A Needs-you item's links for a session: the session itself, then its own related links; none for the triage. */
+function sessionNeedRelated(row: SessionRow, rows: readonly SessionRow[], pulls: ReadonlyMap<string, string>): RelatedLink[] {
+  if (row.role !== "worker" && row.role !== "manager") return [];
+  const kind = row.role === "worker" ? "worker-session" : "manager-session";
+  return [sessionLink(kind, row), ...sessionRelated(row, rows, pulls)];
+}
+
+/** A manager check's links: the track and its live manager session. */
+function managerNeedRelated(entry: TrackEntry, rows: readonly SessionRow[]): RelatedLink[] {
+  return [link("track", formatTicketRef(entry.ref), ticketUrl(entry.ref)), managerLink(formatTicketRef(entry.ref).toLowerCase(), rows)];
+}
+
+/** Puts each session row's related links on it, in new row objects. */
+function withSessionRelated(rows: readonly SessionRow[], pulls: ReadonlyMap<string, string>): SessionRow[] {
+  return rows.map((row) => ({ ...row, related: sessionRelated(row, rows, pulls) }));
+}
+
+/** Puts each card's related links on it, in new board objects: its track, its issue, its worker session, its PR and its failed CI run. */
+function withRelated(board: TrackBoard, rows: readonly SessionRow[], pulls: ReadonlyMap<string, string>, runs: ReadonlyMap<string, string>): TrackBoard {
+  const columns: Record<TicketStatusName, readonly TicketCard[]> = { ...board.columns };
+  for (const status of TICKET_STATUSES) {
+    columns[status] = board.columns[status].map((card): TicketCard => {
+      const related: RelatedLink[] = [
+        link("track", board.ref, board.url),
+        link("ticket", card.ref, card.url),
+        workerLink(card.ref, rows),
+        changeLink(card, status, pulls),
+        ...ciRunEntry(card.ref, runs),
+      ];
+      return { ...card, related };
+    });
+  }
+  return { ...board, columns };
+}
+
 /** The most of an owner's note a held reason shows. */
 const NOTE_MAX = 200;
+
+/** Where a held ticket's wait links, and the merge question that link opens, when it opens one. */
+interface MergeWait {
+  readonly link: string;
+  readonly decision?: string;
+}
 
 /**
  * Where a held ticket waits for the owner's merge approval, or undefined when
@@ -414,9 +878,10 @@ const NOTE_MAX = 200;
  * ticket wait: any session can post a decision that looks like the clerk's
  * merge question. Only a question about the PR the clerk recorded for this
  * hold can name the link; the newest one does, unless the owner answered it
- * "hold". With none open, the link is that PR.
+ * "hold". With none open, the link is that PR. When the link opens a merge
+ * question, `decision` names that question's id.
  */
-function mergeWait(t: TicketCard, holds: ReadonlyMap<string, string | undefined>, decisions: readonly Decision[]): string | undefined {
+function mergeWait(t: TicketCard, holds: ReadonlyMap<string, string | undefined>, decisions: readonly Decision[]): MergeWait | undefined {
   const key = t.ref.toLowerCase();
   if (!holds.has(key)) return undefined;
   const pr = holds.get(key);
@@ -428,19 +893,19 @@ function mergeWait(t: TicketCard, holds: ReadonlyMap<string, string | undefined>
     if (newest === undefined || d.postedAt > newest.postedAt || (d.postedAt === newest.postedAt && d.posted.id > newest.posted.id)) newest = d;
   }
   if (newest !== undefined) {
-    if (newest.status === "open" || (newest.status === "answered" && newest.acted === undefined)) return `/decisions?id=${encodeURIComponent(newest.posted.id)}`;
+    if (newest.status === "open" || (newest.status === "answered" && newest.acted === undefined)) return { link: decisionHref(newest.posted.id), decision: newest.posted.id };
     if (newest.status === "answered" && newest.acted !== undefined && newest.acted.chosen !== "merge") return undefined;
   }
-  if (pr === undefined) return t.url;
+  if (pr === undefined) return { link: t.url };
   try {
-    return changeUrl(parseChangeRef(pr));
+    return { link: changeUrl(parseChangeRef(pr)) };
   } catch {
-    return t.url;
+    return { link: t.url };
   }
 }
 
 /** Why a held ticket is held, when Klyro knows: the clerk waits on the owner's merge approval, or the owner's last answer about it. */
-function heldReason(t: TicketCard, waits: ReadonlyMap<string, string>, decisions: readonly Decision[]): string | undefined {
+function heldReason(t: TicketCard, waits: ReadonlyMap<string, MergeWait>, decisions: readonly Decision[]): string | undefined {
   const key = t.ref.toLowerCase();
   // A ticket whose merge answer the clerk acts on next run is not in `waits`: the answer below is the reason.
   if (waits.has(key)) return "waits for your merge approval";
@@ -457,7 +922,7 @@ function heldReason(t: TicketCard, waits: ReadonlyMap<string, string>, decisions
 }
 
 /** Puts the held reason on each held card, in new board objects: the kept boards stay as read. */
-function withHeldReasons(board: TrackBoard, waits: ReadonlyMap<string, string>, decisions: readonly Decision[]): TrackBoard {
+function withHeldReasons(board: TrackBoard, waits: ReadonlyMap<string, MergeWait>, decisions: readonly Decision[]): TrackBoard {
   const held = board.columns.held.map((card): TicketCard => {
     const reason = heldReason(card, waits, decisions);
     return reason !== undefined ? { ...card, heldReason: reason } : card;
@@ -497,11 +962,10 @@ function emptyColumns(): Record<TicketStatusName, TicketCard[]> {
 }
 
 function emptyBoard(entry: TrackEntry, error: string): TrackBoard {
-  const ref: IssueRef = githubParts(entry.ref);
   return {
-    ref: formatIssueRef(ref),
+    ref: formatTicketRef(entry.ref),
     title: "",
-    url: ticketUrl(toTicketRef(ref)),
+    url: ticketUrl(entry.ref),
     paused: entry.switches.paused,
     requireSignature: entry.switches.requireSignature,
     fresh: false,
@@ -514,4 +978,13 @@ function emptyBoard(entry: TrackEntry, error: string): TrackBoard {
 function trackOf(record: { readonly role: string; readonly ref: string; readonly track?: string | undefined }): { track?: string } {
   const track = record.role === "manager" ? record.ref : record.track;
   return track !== undefined ? { track } : {};
+}
+
+/**
+ * Each page setting's default, written as the page sends a value: null as "null",
+ * a string as it is, anything else as JSON. timeZone's default is the server's own zone.
+ */
+function configDefaults(): Record<WebConfigKey, string> {
+  const defaults = parseConfig({});
+  return Object.fromEntries(WEB_CONFIG_KEYS.map((key) => [key, sentValue(getConfigValue(defaults, key))])) as Record<WebConfigKey, string>;
 }

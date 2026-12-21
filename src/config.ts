@@ -2,6 +2,11 @@ import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
 import { ensurePrivateDir, isNotFound, writeFileAtomic } from "./fsutil.js";
+import { DEFAULT_GUARD_PERCENT, MAX_GUARD_PERCENT } from "./github/budget-guard-limits.js";
+import { PROVIDER_IDS, type ProviderId } from "./refs.js";
+import { catalogProblem, configRuntimeOf, ROLE_CAPABILITY_DEFAULTS } from "./runtimes/catalog.js";
+import { CLAUDE_CODE_CATALOG, CLAUDE_CODE_DEFAULTS, type ClaudeCodeSettings, PERMISSION_MODES } from "./runtimes/claude-code/index.js";
+import { DEFAULT_RUNTIME_ID, RUNTIME_KINDS, type RuntimeKind } from "./runtimes/types.js";
 import { REMOTE_CONTROL, type RemoteControl } from "./web/shared.js";
 
 const clockTime = z
@@ -10,17 +15,28 @@ const clockTime = z
 
 const timeZone = z.string().refine(isValidTimeZone, "must be an IANA time zone such as Europe/Sofia");
 
-/** Claude Code's `--permission-mode` choices. */
-export const PERMISSION_MODES = ["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"] as const;
-export const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
-/** Models a helper agent's frontmatter may be switched to (src/roles.ts). */
-export const AGENT_MODELS = ["haiku", "sonnet", "opus", "fable"] as const;
+export { PERMISSION_MODES };
+/** Claude Code's effort levels; a role's runtime decides which levels it takes (src/runtimes/catalog.ts). */
+export const EFFORT_LEVELS = CLAUDE_CODE_CATALOG.effortLevels;
+/** Claude Code's helper-agent models (src/roles.ts); a role's runtime decides which it takes. */
+export const AGENT_MODELS = CLAUDE_CODE_CATALOG.models;
 
+/**
+ * A model or effort name. Only these characters, so a value never holds a
+ * newline or other text that could add keys to a helper agent's frontmatter
+ * (src/roles.ts `rewriteAgent`); parseConfig checks it against the role's runtime.
+ */
+const catalogName = () => z.string().regex(/^[A-Za-z0-9._-]+$/, "must be letters, digits, ., _ or - only");
+
+/** A runtime id a role or the blind pick names; parseConfig checks that it resolves. */
+const runtimeIdSetting = () => z.string().min(1).nullable().default(null);
 const modelSetting = () => z.string().min(1).nullable().default(null);
-const effortSetting = () => z.enum(EFFORT_LEVELS).nullable().default(null);
+const effortSetting = () => catalogName().nullable().default(null);
 
 /** The keys every session role has, shared by `roleSettings` and the worker's `workerSettings`. */
 const roleShape = (defaults: { autoCompactPercent: number | null; remoteControl: RemoteControl }) => ({
+  /** The runtime id the role runs on; null uses `defaultRuntime` (the triage: the manager's). */
+  runtime: runtimeIdSetting(),
   model: modelSetting(),
   effort: effortSetting(),
   /** Compact the conversation at this percentage of the auto-compact window; null leaves Claude Code's own threshold. */
@@ -39,7 +55,7 @@ const roleSettings = (defaults: { autoCompactPercent: number | null; remoteContr
  */
 const workerSettings = z
   .strictObject({
-    ...roleShape({ autoCompactPercent: null, remoteControl: "off" }),
+    ...roleShape(ROLE_CAPABILITY_DEFAULTS.worker),
     small: z.strictObject({ model: modelSetting(), effort: effortSetting() }).prefault({}),
   })
   .prefault({});
@@ -47,32 +63,74 @@ const workerSettings = z
 /** The numeric id of the GitHub Actions App, whose check runs any workflow in a PR can create. */
 export const GITHUB_ACTIONS_APP_ID = 15368;
 
+/** A runtime id, as `runtimes` keys one. */
+const RUNTIME_ID = /^[a-z][a-z0-9-]{0,31}$/;
+
+/**
+ * A `runtimes.<id>` entry: a kind Klyro has and that kind's settings, each
+ * optional with no default, so a setting counts as set only when the file has it.
+ */
+const runtimeEntry = z.strictObject({
+  kind: z.enum(RUNTIME_KINDS, { error: () => `must be a runtime kind Klyro has: ${RUNTIME_KINDS.join(", ")}` }),
+  /** The Claude Code CLI to run; a name on PATH or an absolute path. */
+  command: z.string().min(1).optional(),
+  /** Passed as `--permission-mode`; null leaves Claude Code's own default. */
+  permissionMode: z.enum(PERMISSION_MODES).nullable().optional(),
+  /** Load Klyro's Claude Code plugin (rules, playbooks, guards) into every session. */
+  plugin: z.boolean().optional(),
+});
+
+/** A provider id: only one Klyro has passes, so an unknown id never reaches a provider lookup. */
+const providerId = () => z.enum(PROVIDER_IDS, { error: () => `must be a provider Klyro has: ${PROVIDER_IDS.join(", ")}` });
+
 export const configSchema = z.strictObject({
   version: z.literal(1).default(1),
+  /** The runtime id every role that names none runs on. */
+  defaultRuntime: z.string().min(1).default(DEFAULT_RUNTIME_ID),
+  /** Configured runtimes by id; the id `claude-code` exists without an entry. */
+  runtimes: z
+    .record(z.string().regex(RUNTIME_ID), runtimeEntry, {
+      error: (issue) => (issue.code === "invalid_key" ? "must be a runtime id: a lowercase letter, then up to 31 lowercase letters, digits or -" : undefined),
+    })
+    .default({}),
   /** IANA time zone for away hours and daily jobs. Defaults to the machine's. */
   timeZone: timeZone.default(() => systemTimeZone()),
   /** Most worker sessions working at once, across all tracks. */
   maxWorkingSessions: z.number().int().min(1).max(20).default(3),
   /** When set, sessions route questions to the inbox in this window. */
   awayHours: z.strictObject({ start: clockTime, end: clockTime }).nullable().default(null),
+  /**
+   * Globs of files, relative to a repo's top folder, whose change the clerk
+   * always asks you about before it merges, in every repo. They add to the
+   * built-in list (src/pipeline/sensitive-paths.ts) and never remove from it.
+   */
+  sensitivePaths: z
+    .array(
+      z
+        .string()
+        .min(1)
+        .max(200)
+        .refine((glob) => !glob.startsWith("/") && !glob.startsWith("./") && !glob.startsWith("../"), "must be relative to the repo's top folder, with no leading /, ./ or ../"),
+    )
+    .max(200)
+    .default([]),
   sessions: z
     .strictObject({
-      /** The Claude Code CLI to run; a name on PATH or an absolute path. */
-      runtime: z.enum(["claude", "codex"]).default("claude"),
-      claude: z.string().min(1).default("claude"),
-      /** Passed as `--permission-mode`; unset leaves Claude Code's own default. */
-      permissionMode: z.enum(PERMISSION_MODES).nullable().default(null),
-      /** Load Klyro's Claude Code plugin (rules, playbooks, guards) into every session. */
-      plugin: z.boolean().default(true),
-      manager: roleSettings({ autoCompactPercent: 50, remoteControl: "owner" }),
+      /** Read for compatibility: `runtimes.claude-code.command` (LEGACY_RUNTIME_KEYS). */
+      claude: z.string().min(1).optional(),
+      /** Read for compatibility: `runtimes.claude-code.permissionMode`. */
+      permissionMode: z.enum(PERMISSION_MODES).nullable().optional(),
+      /** Read for compatibility: `runtimes.claude-code.plugin`. */
+      plugin: z.boolean().optional(),
+      manager: roleSettings(ROLE_CAPABILITY_DEFAULTS.manager),
       worker: workerSettings,
       /** The daily triage session; a model or effort left unset uses the manager's, the other two keys never do. */
-      triage: roleSettings({ autoCompactPercent: null, remoteControl: "off" }),
+      triage: roleSettings(ROLE_CAPABILITY_DEFAULTS.triage),
       /**
        * A model per helper agent (`plugin/agents/<name>.md`), replacing its
        * frontmatter's; an agent left out keeps the shipped one (src/roles.ts).
        */
-      agents: z.record(z.string().regex(/^klyro-[a-z0-9-]+$/, "must be a Klyro helper agent such as klyro-lookup"), z.enum(AGENT_MODELS)).default({}),
+      agents: z.record(z.string().regex(/^klyro-[a-z0-9-]+$/, "must be a Klyro helper agent such as klyro-lookup"), catalogName()).default({}),
       sandbox: z
         .strictObject({
           /**
@@ -105,6 +163,8 @@ export const configSchema = z.strictObject({
       port: z.number().int().min(1024).max(65535).default(6767),
       /** Model for the second, blind pick on important decisions; unset uses Claude Code's default. */
       blindPickModel: z.string().min(1).nullable().default(null),
+      /** The runtime id of the blind pick; null uses `defaultRuntime`. */
+      blindPickRuntime: runtimeIdSetting(),
     })
     .prefault({}),
   snapshots: z
@@ -193,6 +253,12 @@ export const configSchema = z.strictObject({
       /** Pause between two GitHub searches, so bursts stay under the search limit. */
       searchSpacingMs: z.number().int().min(0).max(60_000).default(2_000),
       /**
+       * Below this share of the owner's GraphQL or core budget, in percent,
+       * Klyro slows its own reads until the budget resets
+       * (src/github/budget-guard.ts). 0 turns the guard off.
+       */
+      budgetGuardPercent: z.number().int().min(0).max(MAX_GUARD_PERCENT).default(DEFAULT_GUARD_PERCENT),
+      /**
        * Repos, as owner/repo, whose default branch someone may bypass because
        * the owner chose so: `klyro doctor` names the bypass without a warning.
        * Every other gap in the branch's rules still warns.
@@ -219,15 +285,29 @@ export const configSchema = z.strictObject({
         .prefault({}),
     })
     .prefault({}),
+  providers: z
+    .strictObject({
+      /** The tracker every track lives in. */
+      tracker: providerId().default("github"),
+      /** The code host of every repo not in `repoCodeHosts`. */
+      codeHost: providerId().default("github"),
+      /** A repo's own code host, keyed by lowercase owner/repo, so one track may hold repos on different code hosts. */
+      repoCodeHosts: z
+        .record(z.string().regex(/^[a-z0-9-]+\/[a-z0-9._-]+$/), providerId(), {
+          error: (issue) => (issue.code === "invalid_key" ? "must be owner/repo in lowercase, such as klyro-sh/klyro" : undefined),
+        })
+        .default({}),
+    })
+    .prefault({}),
   watchdog: z
     .strictObject({
-      /** Let the clerk fix a stall by itself: today, one message to a worker idle on a review that asks for changes. Off: it only reports. */
+      /** Let the clerk fix a stall by itself: one message to a worker idle on a review that asks for changes, and one restart with its conversation of a worker stalled on an API error after its retries. Off: it only reports. */
       autoFix: z.boolean().default(true),
       /** How long a session must stay stalled, or a track short of startable tickets, before the clerk acts. */
       thresholdMinutes: z.number().int().min(5).max(240).default(15),
-      /** At most this many automatic messages to one session in any 60 minutes. */
+      /** At most this many automatic fixes for one session in any 60 minutes: a message counts the session's earlier messages, a restart its earlier messages and restarts. */
       capPerHour: z.number().int().min(1).max(6).default(1),
-      /** After this many automatic messages that did not clear the cause, raise it to the owner and send no more. */
+      /** After this many automatic messages that did not clear the cause, or this many restarts of one session in the fix log, raise it to the owner and stop. */
       stopAfter: z.number().int().min(1).max(10).default(2),
     })
     .prefault({}),
@@ -258,7 +338,7 @@ export const configSchema = z.strictObject({
         .default([
           "node_modules", "dist", "build", "out", ".next", ".nuxt", "target", ".venv", "venv", "__pycache__", "coverage",
           ".turbo", ".cache", ".parcel-cache", ".pytest_cache", ".mypy_cache", ".gradle", ".DS_Store", ".eslintcache",
-          "*.log", "*.tsbuildinfo", "*.pyc",
+          ".zuke", "*.log", "*.tsbuildinfo", "*.pyc",
         ]),
     })
     .prefault({}),
@@ -324,9 +404,148 @@ export async function loadConfig(file: string): Promise<LoadedConfig> {
 }
 
 export function parseConfig(raw: unknown, file = "config"): KlyroConfig {
+  // zod drops an own `__proto__` record key without an error, so refuse one anywhere first.
+  const protoAt = findProtoKey(raw, "config");
+  if (protoAt !== undefined) throw new ConfigError(file, `${protoAt} holds a "__proto__" key, which no setting may use`);
   const result = configSchema.safeParse(raw);
   if (!result.success) throw new ConfigError(file, `\n${z.prettifyError(result.error)}`);
-  return result.data;
+  const config = result.data;
+  for (const [id, entry] of Object.entries(config.runtimes)) {
+    if (entry.kind === "codex" && (id === DEFAULT_RUNTIME_ID || entry.plugin !== undefined || entry.permissionMode !== undefined))
+      throw new ConfigError(file, `runtimes.${id}: Codex needs a distinct id and does not take Claude plugin or permissionMode settings`);
+  }
+  const problem = legacyConflict(config) ?? unknownRuntime(config) ?? catalogProblem({ ...config, runtimeOf: configRuntimeOf(config) });
+  if (problem !== undefined) throw new ConfigError(file, problem);
+  return config;
+}
+
+/**
+ * The old `sessions.*` keys the `claude-code` runtime's settings replaced,
+ * each with its new key. They are still read, and a file that sets one never
+ * needs rewriting, but `setConfigValue` refuses them and the Settings page
+ * lists no field for them.
+ */
+export const LEGACY_RUNTIME_KEYS: Readonly<Record<string, string>> = {
+  "sessions.claude": `runtimes.${DEFAULT_RUNTIME_ID}.command`,
+  "sessions.permissionMode": `runtimes.${DEFAULT_RUNTIME_ID}.permissionMode`,
+  "sessions.plugin": `runtimes.${DEFAULT_RUNTIME_ID}.plugin`,
+};
+
+/** Why the file sets an old key and its new key to different values, or undefined. */
+function legacyConflict(config: KlyroConfig): string | undefined {
+  const entry = config.runtimes[DEFAULT_RUNTIME_ID];
+  if (entry === undefined) return undefined;
+  const { sessions } = config;
+  const pairs: [string, unknown, unknown][] = [
+    ["sessions.claude", sessions.claude, entry.command],
+    ["sessions.permissionMode", sessions.permissionMode, entry.permissionMode],
+    ["sessions.plugin", sessions.plugin, entry.plugin],
+  ];
+  for (const [old, before, now] of pairs) {
+    if (now !== undefined && before !== undefined && now !== before) {
+      const replacement = LEGACY_RUNTIME_KEYS[old] ?? old;
+      return `${old} (${JSON.stringify(before)}) and ${replacement} (${JSON.stringify(now)}) differ; keep ${replacement} and remove ${old}`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Removes each old `sessions.*` key whose `runtimes.claude-code` setting the
+ * write now sets, so a file that still holds an old key can change the new
+ * one: the new key wins, and the old one would only conflict with it. Only
+ * on a write; loading never rewrites the file.
+ */
+function dropReplacedLegacyKeys(raw: RawConfig): void {
+  const runtimes = raw.runtimes;
+  const sessions = raw.sessions;
+  if (!isPlainObject(runtimes) || !isPlainObject(sessions)) return;
+  const entry = runtimes[DEFAULT_RUNTIME_ID];
+  if (!isPlainObject(entry)) return;
+  for (const [old, replacement] of Object.entries(LEGACY_RUNTIME_KEYS)) {
+    const oldName = old.slice("sessions.".length);
+    const setting = replacement.slice(`runtimes.${DEFAULT_RUNTIME_ID}.`.length);
+    if (Object.hasOwn(entry, setting)) delete sessions[oldName];
+  }
+}
+
+/** Why a key names a runtime id that does not resolve, or undefined. */
+function unknownRuntime(config: KlyroConfig): string | undefined {
+  const ids = Object.keys(runtimeEntries(config));
+  const named: [string, string | null][] = [
+    ["defaultRuntime", config.defaultRuntime],
+    ["sessions.manager.runtime", config.sessions.manager.runtime],
+    ["sessions.worker.runtime", config.sessions.worker.runtime],
+    ["sessions.triage.runtime", config.sessions.triage.runtime],
+    ["inbox.blindPickRuntime", config.inbox.blindPickRuntime],
+  ];
+  for (const [key, id] of named) {
+    if (id !== null && !ids.includes(id)) return `${key}: unknown runtime ${JSON.stringify(id)}; configured runtimes: ${ids.join(", ")}`;
+  }
+  return undefined;
+}
+
+/** The first value that is not undefined; null counts as set. */
+function firstSet<T>(...values: [...(T | undefined)[], T]): T {
+  return values.find((value) => value !== undefined) as T;
+}
+
+/** A configured runtime's kind and its settings, resolved. */
+export type RuntimeEntry = { readonly kind: RuntimeKind } & ClaudeCodeSettings;
+
+/**
+ * Every configured runtime by id, its settings resolved: the `runtimes`
+ * entry's value, else, for the id `claude-code`, the old `sessions.*` key,
+ * else the built-in default. The id `claude-code` is always there.
+ * src/runtimes/index.ts builds runtimes from these; nothing else reads the
+ * old keys.
+ */
+export function runtimeEntries(config: KlyroConfig): Readonly<Record<string, RuntimeEntry>> {
+  const entries: Record<string, RuntimeEntry> = {};
+  const configured: KlyroConfig["runtimes"] = { [DEFAULT_RUNTIME_ID]: { kind: "claude-code" }, ...config.runtimes };
+  const none: Partial<KlyroConfig["sessions"]> = {};
+  for (const [id, entry] of Object.entries(configured)) {
+    if (entry.kind === "codex") {
+      entries[id] = { kind: entry.kind, command: entry.command ?? "codex", plugin: false, permissionMode: null };
+      continue;
+    }
+    const legacy = id === DEFAULT_RUNTIME_ID ? config.sessions : none;
+    entries[id] = {
+      kind: entry.kind,
+      command: entry.command ?? legacy.claude ?? CLAUDE_CODE_DEFAULTS.command,
+      // Not ??: a null permission mode is a value the owner set, and must not fall through.
+      permissionMode: firstSet(entry.permissionMode, legacy.permissionMode, CLAUDE_CODE_DEFAULTS.permissionMode),
+      plugin: entry.plugin ?? legacy.plugin ?? CLAUDE_CODE_DEFAULTS.plugin,
+    };
+  }
+  return entries;
+}
+
+/**
+ * The dotted path of the first object in `value` that holds an own
+ * `__proto__` key (an array item as its index), or undefined when none does.
+ */
+function findProtoKey(value: unknown, path: string): string | undefined {
+  if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) {
+      const found = findProtoKey(item, `${path}.${index}`);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+  if (!isPlainObject(value)) return undefined;
+  if (Object.hasOwn(value, "__proto__")) return path;
+  for (const key of Object.keys(value)) {
+    const found = findProtoKey(value[key], path === "config" ? key : `${path}.${key}`);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+/** The distinct providers the config names, as tracker or code host, sorted. */
+export function providersInUse(config: KlyroConfig): ProviderId[] {
+  const { tracker, codeHost, repoCodeHosts } = config.providers;
+  return [...new Set([tracker, codeHost, ...Object.values(repoCodeHosts)])].sort();
 }
 
 /** Validates `raw` and writes it, without filling in defaults. */
@@ -347,21 +566,33 @@ export function setConfigValue(raw: RawConfig, keyPath: string, value: string): 
   if (keys.some((key) => key === "" || key === "__proto__" || key === "constructor" || key === "prototype")) {
     throw new ConfigError("config", `"${keyPath}" is not a valid key`);
   }
-  // A key is a setting when the full config, defaults included, has it.
-  getConfigValue(parseConfig({}), keyPath);
+  const replaced = LEGACY_RUNTIME_KEYS[keyPath];
+  if (replaced !== undefined) throw new ConfigError("config", `"${keyPath}" is read only for compatibility; set ${replaced} instead`);
+  if (keys[0] === "runtimes" && keys.length > 1) {
+    // A runtime id or one setting of it; a new id's entry is checked whole below.
+    const setting = keys[2];
+    if (keys.length > 3 || (setting !== undefined && !Object.hasOwn(runtimeEntry.shape, setting))) {
+      throw new ConfigError("config", `"${keyPath}" is not a setting`);
+    }
+  } else {
+    // A key is a setting when the full config, defaults included, has it.
+    getConfigValue(parseConfig({}), keyPath);
+  }
 
   const copy = structuredClone(raw);
   let node: RawConfig = copy;
   for (const key of keys.slice(0, -1)) {
     const next = node[key];
     if (next === undefined || next === null) {
-      node[key] = {};
+      // The id claude-code has one kind, so its entry starts with it.
+      node[key] = node === copy.runtimes && key === DEFAULT_RUNTIME_ID ? { kind: "claude-code" } : {};
     } else if (!isPlainObject(next)) {
       throw new ConfigError("config", `"${keyPath}" is not a setting`);
     }
     node = node[key] as RawConfig;
   }
   node[keys.at(-1) as string] = parseValue(value);
+  if (keys[0] === "runtimes") dropReplacedLegacyKeys(copy);
   parseConfig(copy);
   return copy;
 }

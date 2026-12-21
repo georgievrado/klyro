@@ -8,6 +8,28 @@ import type { ChangeRef, ProviderId, TicketRef } from "../refs.js";
  * provider.
  */
 
+/** What guards a repo's default branch: classic branch protection and rulesets together. */
+export interface BranchProtection {
+  readonly repo: string;
+  readonly branch: string;
+  /** A pull request is required before anything reaches the branch. */
+  readonly requiresPullRequest: boolean;
+  /** The most approvals any rule requires. */
+  readonly approvals: number;
+  /** How many status checks must pass. */
+  readonly statusChecks: number;
+  /** Set when classic protection could not be read (it needs admin access); rulesets were still read. */
+  readonly classicUnreadable?: string;
+  /** Who can skip the rules: classic protection that does not bind admins, or a ruleset's bypass list. */
+  readonly bypass?: readonly string[];
+}
+
+/** No credentials could be found: `not_signed_in`, not retryable. */
+export class NotSignedInError extends Error {}
+
+/** Asking for credentials took too long: `not_signed_in`, retryable. */
+export class SignInTimeoutError extends Error {}
+
 /** GitHub's combined state of every check run and commit status on a commit. */
 export type ChecksState = "success" | "pending" | "failure" | "none";
 
@@ -40,6 +62,14 @@ export interface CheckRunSummary {
   readonly status: string;
   /** GitHub's conclusion, lowercased, such as `success` or `failure`; null until the run completes. */
   readonly conclusion: string | null;
+}
+
+/** A pull request read fresh on its own: its body, head, base branch and state. */
+export interface ChangeRead {
+  readonly body: string;
+  readonly headSha: string;
+  readonly baseRef: string;
+  readonly state: LinkedPull["state"];
 }
 
 /** A pull request that closes a ticket when it merges. */
@@ -89,7 +119,7 @@ export interface LinkedPull {
   readonly reviewThreads?: readonly ReviewThread[];
 }
 
-/** A review thread, by id only: Klyro never reads its text. */
+/** A review thread, by id only. Only `findingThreads` reads review thread text, for held findings (src/pipeline/held-findings.ts). */
 export interface ReviewThread {
   readonly id: string;
   readonly resolved: boolean;
@@ -97,6 +127,43 @@ export interface ReviewThread {
   readonly author: string;
   /** The author is a Bot, or a writer with a review on the PR. */
   readonly trusted: boolean;
+}
+
+/** One comment of a review thread, as `findingThreads` reads it: GitHub text, data only. */
+export interface FindingComment {
+  /** The author's login; "" when GitHub gives none. */
+  readonly author: string;
+  /** The author is a GitHub App (a Bot). */
+  readonly bot: boolean;
+  readonly body: string;
+  /** When it was posted, as GitHub gives it (ISO 8601). */
+  readonly at: string;
+  /** When it was last edited (ISO 8601). Only PR conversation comments set it. */
+  readonly editedAt?: string;
+  /** The login of its last editor. Only PR conversation comments set it. */
+  readonly editedBy?: string;
+  /** Its last editor is a GitHub App (a Bot). Only PR conversation comments set it. */
+  readonly editedByBot?: boolean;
+}
+
+/** A review thread with its comments, oldest first. */
+export interface FindingThread {
+  readonly id: string;
+  readonly path?: string;
+  readonly line?: number;
+  readonly comments: readonly FindingComment[];
+}
+
+/** What one read of a PR's review threads returns, for the held-finding check (src/pipeline/held-findings.ts). */
+export interface FindingThreadsRead {
+  /** The PR author's login. */
+  readonly author: string;
+  readonly headSha: string;
+  /** CHANGES_REQUESTED reviews, newest last: login, Bot or not, the commit, submittedAt. */
+  readonly changesReviews: readonly { readonly author: string; readonly bot: boolean; readonly commit: string; readonly at: string }[];
+  readonly threads: readonly FindingThread[];
+  /** The PR's conversation comments (its last 100), oldest first. */
+  readonly comments: readonly FindingComment[];
 }
 
 export type HeadChecks = "success" | "failure" | "pending" | "none";
@@ -133,17 +200,56 @@ export interface StatusWrite {
   targetUrl?: string;
 }
 
+/** One job of a CI run, as the code host's jobs list gives it (its latest attempt). */
+export interface CiJob {
+  readonly name: string;
+  /** `queued`, `in_progress`, `completed` and the like. */
+  readonly status: string;
+  /** `success`, `failure`, `cancelled`, `skipped` and the like; null while it runs. */
+  readonly conclusion: string | null;
+  /** The runner it ran on; empty or null when it never got one. */
+  readonly runnerName: string | null;
+  /** How many steps it ran. */
+  readonly steps: number;
+  readonly url: string;
+}
+
+/** The newest run of the repo's CI workflow on a head, with its jobs. */
+export interface CiRun {
+  readonly id: number;
+  /** `queued`, `in_progress`, `completed` and the like. */
+  readonly status: string;
+  /** 1 for the first attempt, 2 after one re-run, and so on. */
+  readonly attempt: number;
+  readonly url: string;
+  readonly jobs: readonly CiJob[];
+}
+
 export interface CodeHost {
   readonly provider: ProviderId;
   /** The login Klyro writes with: the owner. Only changes it opened and statuses it set count. */
   owner(): Promise<string>;
   /** Changes that close the ticket on merge, open ones first; with checksApp, that App's check runs on each head. */
   changesClosing(ticket: TicketRef, options?: { checksApp?: number | null }): Promise<LinkedPull[]>;
-  readChange(change: ChangeRef): Promise<{ body: string; headSha: string }>;
+  readChange(change: ChangeRef): Promise<ChangeRead>;
   changeFiles(change: ChangeRef): Promise<PullFile[]>;
   readReview(change: ChangeRef): Promise<ReviewSnapshot>;
   writeChangeBody(change: ChangeRef, body: string): Promise<void>;
+  /** The PR's review threads with their comments, its head and its changes-requested reviews, in one read. */
+  findingThreads(change: ChangeRef): Promise<FindingThreadsRead>;
+  /** Posts a top-level comment on the change from the owner's login. */
+  commentOnChange(change: ChangeRef, body: string): Promise<void>;
   setStatus(change: ChangeRef, sha: string, status: StatusWrite): Promise<void>;
   /** Merges only while the head is still headSha. */
   merge(change: ChangeRef, headSha: string): Promise<void>;
+  /**
+   * Read branch protection (SPEC "Providers"): the rules that guard owner/repo's
+   * default branch. owner and repo are GitHub-shaped until a second code host
+   * needs a provider-neutral repo id (#161).
+   */
+  branchProtection(owner: string, repo: string): Promise<BranchProtection>;
+  /** The newest run of the repo's CI workflow on headSha with its jobs; undefined when the repo has no such run. */
+  ciJobs?(change: ChangeRef, headSha: string): Promise<CiRun | undefined>;
+  /** Re-runs the failed and cancelled jobs of a CI run. */
+  rerunFailedJobs?(change: ChangeRef, runId: number): Promise<void>;
 }
