@@ -117,3 +117,16 @@ it("pauses between actions, restores the private edit, and receives manager guid
     expect(await readFile(result.patch!, "utf8")).toContain("+fixed");
   } finally { await rm(root,{recursive:true,force:true}); }
 });
+
+it("reserves the last three turns for edits and repair even after productive searches", async () => {
+  const root = await mkdtemp(join(tmpdir(),"pi-budget-"));
+  try {
+    const f = fixture([1,1,0],[...Array(10).fill('{"search":"broken"}'),fix("broken","wrong"),fix("wrong","fixed")]);
+    const result = await work(f.run,root,job,true,false,()=>{});
+    expect(f.prompts[9]).toContain("Only edits are accepted");
+    expect(result.history.slice(-3)).toEqual(["flint failed action","flint edit","flint edit"]);
+    expect(result.tests).toEqual([1,1,0]);
+    expect(result.status).toBe("review");
+    expect(result.model).toBe("flint");
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
