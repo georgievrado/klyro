@@ -32,7 +32,7 @@ function quote(s: string) {
 
 export function hookCommands(node: string, bin: string) {
   const hook = (event: string, name: string, matcher?: string) => ({
-    event, matcher, command: quote(node) + " " + quote(bin) + " hook " + name,
+    event, matcher, command: (name === "guard-codex" ? "" : "KLYRO_HOOK_RUNTIME=codex ") + quote(node) + " " + quote(bin) + " hook " + name,
   });
   return [
     hook("SessionStart", "session-start"),

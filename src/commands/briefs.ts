@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import type { Command } from "commander";
 import { AWAY_ASK_REASON, wasSentByKlyro } from "../away.js";
 import { systemClock } from "../clock.js";
-import { runActivityHook } from "../plugin/activity-hook.js";
+import { lifecycleHooks, runActivityHook } from "../plugin/activity-hook.js";
 import { carryOnLauncher, resumeWaitLauncher, runStopFailureHook } from "../plugin/stop-failure-hook.js";
 import { compactWaitPending, deleteWait, isCompactPrompt, updateWait, waitLock } from "../sessions/wait.js";
 import { type ActivityEvent, recordActivity } from "../sessions/activity.js";
@@ -136,7 +136,8 @@ export function registerBriefCommands(program: Command, deps: ContextDeps, io: B
       print(`${result.affirmed ? "Affirmed, unchanged:" : result.revised ? "Revised" : "Wrote"} the brief of ${formatTicketRef(ref)}${result.readied ? "; it is ready" : ""}.`);
     });
 
-  const hook = program.command("hook").description("Claude Code hooks for Klyro sessions; the plugin runs these");
+  const hook = program.command("hook").description("Runtime hooks for Klyro sessions");
+  const lifecycle = lifecycleHooks(deps.env);
 
   /** Records what the session did for its activity state. Never fails: a hook must not break the session. */
   const note = async (input: { transcriptPath?: string }, event: ActivityEvent, extra: { message?: string; source?: string } = {}) => {
@@ -193,7 +194,7 @@ export function registerBriefCommands(program: Command, deps: ContextDeps, io: B
     .command("session-start")
     .description("Print the rules and this session's role as SessionStart context")
     .action(async () => {
-      const input = hookEvent("session-start", "start", await io.stdin());
+      const input = hookEvent("session-start", "start", await io.stdin(), lifecycle);
       if (input === undefined) return;
       await note(input, "start", input.source !== undefined ? { source: input.source } : {});
       // Started or cleared, the session no longer has the work its run of API errors was about.
@@ -205,14 +206,14 @@ export function registerBriefCommands(program: Command, deps: ContextDeps, io: B
         .state()
         .catch(() => ({ away: false }));
       const context = await sessionStartContext(deps.env, input.source !== undefined ? { source: input.source } : {}, undefined, away.away);
-      print(CLAUDE_CODE_HOOKS.reply("session-start", { kind: "context", text: context }));
+      print(lifecycle.reply("session-start", { kind: "context", text: context }));
     });
 
   hook
     .command("prompt")
     .description("UserPromptSubmit: note that the owner is here, and end away mode when they type")
     .action(async () => {
-      const input = hookEvent("prompt", "prompt", await io.stdin());
+      const input = hookEvent("prompt", "prompt", await io.stdin(), lifecycle);
       if (input === undefined) return;
       // Any typed message starts a turn, the owner's or one Klyro sent (a manager's answer).
       await note(input, "prompt");
@@ -224,7 +225,7 @@ export function registerBriefCommands(program: Command, deps: ContextDeps, io: B
       const ended = await awayMode(deps).ownerPrompted();
       if (!ended) return;
       print(
-        CLAUDE_CODE_HOOKS.reply("prompt", {
+        lifecycle.reply("prompt", {
           kind: "context",
           text: "Klyro: the owner is back, and away mode is off. Before anything else, tell them in a few lines what was decided and what waits for them in the decision inbox.",
         }),
@@ -293,8 +294,7 @@ export const WORKER_ASK_REASON =
   "A worker never asks in chat: nobody watches it. Ask your manager with `klyro worker ask '<question, what you checked, your recommendation>'`, " +
   "then keep working on what does not depend on the answer, or end your turn. The answer arrives as a message in this session.";
 
-/** The event Claude Code's plugin hook `hook` reads from `stdin`, when it is of `kind`; the adapter always gives that kind for these hooks. */
-function hookEvent<K extends HookEvent["kind"]>(hook: string, kind: K, stdin: string): Extract<HookEvent, { kind: K }> | undefined {
-  const event = CLAUDE_CODE_HOOKS.event(hook, stdin);
+function hookEvent<K extends HookEvent["kind"]>(hook: string, kind: K, stdin: string, adapter = CLAUDE_CODE_HOOKS): Extract<HookEvent, { kind: K }> | undefined {
+  const event = adapter.event(hook, stdin);
   return event?.kind === kind ? (event as Extract<HookEvent, { kind: K }>) : undefined;
 }

@@ -2,23 +2,34 @@ import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { HookAdapter, ToolCall } from "../types.js";
 
+const startSources = ["startup", "resume", "clear", "compact"] as const;
+
 export const codexHooksAdapter: HookAdapter = {
   event(hook, stdin) {
+    let data: Record<string, unknown> = {};
     try {
-      const data = JSON.parse(stdin);
-      const path = typeof data.transcript_path === "string" ? { transcriptPath: data.transcript_path } : {};
-      if (hook === "session-start") return { kind: "start", ...path };
-      if (hook === "prompt") return { kind: "prompt", text: typeof data.prompt === "string" ? data.prompt : "", ...path };
-      if (hook === "stop") return { kind: "stop", ...path };
-      if (hook === "guard-bash" && typeof data.tool_input?.command === "string") return {
-        kind: "tool-call", tool: "shell", command: data.tool_input.command,
-        outsideSandbox: data.tool_input.sandbox_permissions === "require_escalated", ...path,
-      };
-    } catch { return undefined; }
+      const value: unknown = JSON.parse(stdin);
+      if (value && typeof value === "object" && !Array.isArray(value)) data = value as Record<string, unknown>;
+    } catch {
+      // The registered hook still identifies activity. A tool call requires valid input.
+    }
+    const path = typeof data.transcript_path === "string" ? { transcriptPath: data.transcript_path } : {};
+    if (hook === "session-start") {
+      const source = startSources.find((candidate) => candidate === data.source);
+      return { kind: "start", ...(source === undefined ? {} : { source }), ...path };
+    }
+    if (hook === "prompt") return { kind: "prompt", text: typeof data.prompt === "string" ? data.prompt : "", ...path };
+    if (hook === "stop") return { kind: "stop", ...path };
+    const tool = data.tool_input;
+    if (hook === "guard-bash" && tool && typeof tool === "object" && "command" in tool && typeof tool.command === "string") return {
+      kind: "tool-call", tool: "shell", command: tool.command,
+      outsideSandbox: "sandbox_permissions" in tool && tool.sandbox_permissions === "require_escalated", ...path,
+    };
     return undefined;
   },
   reply(hook, result) {
     if (result.kind === "none") return "";
+    if (result.kind === "context" && hook !== "session-start" && hook !== "prompt") return "";
     return JSON.stringify({ hookSpecificOutput: result.kind === "deny"
       ? { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: result.reason }
       : { hookEventName: hook === "prompt" ? "UserPromptSubmit" : "SessionStart", additionalContext: result.text } });

@@ -61,7 +61,7 @@ it("requires enabled, trusted hooks for the actual Klyro executable", async () =
   const { pendingHooks } = await import("../src/runtimes/codex/trust.js");
   const hooks = ["sessionStart", "userPromptSubmit", "preToolUse", "stop"].map((eventName, i) => ({
     eventName, source: "sessionFlags", enabled: true, trustStatus: "trusted", matcher: null,
-    command: "'node' 'bin' hook " + ["session-start", "prompt", "guard-codex", "stop"][i],
+    command: (eventName === "preToolUse" ? "" : "KLYRO_HOOK_RUNTIME=codex ") + "'node' 'bin' hook " + ["session-start", "prompt", "guard-codex", "stop"][i],
   }));
   expect(pendingHooks(hooks, "node", "bin")).toEqual([]);
   expect(pendingHooks(hooks, "node", "other")).toHaveLength(4);

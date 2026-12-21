@@ -907,6 +907,8 @@ The optional `codex` kind takes a command on PATH or an absolute path. Its one-s
 
 The adapter also defines launch and resume arguments, terminal observations, lifecycle hooks and usage records. Native workspace-write and tool hooks alone do not cover the complete Klyro file-deny policy or every tool. Session start and restore therefore refuse this runtime, including when sandbox fallback is configured. Folder trust requires the owner. Enabling interactive roles requires the security and runtime contract work in #260, #390 and #264.
 
+The Codex adapter records SessionStart, UserPromptSubmit and Stop with the transcript path when available. It keeps recognized start sources and prompt text. Only SessionStart and UserPromptSubmit accept additional context.
+
 Codex registers a single unfiltered PreToolUse hook for the session. Klyro applies its command guard to Bash and checks every patch path, including move destinations, against the session folder and file guard. Unknown tools and unreadable payloads receive a denial. This hook cannot substitute for OS enforcement of the session policy.
 
 The Codex launch and resume arguments select a native permission profile derived from the built-in workspace profile. Blind picks extend the read-only profile. Both disable direct command network access and apply protected paths by their configured and resolved names. Protected clone metadata stays read-only. Doctor runs a disposable filesystem check with synthetic files before reporting sandbox readiness. This check does not establish parity with worker network allowlists or privileged commands.
