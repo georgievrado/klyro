@@ -136,7 +136,7 @@ export function buildProgram(deps: ProgramDeps = defaultDeps()): Command {
       if (!opened || "problem" in opened) throw new Error("Run local-worker in a verified Klyro ticket worktree");
       const task = await (deps.stdin ?? readStdin)();
       const proposal = await proposeLocalEdits(deps.run, opened.git, entry.local, task, options.file, deps.env,
-        { contextFiles: options.contextFile ?? [], skills: options.skill ?? [], instructions: options.instruction ?? [] }).catch(error => {
+        { contextFiles: options.contextFile ?? [], skills: options.skill ?? [], instructions: options.instruction ?? [] }, line => process.stderr.write(line)).catch(error => {
           if (error instanceof ProposalFailure) deps.out(JSON.stringify(error.diagnostic) + "\n");
           throw error;
         });

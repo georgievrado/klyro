@@ -1,3 +1,4 @@
+import { piPhase } from "../../pi-phase.js";
 import { ProposalFailure, proposalFailure } from "../../proposal-json.js";
 import { projectContext, projectPolicy, selectionPrompt, type ProjectOptions } from "../../project-context.js";
 import { z } from "zod";
@@ -12,7 +13,7 @@ const sourcePath = z.string().max(512).regex(/^\w[\w.-]*(?:\/\w[\w.-]*)*$/)
 const selection = z.array(sourcePath).min(1).max(8).refine(paths => new Set(paths).size === paths.length);
 
 /** Snapshot only the requested blobs. The model never gets a working directory in the project. */
-export async function proposeLocalEdits(run: Runner, worktree: WorktreeGit, config: LocalSettings, task: string, paths: string[], env: Env, options: ProjectOptions = {}) {
+export async function proposeLocalEdits(run: Runner, worktree: WorktreeGit, config: LocalSettings, task: string, paths: string[], env: Env, options: ProjectOptions = {}, report?: (line: string) => void) {
   const sources = [...paths, ...(options.contextFiles ?? [])];
   if (!task.trim() || !paths.length || !selection.safeParse(sources).success)
     throw new Error("Provide a task and one to eight distinct repository-relative source paths without hidden files");
@@ -47,7 +48,7 @@ export async function proposeLocalEdits(run: Runner, worktree: WorktreeGit, conf
   });
   let selectionUsage: Awaited<ReturnType<typeof ask>>["usage"] | undefined;
   const context = await projectContext(git, head, paths, options, async (catalog, routing) => {
-    const selection = await ask(selectionPrompt(task, paths, catalog, routing, "worker", files));
+    const selection = await piPhase("selection", report, () => ask(selectionPrompt(task, paths, catalog, routing, "worker", files)));
     selectionUsage = selection.usage;
     return selection.reply;
   });
@@ -58,7 +59,7 @@ export async function proposeLocalEdits(run: Runner, worktree: WorktreeGit, conf
     "Copy before exactly from a supplied file. Use non-overlapping replacements. Preserve the final newline without adding blank lines at EOF. Emit exactly one JSON object. No commentary, markdown or repeated objects.",
     JSON.stringify({ task, files: Object.fromEntries(files), readOnlyContext: refs.size ? Object.fromEntries(refs) : undefined, guidance: context.guidance }),
   ].join("\n");
-  const result = await ask(prompt, context);
+  const result = await piPhase("generation", report, () => ask(prompt, context));
   if (selectionUsage) {
     for (const key of Object.keys(selectionUsage) as (keyof typeof selectionUsage)[])
       result.usage[key] += selectionUsage[key];

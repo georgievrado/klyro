@@ -913,6 +913,8 @@ Server readiness checks and inference share a single timeout. When readiness con
 
 The optional local-pi kind accepts either an existing Rec Flint server or a configured model at a loopback OpenAI-compatible /v1 endpoint. It takes no interactive roles and grants no tool capabilities. It may answer an existing blind pick, or one explicit local-ask request on standard input. Each local-ask invocation reports token usage and zero billed model cost. It stops on the first completed response, invalid stream, failure or five-minute timeout. No timer invokes inference and no unavailable model falls back to a hosted model.
 
+One-shot local worker commands report skill selection (when needed) and generation timing on stderr. Elapsed-time notices do not reset idle deadlines. Standard output remains reserved for the result.
+
 ### Supervised Pi implementation sessions
 
 A single extra closing bracket after a valid read or search is tolerated. Edits always require a well-formed proposal.
