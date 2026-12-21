@@ -62,7 +62,7 @@ export function readReply(stdout: string, local: LocalSettings) {
     ok: true as const, model: result.model, reply, usage: result.usage, costUsd: 0 };
 }
 
-export async function askLocal(run: Runner, config: LocalSettings, input: AskInput, clock: Pick<Clock, "now"> = systemClock) {
+export async function askLocal(run: Runner, config: LocalSettings, input: AskInput & { idleTimeout?: boolean }, clock: Pick<Clock, "now"> = systemClock) {
   const local = settings.parse(config);
   if ((input.model !== null && input.model !== local.model) || !input.prompt.trim()) throw new Error("Expected a prompt and the configured model");
   const deadline = clock.now() + input.timeoutMs;
@@ -91,7 +91,7 @@ export async function askLocal(run: Runner, config: LocalSettings, input: AskInp
     }
     const trace = piTrace();
     const result = await run(local.server === "rec" ? "rec" : "pi", flags,
-      { cwd, env, input: input.prompt, timeoutMs: remaining(), keepLine: trace.keepLine });
+      { cwd, env, input: input.prompt, timeoutMs: input.idleTimeout ? input.timeoutMs : remaining(), idleTimeout: !!input.idleTimeout, keepLine: trace.keepLine });
     if (result.code !== 0) throw trace.failed(result.code);
     try { return readReply(result.stdout, local); } catch { throw trace.failed(0); }
   } finally { await rm(cwd, { force: true, recursive: true }); }

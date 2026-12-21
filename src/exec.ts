@@ -9,7 +9,9 @@ export interface RunResult {
 
 export interface RunOptions {
   /** For JSON line protocols with large progress streams. Ignore stderr and keep selected lines only. */
-  readonly keepLine?: (line: string) => boolean;
+  readonly keepLine?: (line: string, progress?: () => void) => boolean;
+  /** Only line protocols that explicitly report progress can refresh the timeout. */
+  readonly idleTimeout?: boolean;
   readonly timeoutMs?: number;
   readonly env?: NodeJS.ProcessEnv;
   /** Written to the program's standard input, which is then closed; without it stdin stays open. */
@@ -50,7 +52,7 @@ export const runProcess: Runner = (program, args, options = {}) => options.keepL
   });
 
 /** Cap both the current line and retained output. A failed parse never yields a partial answer. */
-function runLines(program: string, args: readonly string[], options: RunOptions, keep: (line: string) => boolean): Promise<RunResult> {
+function runLines(program: string, args: readonly string[], options: RunOptions, keep: NonNullable<RunOptions["keepLine"]>): Promise<RunResult> {
   return new Promise(resolve => {
     const limit = 16 * 1024 * 1024;
     const child = spawn(program, args, {
@@ -60,6 +62,7 @@ function runLines(program: string, args: readonly string[], options: RunOptions,
     let tail = "", stdout = "", bytes = 0, failed = false;
     // A harness may leave a descendant holding its stdout open after it exits.
     const timer = setTimeout(() => abort(124), options.timeoutMs ?? 30000);
+    const progress = options.idleTimeout ? () => { timer.refresh(); } : undefined;
     function abort(code: number) {
       if (failed) return;
       failed = true;
@@ -77,7 +80,7 @@ function runLines(program: string, args: readonly string[], options: RunOptions,
       try {
         const size = Buffer.byteLength(line) + 1;
         if (size > limit) return fail();
-        if (!keep(line)) return;
+        if (!keep(line, progress)) return;
         bytes += size;
         if (bytes > limit) return fail();
         stdout += line + "\n";
@@ -94,8 +97,8 @@ function runLines(program: string, args: readonly string[], options: RunOptions,
       for (const line of lines) consume(line);
     });
     child.on("close", code => {
-      clearTimeout(timer);
       consume(tail);
+      clearTimeout(timer);
       if (failed || code !== 0) resolve({ code: failed ? 1 : code ?? 1, stdout: "", stderr: "Process failed" });
       else resolve({ code, stdout, stderr: "" });
     });

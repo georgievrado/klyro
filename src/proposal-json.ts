@@ -31,12 +31,26 @@ export function piTrace() {
   let session: string | undefined;
   let events = 0;
   let malformed = false;
-  function keepLine(line: string) {
+  let lastProgress = performance.now();
+  let updates = 0;
+  let completed = false;
+  function keepLine(line: string, progress?: () => void) {
     try {
       const event = JSON.parse(line);
       events++;
       if (events === 1 && event.type === "session" && typeof event.id === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(event.id))
         session = event.id;
+      // Observe Pi's native hooks without retaining reasoning or resetting on heartbeats.
+      if (event.type === "agent_end" || event.type === "agent_settled") completed = true;
+      if (!completed && event.type === "message_update") {
+        const part = event.assistantMessageEvent;
+        if ((part?.type === "thinking_delta" || part?.type === "text_delta") &&
+            typeof part.delta === "string" && part.delta.length > 0) {
+          updates++;
+          lastProgress = performance.now();
+          progress?.();
+        }
+      }
       return event.type !== "message_update";
     } catch {
       malformed = true;
@@ -45,7 +59,8 @@ export function piTrace() {
   }
   function failed(code: number, metadata: Record<string, unknown> = {}) {
     const reason = code === 124 ? "timeout" : malformed ? "invalid_event" : code === 0 ? "invalid_response" : "process_exit";
-    return new ProposalFailure({ ...metadata, ok: false, applied: false, reason, exitCode: code, session, events },
+    return new ProposalFailure({ ...metadata, ok: false, applied: false, reason, exitCode: code, session, events, updates,
+      idleMs: Math.round(performance.now() - lastProgress) },
       code === 124 ? "Local Pi timed out. No changes applied." : "Local Pi failed. No changes applied.");
   }
   return { keepLine, failed };

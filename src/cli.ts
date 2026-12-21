@@ -148,7 +148,7 @@ export function buildProgram(deps: ProgramDeps = defaultDeps()): Command {
       if (entry?.kind !== "local-pi" || !entry.local) throw new Error("Expected a configured local-pi runtime");
       const prompt = await (deps.stdin ?? readStdin)();
       const env = Object.fromEntries(Object.entries(deps.env).filter((kv): kv is [string, string] => typeof kv[1] === "string"));
-      const result = await askLocal(deps.run, entry.local, { prompt, model: null, env, timeoutMs: 300000 });
+      const result = await askLocal(deps.run, entry.local, { prompt, model: null, env, timeoutMs: 300000, idleTimeout: true });
       deps.out(JSON.stringify(result) + "\n");
     });
 

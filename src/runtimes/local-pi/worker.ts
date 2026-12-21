@@ -35,16 +35,14 @@ export async function proposeLocalEdits(run: Runner, worktree: WorktreeGit, conf
     if (bytes > 64000 || /[\0\uFFFD]/.test(text)) throw new Error("Select UTF-8 text and keep the task and files under 64 KB");
     (paths.includes(path) ? files : refs).set(path, text);
   }
-  // Share one ten-minute budget across selection and generation on local hardware.
   const started = Date.now();
-  const deadline = started + 600000;
   const ask = (prompt: string, selected?: Awaited<ReturnType<typeof projectContext>>) => askLocal(run, config, {
-    prompt, model: null, timeoutMs: deadline - Date.now(),
+    prompt, model: null, timeoutMs: 600000, idleTimeout: true,
     env: Object.fromEntries(Object.entries(env).filter((kv): kv is [string, string] => typeof kv[1] === "string")),
   }).catch(error => {
-    const details = error instanceof ProposalFailure ? error.diagnostic : { reason: Date.now() >= deadline ? "timeout" : "inference_failed" };
+    const details = error instanceof ProposalFailure ? error.diagnostic : { reason: "inference_failed" };
     throw new ProposalFailure({ ...details, head, model: config.model, ok: false, applied: false, elapsedMs: Date.now() - started,
-      stage: selected ? "generation" : "selection", skillSelection: selected?.skillSelection, guidance: Object.keys(selected?.guidance ?? {}) },
+      contextFiles: [...refs.keys()], stage: selected ? "generation" : "selection", skillSelection: selected?.skillSelection, guidance: Object.keys(selected?.guidance ?? {}) },
       details.reason === "timeout" ? "Local Pi timed out. No changes applied." : "Local inference failed. Check the configured model with klyro doctor.");
   });
   let selectionUsage: Awaited<ReturnType<typeof ask>>["usage"] | undefined;
