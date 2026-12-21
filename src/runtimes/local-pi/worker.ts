@@ -52,10 +52,10 @@ export async function proposeLocalEdits(run: Runner, worktree: WorktreeGit, conf
       details.reason === "timeout" ? "Local Pi timed out. No changes applied." : "Local inference failed. Check the configured model with klyro doctor.");
   });
   let selectionUsage: Awaited<ReturnType<typeof ask>>["usage"] | undefined;
-  const context = await projectContext(git, head, paths, options, async (catalog, routing) => {
-    const selection = await piPhase("selection", report, signal => ask(signal, selectionPrompt(task, paths, catalog, routing, "worker", files)));
+  const context = await projectContext(git, head, paths, options, async (catalog, routing, budget) => {
+    const selection = await piPhase("selection", report, signal => ask(signal, selectionPrompt(task, paths, catalog, routing, budget, "worker", files)));
     selectionUsage = selection.usage;
-    return selection.reply;
+    return selection;
   });
   const prompt = [
     projectPolicy,

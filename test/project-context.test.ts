@@ -67,3 +67,35 @@ it("allows workflow and specialist skills together and bounds automatic selectio
   await expect(projectContext(project, "head", [], {}, async () => JSON.stringify([...names, ...names])))
     .rejects.toThrow("Unexpected skill selection");
 });
+
+it("reports exact guidance costs and selection provenance without leaking content", async () => {
+  const full = content + "é".repeat(64000);
+  const large = async (...args: string[]) => (await git(...args)).replace(content, full);
+  const bytes = Buffer.byteLength(JSON.stringify({ "AGENTS.md": "root", [skill]: full }));
+  const baseBytes = Buffer.byteLength(JSON.stringify({ "AGENTS.md": "root" }));
+  const selection = projectContext(large, "head", ["a.ts"], {}, async (_, __, budget) => {
+    expect(budget).toEqual({ availableBytes: 128000 - baseBytes, skillBytes: { check: bytes - baseBytes } });
+    return { reply: '["check"]', session: "pi-1" };
+  });
+  await expect(selection).rejects.toMatchObject({ diagnostic: {
+    head: "head", session: "pi-1", stage: "selection", reason: "guidance_too_large", ok: false, applied: false,
+    bytes, limitBytes: 128000, skillSelection: { mode: "automatic", names: ["check"] },
+  } });
+  await selection.catch(e => expect(JSON.stringify(e)).not.toContain("Private body"));
+  await expect(projectContext(large, "head", [], { skills: ["check"] })).rejects.toMatchObject({
+    diagnostic: { bytes, skillSelection: { mode: "explicit", names: ["check"] } },
+  });
+});
+
+it("accepts exactly 128000 serialized bytes and blocks oversized mandatory guidance before inference", async () => {
+  const size = Buffer.byteLength(JSON.stringify({ "AGENTS.md": "" }));
+  const source = (n: number) => async (...args: string[]) => (await git(...args)).replace(/^root$/, "x".repeat(n - size));
+  let called = false;
+  const ctx = await projectContext(source(128000), "head", []);
+  expect(ctx.guidance?.["AGENTS.md"]?.length).toBe(128000 - size);
+  await expect(projectContext(source(128001), "head", [], {}, async () => {
+    called = true;
+    return "[]";
+  })).rejects.toMatchObject({ diagnostic: { bytes: 128001, reason: "guidance_too_large" } });
+  expect(called).toBe(false);
+});

@@ -246,7 +246,7 @@ export async function work(run: Runner, stateDir: string, job: Job, escalate: bo
       let stage = "instructions";
       try {
         const context = await projectContext(git, head, job.files, { skills: s.skills ?? job.skills },
-          s.skills ? undefined : (catalog, routing) => ask(selectionPrompt(job.task, job.files, catalog, routing), false));
+          s.skills ? undefined : (catalog, routing, budget) => ask(selectionPrompt(job.task, job.files, catalog, routing, budget), false));
         s.skills = context.skillSelection.names;
         const sourceText = () => job.files.flatMap(file => (job.focus.length ? job.focus : [1]).map(line => {
           const range = excerpt(files.get(file)!, line);
