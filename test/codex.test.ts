@@ -143,6 +143,7 @@ it("guards the entire Codex patch, including move destinations, before any write
     await patch("*** Delete File: ../../.env"),
     await patch("*** Add File: linked/new.ts"),
     await patch("*** Add File: .ssh/config"),
+    await patch("*** Add File: .codex/auth.json"),
     await patch("*** Update File: old.ts\n*** Move to: /config/github-app.pem"),
     await patch("*** Unknown: file"),
     await guard("Bash", "pwd", "require_escalated"),
@@ -192,4 +193,20 @@ it("reports parsed readiness without returning account details or inferring sign
   });
   expect((await probe("unrecognized")).signedIn).toBeNull();
   expect((await probe("Not logged in")).signedIn).toBe(false);
+});
+
+it("keeps one-shots offline and requires the native proxy for an explicit host list", async () => {
+  const { nativeProfile, profileArgs } = await import("../src/runtimes/codex/sandbox.js");
+  const policy = { rules: [{ kind: "read", path: "/test/private" }], sandbox: {
+    writable: [], allowedHosts: ["github.com", "*.githubusercontent.com"],
+  } } as const;
+  const args = profileArgs(nativeProfile(policy));
+  expect(args.slice(0,2)).toEqual(["--enable","network_proxy"]);
+  expect(args.at(-1)).toContain('"*.githubusercontent.com"="allow"');
+  expect(args.at(-1)).toContain('allow_local_binding=false,allow_upstream_proxy=false');
+  expect(profileArgs(nativeProfile(policy,true)).at(-1)).toContain("network={enabled=false}");
+  expect(() => profileArgs(nativeProfile({rules: policy.rules, sandbox: {writable:[],outsideCommands:["gh *"]}}))).toThrow(/command/);
+  for (const host of ["*", "localhost", "127.0.0.1", "example.com/path", "example.com:443", "bad\nname"]) {
+    expect(() => nativeProfile({ rules: policy.rules, sandbox: {writable:[],allowedHosts:[host]} })).toThrow(/domain/);
+  }
 });

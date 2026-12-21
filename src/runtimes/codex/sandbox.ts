@@ -10,7 +10,14 @@ import type { SandboxSupport } from "../../sessions/sandbox.js";
 // Structural subset of #260. Until its policy builder lands, use the same
 // credential, protected-write and state locations as the session settings.
 type Rule = { readonly kind: "read" | "edit"; readonly path: string } | { readonly kind: "command"; readonly pattern: string };
-type Policy = { readonly rules: readonly Rule[] | null; readonly sandbox: { readonly writable: readonly string[] } | null };
+type Policy = {
+  readonly rules: readonly Rule[] | null;
+  readonly sandbox: {
+    readonly writable: readonly string[];
+    readonly allowedHosts?: readonly string[];
+    readonly outsideCommands?: readonly string[];
+  } | null;
+};
 
 function absolute(path: string) {
   const full = path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
@@ -57,16 +64,25 @@ export function nativeProfile(policy: Policy, readOnly = false) {
       filesystem[path] = "write";
     }
   }
-  // No direct egress or unconfined command exceptions. A command rule cannot
-  // be translated to a filesystem permission. Keep it visible to the caller.
-  return { extends: readOnly ? ":read-only" : ":workspace", filesystem, network: { enabled: false }, commands };
+  const hosts = readOnly ? [] : [...new Set(policy.sandbox?.allowedHosts ?? [])];
+  for (const host of hosts) {
+    if (host.length > 253 || !/^(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(host) ||
+        /\.(localhost|local)$/i.test(host)) throw new Error("Unsupported Codex network domain");
+  }
+  return { extends: readOnly ? ":read-only" : ":workspace", filesystem, hosts, commands,
+    outsideCommands: policy.sandbox?.outsideCommands ?? [] };
 }
 
 export function profileArgs(profile: ReturnType<typeof nativeProfile>) {
-  if (profile.commands.length) throw new Error("Codex cannot enforce native command exclusions");
+  if (profile.commands.length || profile.outsideCommands.length)
+    throw new Error("Codex cannot enforce native command exclusions");
   const files = Object.entries(profile.filesystem).map(([key,mode]) => JSON.stringify(key) + "=" + JSON.stringify(mode));
-  return ["-c", 'default_permissions="klyro"', "-c",
-    'permissions.klyro={extends=' + JSON.stringify(profile.extends) + ',filesystem={' + files.join(",") + '},network={enabled=false}}'];
+  const domains = profile.hosts.map(host => JSON.stringify(host) + '="allow"');
+  const network = domains.length
+    ? 'enabled=true,proxy_url="http://127.0.0.1:0",enable_socks5=false,allow_local_binding=false,allow_upstream_proxy=false,domains={' + domains.join(",") + '}'
+    : 'enabled=false';
+  return [...(domains.length ? ["--enable", "network_proxy"] : []), "-c", 'default_permissions="klyro"', "-c",
+    'permissions.klyro={extends=' + JSON.stringify(profile.extends) + ',filesystem={' + files.join(",") + '},network={' + network + '}}'];
 }
 
 export function sessionProfile(settingsFile?: string, readOnly = false) {
