@@ -1,5 +1,5 @@
 import { editFormat } from "../../edit-proposal.js";
-import { piPhase } from "../../pi-phase.js";
+import { piPhase, type PiSignal } from "../../pi-phase.js";
 import { ProposalFailure, proposalFailure, recoverCapacity, previewWait } from "../../proposal-json.js";
 import { projectContext, projectPolicy, selectionPrompt, type ProjectOptions } from "../../project-context.js";
 import { z } from "zod";
@@ -38,11 +38,14 @@ export async function proposeLocalEdits(run: Runner, worktree: WorktreeGit, conf
     (paths.includes(path) ? files : refs).set(path, text);
   }
   const started = Date.now();
-  const ask = (prompt: string, selected?: Awaited<ReturnType<typeof projectContext>>) => recoverCapacity(() => askLocal(run, config, {
-    ...(selected ? {editScope: {targets: paths, sources: files, inspect: false}} : {}),
-    prompt, model: null, ...(config.server === "rec" ? {firstUpdateMs: 1800000} : {}), timeoutMs: 600000, idleTimeout: true,
-    env: Object.fromEntries(Object.entries(env).filter((kv): kv is [string, string] => typeof kv[1] === "string")),
-  }), previewWait(report)).catch(error => {
+  const ask = (signal: PiSignal, prompt: string, selected?: Awaited<ReturnType<typeof projectContext>>) => recoverCapacity(() => {
+    signal("attempt");
+    return askLocal(run, config, { signal,
+      ...(selected ? {editScope: {targets: paths, sources: files, inspect: false}} : {}),
+      prompt, model: null, ...(config.server === "rec" ? {firstUpdateMs: 1800000} : {}), timeoutMs: 600000, idleTimeout: true,
+      env: Object.fromEntries(Object.entries(env).filter((kv): kv is [string, string] => typeof kv[1] === "string")),
+    });
+  }, previewWait(report, signal)).catch(error => {
     const details = error instanceof ProposalFailure ? error.diagnostic : { reason: "inference_failed" };
     throw new ProposalFailure({ ...details, head, model: config.model, ok: false, applied: false, elapsedMs: Date.now() - started,
       contextFiles: [...refs.keys()], stage: selected ? "generation" : "selection", skillSelection: selected?.skillSelection, guidance: Object.keys(selected?.guidance ?? {}) },
@@ -50,7 +53,7 @@ export async function proposeLocalEdits(run: Runner, worktree: WorktreeGit, conf
   });
   let selectionUsage: Awaited<ReturnType<typeof ask>>["usage"] | undefined;
   const context = await projectContext(git, head, paths, options, async (catalog, routing) => {
-    const selection = await piPhase("selection", report, () => ask(selectionPrompt(task, paths, catalog, routing, "worker", files)));
+    const selection = await piPhase("selection", report, signal => ask(signal, selectionPrompt(task, paths, catalog, routing, "worker", files)));
     selectionUsage = selection.usage;
     return selection.reply;
   });
@@ -60,7 +63,7 @@ export async function proposeLocalEdits(run: Runner, worktree: WorktreeGit, conf
     editFormat(paths),
     JSON.stringify({ task, files: Object.fromEntries(files), readOnlyContext: refs.size ? Object.fromEntries(refs) : undefined, guidance: context.guidance }),
   ].join("\n");
-  const result = await piPhase("generation", report, () => ask(prompt, context));
+  const result = await piPhase("generation", report, signal => ask(signal, prompt, context));
   if (selectionUsage) {
     for (const key of Object.keys(selectionUsage) as (keyof typeof selectionUsage)[])
       result.usage[key] += selectionUsage[key];

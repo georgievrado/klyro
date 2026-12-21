@@ -1,3 +1,4 @@
+import type { PiSignal } from "./pi-phase.js";
 import { randomInt } from "node:crypto";
 import { editStream, repetitionGuard, type EditScope } from "./pi-guard.js";
 /** Never forward a native parse exception: it may quote private model output. */
@@ -29,7 +30,7 @@ export function proposalFailure(error: unknown, reply: string, metadata: Record<
 }
 
 /** Capture only the session identifier and counters, even if the runner discards stdout. */
-export function piTrace(scope?: EditScope) {
+export function piTrace(scope?: EditScope, signal?: PiSignal) {
   const repeats = repetitionGuard();
   let rejection: {block: number; detail: string} | undefined;
   const valid = scope && editStream(scope, (block, detail) => { rejection = {block, detail}; });
@@ -66,6 +67,7 @@ export function piTrace(scope?: EditScope) {
           else if (part.type === "text_delta" && valid && !valid(part.delta)) interrupted = "invalid_edit_stream";
           if (interrupted) throw new Error("Stopped Pi stream");
           lastProgress = performance.now();
+          signal?.("update");
           progress?.();
         }
       }
@@ -98,8 +100,9 @@ export async function recoverCapacity<T>(run: () => Promise<T>, wait: (ms: numbe
   }
 }
 
-export function previewWait(report?: (line: string) => void) {
+export function previewWait(report?: (line: string) => void, signal?: PiSignal) {
   return async (ms: number) => {
+    signal?.("queue");
     report?.("Pi queue full. Retrying in " + Math.ceil(ms / 1000) + " seconds.\n");
     await new Promise(resolve => setTimeout(resolve, ms));
     return true;

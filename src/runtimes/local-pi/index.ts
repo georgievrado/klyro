@@ -63,7 +63,7 @@ export function readReply(stdout: string, local: LocalSettings) {
     ok: true as const, model: result.model, reply, usage: result.usage, costUsd: 0 };
 }
 
-export async function askLocal(run: Runner, config: LocalSettings, input: AskInput & { idleTimeout?: boolean; firstUpdateMs?: number; editScope?: EditScope }, clock: Pick<Clock, "now"> = systemClock) {
+export async function askLocal(run: Runner, config: LocalSettings, input: AskInput & { signal?: import("../../pi-phase.js").PiSignal; idleTimeout?: boolean; firstUpdateMs?: number; editScope?: EditScope }, clock: Pick<Clock, "now"> = systemClock) {
   const local = settings.parse(config);
   if ((input.model !== null && input.model !== local.model) || !input.prompt.trim()) throw new Error("Expected a prompt and the configured model");
   const deadline = clock.now() + input.timeoutMs;
@@ -90,7 +90,7 @@ export async function askLocal(run: Runner, config: LocalSettings, input: AskInp
       await writeFile(join(cwd, "models.json"), JSON.stringify({ providers: { local: provider } }), { mode: 0o600, flag: "wx" });
       flags.push("--provider", "local", "--model", local.model);
     }
-    const trace = piTrace(input.editScope);
+    const trace = piTrace(input.editScope, input.signal);
     const result = await run(local.server === "rec" ? "rec" : "pi", flags,
       { cwd, env, input: input.prompt, ...(input.firstUpdateMs !== undefined ? {firstUpdateMs: input.firstUpdateMs} : {}),
         timeoutMs: input.idleTimeout ? input.timeoutMs : remaining(), idleTimeout: !!input.idleTimeout, keepLine: trace.keepLine });
