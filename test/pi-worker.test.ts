@@ -113,6 +113,7 @@ it("pauses between actions, restores the private edit, and receives manager guid
     const result = await work(run,root,job,false,false,()=>{});
     expect(result.status).toBe("review");
     expect(f.prompts[1]).toContain("check edge cases");
+    expect(result.steps).toBe(2);
     expect(f.sessions[0]).toBe(f.sessions[1]);
     expect(await readFile(result.patch!, "utf8")).toContain("+fixed");
   } finally { await rm(root,{recursive:true,force:true}); }

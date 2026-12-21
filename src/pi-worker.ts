@@ -90,7 +90,7 @@ export async function work(run: Runner, stateDir: string, job: Job, escalate: bo
     await rm(join(root, "pause"), {force:true});
     if (message) {
       s.manager = (s.manager + message).slice(-8000);
-      s.failures = s.steps = 0;
+      if (s.status === "blocked" || s.status === "review") s.failures = s.steps = 0;
       await rm(join(root, "review.patch"), {force:true});
     }
     async function save(status: string) {
