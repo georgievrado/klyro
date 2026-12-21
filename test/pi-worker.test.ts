@@ -126,6 +126,9 @@ it("reserves the last three turns for edits and repair even after productive sea
     const f = fixture([1,1,0],[...Array(10).fill('{"search":"broken"}'),fix("broken","wrong"),fix("wrong","fixed")]);
     const result = await work(f.run,root,job,true,false,()=>{});
     expect(f.prompts[9]).toContain("Only edits are accepted");
+    expect(f.prompts[0]).toContain("search the scoped source");
+    expect(f.prompts[0]).toContain("imports with their uses");
+    expect(f.prompts[9]).not.toContain("search the scoped source");
     expect(result.history.slice(-3)).toEqual(["flint failed action","flint edit","flint edit"]);
     expect(result.tests).toEqual([1,1,0]);
     expect(result.status).toBe("review");
