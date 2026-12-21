@@ -55,3 +55,15 @@ it("passes scoped routing rules to automatic selection before loading skill bodi
   const forced = await projectContext(scoped, "head", [], { skills: ["check"] });
   expect(forced.skillSelection).toEqual({ mode: "explicit", names: ["check"] });
 });
+
+it("allows workflow and specialist skills together and bounds automatic selection", async () => {
+  const names = ["workflow", "minimal", "style", "testing", "safety"];
+  const project = async (...args: string[]) => args[0] === "cat-file"
+    ? "---\nname: " + names[Number(args[2])] + "\ndescription: Example guide\n---\nBody"
+    : names.map((name, i) => "100644 blob " + i + "\t.agents/skills/" + name + "/SKILL.md\0").join("");
+  const context = await projectContext(project, "head", ["src/a.ts"], {}, async () => JSON.stringify(names));
+  expect(context.skillSelection.names).toEqual(names);
+  expect(Object.keys(context.guidance ?? {})).toHaveLength(5);
+  await expect(projectContext(project, "head", [], {}, async () => JSON.stringify([...names, ...names])))
+    .rejects.toThrow("Unexpected skill selection");
+});

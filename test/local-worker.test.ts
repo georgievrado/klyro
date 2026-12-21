@@ -30,14 +30,16 @@ function fixture(mode = "100644", text = "return a-b;", last = head) {
   return git;
 }
 
-const run: Runner = async (_, args, options) => {
+const responder = (proposal: typeof edit): Runner => async (_, args, options) => {
   if (args[0] === "status") return ok(JSON.stringify({ ready: true, model: "flint", endpoint: "http://127.0.0.1:11500/v1", context: 262144 }));
   expect(args).toContain("--no-tools");
   expect(options?.input).toContain("return a-b;");
   const message = { role: "assistant", provider: "rec", model: "flint", stopReason: "stop", usage,
-    content: [{ type: "text", text: JSON.stringify({ edits: [edit] }) }] };
+    content: [{ type: "text", text: JSON.stringify({ edits: [proposal] }) }] };
   return ok([{ type: "session" }, { type: "message_end", message }, { type: "agent_end" }].map(e => JSON.stringify(e)).join("\n"));
 };
+
+const run = responder(edit);
 
 it("returns a proposal bound to the committed files with local usage", async () => {
   expect(await proposeLocalEdits(run, fixture(), local, "fix add", [file], {}))
@@ -57,4 +59,10 @@ it("refuses unsafe selections and nonregular or oversized sources before inferen
     await expect(proposeLocalEdits(never, git, local, "fix", [file], {})).rejects.toThrow(/regular tracked|UTF-8/);
   }
   expect(never).not.toHaveBeenCalled();
+});
+
+it("reports an extra blank line where a replacement meets the original final newline", async () => {
+  const trailing = responder({ file, before: "a-b;", after: "a+b;\n" });
+  const proposal = await proposeLocalEdits(trailing, fixture("100644", "return a-b;\n"), local, "fix", [file], {});
+  expect(proposal.warnings).toEqual(["Check for a new blank line at EOF in " + file]);
 });
