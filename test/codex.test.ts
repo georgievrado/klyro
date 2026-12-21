@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { parseConfig } from "../src/config.js";
@@ -25,7 +25,7 @@ it("uses the role rules, lifecycle hooks and native approval policy", async () =
   expect(args.slice(0, 5)).toEqual(["codex", "--sandbox", "workspace-write", "--ask-for-approval", "on-request"]);
   expect(args.join(" ")).toContain("Klyro");
   expect(args.join(" ")).toContain("owner additions");
-  expect(args.join(" ")).toContain("hook guard-bash");
+  expect(args.join(" ")).toContain("hook guard-codex");
   expect(args.join(" ")).not.toContain("bypass-approvals");
 });
 it("resumes only a thread with matching Codex session metadata and folder", async () => {
@@ -44,8 +44,8 @@ it("resumes only a thread with matching Codex session metadata and folder", asyn
 it("requires enabled, trusted hooks for the actual Klyro executable", async () => {
   const { pendingHooks } = await import("../src/runtimes/codex/trust.js");
   const hooks = ["sessionStart", "userPromptSubmit", "preToolUse", "stop"].map((eventName, i) => ({
-    eventName, source: "sessionFlags", enabled: true, trustStatus: "trusted", matcher: i === 2 ? "^Bash$" : null,
-    command: "'node' 'bin' hook " + ["session-start", "prompt", "guard-bash", "stop"][i],
+    eventName, source: "sessionFlags", enabled: true, trustStatus: "trusted", matcher: null,
+    command: "'node' 'bin' hook " + ["session-start", "prompt", "guard-codex", "stop"][i],
   }));
   expect(pendingHooks(hooks, "node", "bin")).toEqual([]);
   expect(pendingHooks(hooks, "node", "other")).toHaveLength(4);
@@ -109,4 +109,31 @@ it("keeps Codex menus manual and ignores answered prompts and numbered prose", (
   expect(screen.state("1. build\n2. test")).toBe("running");
   expect(screen.state("Do you trust this folder?\n› 1. Yes, trust this folder\n  2. Exit")).toBe("needs-trust");
   expect(screen.boxShowsMenu("› /model   choose model\n  /exit   exit\n› /")).toBe(true);
+});
+
+it("guards the entire Codex patch, including move destinations, before any write", async () => {
+  const { runGuardHook } = await import("../src/plugin/guard-hook.js");
+  const root = await tempDir();
+  await mkdir(join(root, "src"));
+  await symlink(await tempDir(), join(root, "src", "linked"), "dir");
+  const guard = (tool_name: string, command: string, sandbox_permissions?: string) =>
+    runGuardHook("guard-codex", { KLYRO_ROLE: "worker", KLYRO_ROOT: root }, JSON.stringify({
+      hook_event_name: "PreToolUse", tool_name, cwd: join(root, "src"), tool_input: { command, sandbox_permissions },
+    }), "/state", "/config");
+  const patch = (op: string) => guard("apply_patch", "*** Begin Patch\n*** Add File: ok.ts\n+ok\n" + op + "\n*** End Patch\n");
+  expect(await patch("*** Delete File: old.ts")).toBe("");
+  expect(await guard("Bash", "pwd")).toBe("");
+  for (const output of [
+    await patch("*** Delete File: ../../.env"),
+    await patch("*** Add File: linked/new.ts"),
+    await patch("*** Add File: .ssh/config"),
+    await patch("*** Update File: old.ts\n*** Move to: /config/github-app.pem"),
+    await patch("*** Unknown: file"),
+    await guard("Bash", "pwd", "require_escalated"),
+    await guard("Bash", "gh pr merge 1"),
+    await guard("unknown", "pwd"),
+    await runGuardHook("guard-codex", {}, "{", "/state", "/config"),
+  ]) {
+    expect(JSON.parse(output).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "deny" });
+  }
 });

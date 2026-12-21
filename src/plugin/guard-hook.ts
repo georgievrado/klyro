@@ -1,3 +1,4 @@
+import { codexCalls, codexHooksAdapter } from "../runtimes/codex/hooks.js";
 import { appendBudget } from "../github/budget.js";
 import { configFileIn, type Env } from "../paths.js";
 import { CLAUDE_CODE_HOOKS } from "../runtimes/claude-code/hooks.js";
@@ -26,7 +27,7 @@ const loadBudgetGuard: BudgetLoader = async () => {
  * `bin.ts` runs them without loading the whole CLI; `klyro hook guard-*`
  * runs the same code.
  */
-export const GUARD_HOOKS: ReadonlySet<string> = new Set(["guard-bash", "guard-file"]);
+export const GUARD_HOOKS: ReadonlySet<string> = new Set(["guard-bash", "guard-file", "guard-codex"]);
 
 /**
  * The hook's stdout: a deny decision as JSON, or "" when the call may run. Unreadable input counts as empty.
@@ -44,23 +45,29 @@ export async function runGuardHook(
   now: () => number = Date.now,
   loadBudget: BudgetLoader = loadBudgetGuard,
 ): Promise<string> {
-  const event = CLAUDE_CODE_HOOKS.event(hook, stdin);
-  if (event?.kind !== "tool-call") return "";
-  const context = guardContext(env, event.cwd, stateDir, configDir);
-  let reason: string | undefined;
-  if (event.tool === "shell") {
-    const { command } = event;
-    // The sandbox ignores this retry already (allowUnsandboxedCommands: false); refused here too, with the reason.
-    reason =
-      event.outsideSandbox
-        ? "Klyro sessions never run a command outside the sandbox; run it inside, or ask your manager if it cannot work there."
-        : guardBash(command, env.KLYRO_ROLE, context);
-    if (reason === undefined) reason = await budgetReason(command, env, stateDir, configDir, now, loadBudget);
-    if (reason === undefined) recordGhCalls(command, env, stateDir, now);
-  } else if (event.tool === "read" || event.tool === "write") {
-    reason = event.path !== undefined ? guardFile(event.path, context) : undefined;
+  const codex = hook === "guard-codex";
+  const adapter = codex ? codexHooksAdapter : CLAUDE_CODE_HOOKS;
+  const events = codex ? codexCalls(stdin, env.KLYRO_ROOT) : [adapter.event(hook, stdin)];
+  if (!events.length) return adapter.reply(hook, { kind: "deny", reason: "Unsupported or incomplete Codex tool call" });
+  for (const event of events) {
+    if (event?.kind !== "tool-call") continue;
+    const context = guardContext(env, event.cwd, stateDir, configDir);
+    let reason: string | undefined;
+    if (event.tool === "shell") {
+      const { command } = event;
+      // The sandbox ignores this retry already (allowUnsandboxedCommands: false); refused here too, with the reason.
+      reason =
+        event.outsideSandbox
+          ? "Klyro sessions never run a command outside the sandbox; run it inside, or ask your manager if it cannot work there."
+          : guardBash(command, env.KLYRO_ROLE, context);
+      if (reason === undefined) reason = await budgetReason(command, env, stateDir, configDir, now, loadBudget);
+      if (reason === undefined) recordGhCalls(command, env, stateDir, now);
+    } else if (event.tool === "read" || event.tool === "write") {
+      reason = event.path !== undefined ? guardFile(event.path, context) : undefined;
+    }
+    if (reason !== undefined) return adapter.reply(hook, { kind: "deny", reason });
   }
-  return CLAUDE_CODE_HOOKS.reply(hook, reason === undefined ? { kind: "none" } : { kind: "deny", reason });
+  return "";
 }
 
 /**

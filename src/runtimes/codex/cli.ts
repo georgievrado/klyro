@@ -25,7 +25,7 @@ export function hookCommands(node: string, bin: string) {
   return [
     hook("SessionStart", "session-start"),
     hook("UserPromptSubmit", "prompt"),
-    hook("PreToolUse", "guard-bash", "^Bash$"),
+    hook("PreToolUse", "guard-codex"),
     hook("Stop", "stop"),
   ];
 }

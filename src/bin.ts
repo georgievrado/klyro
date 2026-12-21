@@ -4,7 +4,7 @@ import { runFastHook } from "./plugin/fast-hooks.js";
 import { safeText } from "./text.js";
 
 /** The PreToolUse guards (GUARD_HOOKS in plugin/guard-hook.ts): they run before every Bash and file tool call. */
-const GUARD_HOOKS = ["guard-bash", "guard-file"];
+const GUARD_HOOKS = ["guard-bash", "guard-file", "guard-codex"];
 const [, , command, hook] = process.argv;
 
 async function readStdin(): Promise<string> {

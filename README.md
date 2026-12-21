@@ -324,4 +324,4 @@ Claude Code remains the default. To try the existing one-shot blind pick with a 
 }
 ```
 
-Doctor checks the CLI, sign-in and hook feature. Interactive manager, worker, triage and helper sessions remain unavailable pending full policy enforcement and the shared runtime suite. No hook or folder trust is granted automatically. Codex does not load Claude plugins or accept Claude permission modes. Keep the existing independent review and security gates.
+Doctor checks the CLI, sign-in, hook feature and trusted session commands. The preview guard checks shell commands and all file paths in a Codex patch. Unrecognized tools are refused. Interactive manager, worker, triage and helper sessions remain unavailable pending full policy enforcement and the shared runtime suite. No hook or folder trust is granted automatically. Codex does not load Claude plugins or accept Claude permission modes. Keep the existing independent review and security gates.
