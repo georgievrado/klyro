@@ -184,11 +184,21 @@ it("allows rereading loaded instructions without adding them to the test snapsho
 it("explains trailing JSON without copying private model output into feedback", async () => {
   const root = await mkdtemp(join(tmpdir(),"pi-format-"));
   try {
-    const f = fixture([1,0],['{"search":"private-query"}]',fix("broken","fixed")]);
+    const f = fixture([1,0],['{"search":"private-query"}]]',fix("broken","fixed")]);
     const result = await work(f.run,root,job,true,false,()=>{});
     expect(f.prompts[1]).toContain("End at the closing brace");
     expect(f.prompts[1]).not.toContain("private-query");
     expect(result.status).toBe("review");
     expect(result.model).toBe("flint");
   } finally { await rm(root,{recursive:true,force:true}); }
+});
+
+it("recovers a stray closing bracket only on a single scoped read or search", () => {
+  const files = new Map([["a","hello"]]);
+  expect(act('{"search":"hello"}]', files, ["a"])).toContain("hello");
+  expect(act('{"read":"a"}]', files, ["a"])).toContain("hello");
+  for (const invalid of ['{"read":"other"}]', '{"search":"hello"}]]', '{"read":"a"}{"read":"a"}]',
+      '{"edits":[{"file":"a","before":"hello","after":"bad"}]}]'])
+    expect(() => act(invalid, files, ["a"])).toThrow();
+  expect(files.get("a")).toBe("hello");
 });

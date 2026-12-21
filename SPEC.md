@@ -915,6 +915,8 @@ The optional local-pi kind accepts either an existing Rec Flint server or a conf
 
 ### Supervised Pi implementation sessions
 
+A single extra closing bracket after a valid read or search is tolerated. Edits always require a well-formed proposal.
+
 Pi owns implementation, local testing and revisions exclusively through the review handoff. Managers coordinate and independent reviewers report findings without parallel implementation. A paused or interrupted worker retains its claim until resumed or explicitly released. After review and handoff or cancellation the owner runs `klyro pi-release <session>` to relinquish the claim. A released worker can only resume after reacquiring the slot. The checkpoint records per-call model usage including failed actions and retries, marking unavailable counts unknown. Local input includes cache reads and writes. Codex input includes cached reads.
 
 An owner may start or resume a ticket-scoped Pi session against a pinned revision. Klyro brokers reads and exact replacements in a private snapshot, runs owner-defined tests offline in Docker and returns failures for correction. Only a passing change becomes a review patch. Existing repository hooks, publication and independent verification remain with the normal pipeline. Remote escalation requires explicit consent.
