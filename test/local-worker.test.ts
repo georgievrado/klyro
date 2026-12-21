@@ -47,7 +47,9 @@ it("returns a proposal bound to the committed files with local usage", async () 
 });
 
 it("discards a stale proposal", async () => {
-  await expect(proposeLocalEdits(run, fixture(undefined, undefined, "c".repeat(40)), local, "fix", [file], {})).rejects.toThrow("HEAD changed");
+  await expect(proposeLocalEdits(run, fixture(undefined, undefined, "c".repeat(40)), local, "fix", [file], {})).rejects.toMatchObject({
+    diagnostic: { reason: "stale_source", applied: false, head, elapsedMs: expect.any(Number), skillSelection: { names: [] } },
+  });
 });
 
 it("refuses unsafe selections and nonregular or oversized sources before inference", async () => {

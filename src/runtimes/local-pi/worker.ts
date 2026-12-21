@@ -71,7 +71,10 @@ export async function proposeLocalEdits(run: Runner, worktree: WorktreeGit, conf
       elapsedMs: Date.now() - started, usage: result.usage, skillSelection: context.skillSelection,
       guidance: Object.keys(context.guidance ?? {}) });
   }
-  if ((await git("rev-parse", "--verify", "HEAD")).trim() !== head) throw new Error("HEAD changed. Retry with the current revision.");
+  if ((await git("rev-parse", "--verify", "HEAD")).trim() !== head)
+    throw new ProposalFailure({ head, model: result.model, session: result.session, elapsedMs: Date.now() - started,
+      usage: result.usage, skillSelection: context.skillSelection, guidance: Object.keys(context.guidance ?? {}),
+      ok: false, applied: false, stage: "validation", reason: "stale_source" }, "HEAD changed. Retry with the current revision.");
   const warnings = edits.flatMap(({ file, before, after }) => {
     const source = files.get(file)!;
     const tail = source.slice(source.indexOf(before) + before.length);

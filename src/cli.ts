@@ -1,3 +1,4 @@
+import { registerPiWorker } from "./pi-worker.js";
 import { ProposalFailure } from "./proposal-json.js";
 import { askLocal } from "./runtimes/local-pi/index.js";
 import { proposeLocalEdits } from "./runtimes/local-pi/worker.js";
@@ -102,6 +103,7 @@ export function buildProgram(deps: ProgramDeps = defaultDeps()): Command {
     // The GitHub budget record names the command that spent each call (src/github/budget.ts).
     .hook("preAction", (_program, action) => setBudgetCommand(commandPath(action)));
 
+  registerPiWorker(program, deps);
   program
     .command("doctor")
     .description("Check that Klyro's tools, config, state and GitHub access are in place")

@@ -58,6 +58,7 @@ export const CRYPTO_INVENTORY = [
       "src/github/linked-cache.ts",
       "src/github/search-cache.ts",
       "src/identity/store.ts",
+      "src/pi-worker.ts",
       "src/pipeline/acceptance.ts",
       "src/pipeline/clerk.ts",
       "src/pipeline/held-findings.ts",

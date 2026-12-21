@@ -1,3 +1,5 @@
+import { launchPi } from "../pi-worker.js";
+import { controlPi, listPi } from "../pi-control.js";
 import { join } from "node:path";
 import type { Command } from "commander";
 import { systemClock } from "../clock.js";
@@ -33,9 +35,18 @@ export function registerSessionCommands(program: Command, deps: ContextDeps, io:
   session
     .command("start <role> <issue>")
     .description("Start a worker for a ticket (in its own git worktree) or a manager for a track")
+    .option("--pi <manifest>", "run an owner-approved Pi worker in the foreground")
+    .option("--escalate", "allow Pi fallback to Codex Terra and Astra")
     .option("--prompt <text>", "the first message, in place of the default")
     .option("--track <issue>", "for a worker: the track its ticket belongs to, so `klyro worker ask` reaches its manager")
-    .action(async (role: string, issue: string, options: { prompt?: string; track?: string }) => {
+    .action(async (role: string, issue: string, options: { prompt?: string; track?: string; pi?: string; escalate?: boolean }) => {
+      if (options.pi) {
+        if (role !== "worker" || options.prompt) throw new Error("Pi requires a worker and a manifest task");
+        const result = await launchPi(deps, options.pi, !!options.escalate, false, io.out, issue, options.track);
+        if (result.status !== "review") throw new Error("Pi worker " + result.status);
+        return;
+      }
+      if (options.escalate) throw new Error("--escalate requires --pi");
       if (role !== "manager" && role !== "worker") throw new Error(`role must be manager or worker, not "${role}"; \`klyro triage\` starts the triage session`);
       const ref = parseTicketRef(issue);
       const svc = await service();
@@ -55,9 +66,11 @@ export function registerSessionCommands(program: Command, deps: ContextDeps, io:
     .option("--json", "print as JSON")
     .action(async (options: { json?: boolean }) => {
       const views = await (await service()).list();
+      const pi = await listPi(deps.paths.stateDir);
       // Times as ISO, as the web API sends them.
-      if (options.json) return print(JSON.stringify(views.map((v) => (v.activity !== undefined ? { ...v, activity: activityJson(v.activity) } : v)), null, 2));
-      if (views.length === 0) return print("No sessions. `klyro session start worker owner/repo#123` starts one.");
+      if (options.json) return print(JSON.stringify([...pi, ...views.map((v) => (v.activity !== undefined ? { ...v, activity: activityJson(v.activity) } : v))], null, 2));
+      for (const v of pi) print([v.record.name, v.record.ref, v.model, v.phase].join(" "));
+      if (!pi.length && views.length === 0) return print("No sessions. `klyro session start worker owner/repo#123` starts one.");
       const now = (deps.clock ?? systemClock).now();
       for (const v of views) print(formatView(v, now));
     });
@@ -74,6 +87,7 @@ export function registerSessionCommands(program: Command, deps: ContextDeps, io:
     .command("send <session> <message...>")
     .description("Type a message into a session and submit it; the session is a name or its issue")
     .action(async (name: string, words: string[]) => {
+      if (await controlPi(deps.paths.stateDir, name, words.join(" "))) return print("Queued for the next Pi turn.");
       const sent = await (await service()).send(name, words.join(" "));
       print(`Sent to ${sent.record.name}.`);
     });
@@ -147,6 +161,7 @@ export function registerSessionCommands(program: Command, deps: ContextDeps, io:
     .option("--keep-worktree", "keep the worker's worktree and branch for a later start")
     .option("--force", "remove the worktree even with uncommitted changes, which are lost")
     .action(async (name: string, options: { keepWorktree?: boolean; force?: boolean }) => {
+      if (await controlPi(deps.paths.stateDir, name)) return print("Pause requested at the next Pi turn.");
       const stopped = await (await service()).stop(name, {
         keepWorktree: options.keepWorktree === true,
         force: options.force === true,

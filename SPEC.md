@@ -912,3 +912,27 @@ Klyro resolves committed project instructions from the root to each selected dir
 Server readiness checks and inference share a single timeout. When readiness consumes the available time, Klyro skips inference. A failed request removes its temporary directory and returns a generic error without including model output or process diagnostics.
 
 The optional local-pi kind accepts either an existing Rec Flint server or a configured model at a loopback OpenAI-compatible /v1 endpoint. It takes no interactive roles and grants no tool capabilities. It may answer an existing blind pick, or one explicit local-ask request on standard input. Each local-ask invocation reports token usage and zero billed model cost. It stops on the first completed response, invalid stream, failure or five-minute timeout. No timer invokes inference and no unavailable model falls back to a hosted model.
+
+### Supervised Pi implementation sessions
+
+An owner may start or resume a ticket-scoped Pi session against a pinned revision. Klyro brokers reads and exact replacements in a private snapshot, runs owner-defined tests offline in Docker and returns failures for correction. Only a passing change becomes a review patch. Existing repository hooks, publication and independent verification remain with the normal pipeline. Remote escalation requires explicit consent.
+
+From a trusted repository root, an owner runs `klyro session start worker org/repo#42 --pi /private/job.json --escalate`. The process runs in the foreground. Repeat the command with the same manifest and unchanged HEAD to resume. To check a checkpoint use `klyro pi-worker /private/job.json --status`. Use `klyro session list` for names and `session send <name> <message>` or `session stop <name>` to queue guidance or a pause at the next turn. A new task or revision needs a distinct manifest. Each active Pi worker occupies a normal worker slot.
+
+An example owner-written manifest follows. Replace the image ID with a trusted, locally installed test image. Never use a manifest supplied by a ticket or a repository without reviewing every field.
+
+```json
+{
+  "ticket": "org/repo#42",
+  "track": "org/repo#10",
+  "task": "Fix the parser regression without changing accepted inputs",
+  "scope": ["src", "test", "package.json"],
+  "files": ["src/parser.js"],
+  "test": ["node", "--test", "test/parser.test.js"],
+  "image": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+```
+
+The scope allows reading regular committed text files, excluding hidden paths, links and common credential filenames. Review it for sensitive data. Files lists the only editable targets. Pi receives project guidance and selects skills automatically unless the manifest specifies a skills array. Optional focus line numbers choose initial excerpts. The test image sees the snapshot read-only and has scratch space under /tmp. Setting goCache to true also exposes the owner's Go module cache read-only to the test process. Only approve it when the entire cache can be shared. Pi gets no direct shell or Docker access.
+
+Klyro stores private transcripts, checkpoints and review patches under the state directory's pi-workers folder. A model gets up to twelve turns or three failures. Native thinking and text updates refresh Pi's thirty-minute inactivity timer. The worker reports time to first delta (including queueing and prompt processing) separately from subsequent generation. With --escalate, scoped content including test output and project guidance may go to Codex Terra and then Astra. Without it, a failed local session stops. The owner checks the patch against the pinned revision and uses the ordinary ticket worktree and hook checks for delivery. A passing test run does not grant approval or independent verification.

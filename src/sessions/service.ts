@@ -1,3 +1,4 @@
+import { listPi } from "../pi-control.js";
 import { createHash } from "node:crypto";
 import { recordSent } from "../away.js";
 import { readFile, realpath, rm } from "node:fs/promises";
@@ -247,16 +248,31 @@ export class SessionService {
     return this.locked(() => this.startWorkerLocked(ref, options));
   }
 
-  private async startWorkerLocked(ref: TicketRef, options: StartOptions): Promise<SessionView> {
-    const name = SessionService.nameFor("worker", ref);
-    await this.refuseIfRunning(name);
-    const working = (await this.list()).filter((v) => v.record.role === "worker" && LIVE.has(v.state)).length;
+  /** Publish the Pi reservation under the same capacity lock as a tmux launch. */
+  reservePi(ticket: string, id: string, publish: () => Promise<void>): Promise<void> {
+    return this.locked(async () => {
+      await this.checkWorkerSlot(ticket, "pi-" + id);
+      await publish();
+    });
+  }
+
+  private async checkWorkerSlot(ticket: string, exclude?: string) {
+    const workers = (await this.list()).filter(v => v.record.role === "worker" && LIVE.has(v.state));
+    const pi = (await listPi(this.deps.stateDir)).filter(v => v.state === "running" && v.record.name !== exclude);
+    if ([...workers, ...pi].some(v => v.record.ref === ticket)) throw new SessionError("Worker already running for " + ticket);
+    const working = workers.length + pi.length;
     const limit = this.deps.config.maxWorkingSessions;
     if (working >= limit) {
       throw new SessionError(
         `${working} workers are running, the most maxWorkingSessions allows (${limit}); stop one or raise the limit`,
       );
     }
+  }
+
+  private async startWorkerLocked(ref: TicketRef, options: StartOptions): Promise<SessionView> {
+    const name = SessionService.nameFor("worker", ref);
+    await this.refuseIfRunning(name);
+    await this.checkWorkerSlot(formatTicketRef(ref));
     // Before the worktree: a worker refused for a missing sandbox leaves nothing behind.
     const settings = await writeSessionSettings(this.deps, name, "worker");
     const worktree = await this.deps.workspaces.ensureWorktree(ref);

@@ -1,0 +1,116 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { runProcess, type Runner } from "../src/exec.js";
+import { act, work } from "../src/pi-worker.js";
+import { controlPi, listPi } from "../src/pi-control.js";
+import { jobSchema } from "../src/pi-sandbox.js";
+
+const job = jobSchema.parse({ ticket: "org/project#1", task: "fix", files: ["src/main.ts"], scope: ["src"],
+  test: ["node", "test.js"], image: "sha256:" + "a".repeat(64) });
+const ok = (stdout: string) => ({ code: 0, stdout, stderr: "" });
+const edit = (before: string, after: string) => ({ file: "src/main.ts", before, after });
+
+it("keeps edits atomic and restricts reads and writes to their separate scopes", () => {
+  const files = new Map([["src/main.ts", "one two two"], ["src/test.ts", "readonly"]]);
+  for (const path of ["../file", "/root", "src/.env", "src/foo.key", "src/local.env"])
+    expect(jobSchema.safeParse({...job, files: [path]}).success).toBe(false);
+  expect(act('{"search":"readonly"}', files, job.files)).toContain("src/test.ts");
+  expect(() => act('{"read":"../outside"}', files, job.files)).toThrow();
+  for (const invalid of [edit("two","bad"), {...edit("readonly","bad"),file:"src/test.ts"}])
+    expect(() => act(JSON.stringify({ edits: [edit("one","good"), invalid] }), files, job.files)).toThrow();
+  expect(files.get("src/main.ts")).toBe("one two two");
+});
+
+function fixture(results: number[], replies: string[]) {
+  const calls: string[] = [], prompts: string[] = [], sessions: string[] = [], docker: string[][] = [];
+  let head = "b".repeat(40);
+  const run: Runner = async (command, args, opts) => {
+    if (command === "git") {
+      if (args.includes("diff")) return runProcess(command, args, opts);
+      if (args.includes("rev-parse")) return ok(head);
+      if (args.includes("ls-tree")) return ok(args.includes("src") ? "100644 blob abcd\tsrc/main.ts\0" : "");
+      return ok("broken\n");
+    }
+    if (command === "docker") {
+      docker.push([...args]);
+      const code = results.shift() ?? 1;
+      return {code, stdout: code ? "expected fixed" : "passed", stderr: ""};
+    }
+    if (args[0] === "status") return ok(JSON.stringify({ready:true,model:"flint",revision:"test",engine:"mlx",version:"1",endpoint:"http://127.0.0.1:11500/v1",context:262144}));
+    prompts.push(opts!.input!);
+    const text = replies.shift() ?? "invalid";
+    if (command === "codex") {
+      calls.push(args[args.indexOf("--model")+1]!);
+      return ok(JSON.stringify({type:"item.completed",item:{type:"agent_message",text}}) + '\n{"type":"turn.completed"}');
+    }
+    calls.push("flint");
+    sessions.push(args[args.indexOf("--session")+1]!);
+    const message = {role:"assistant",provider:"rec",model:"flint",stopReason:"stop",content:[{type:"text",text}],
+      usage:{input:1,output:1,totalTokens:2,cacheRead:0,cacheWrite:0}};
+    return ok([{type:"session",id:"same"}, {type:"message_end",message}, {type:"agent_end"}].map(e=>JSON.stringify(e)).join("\n"));
+  };
+  return {run, calls, prompts, sessions, docker, advance: () => { head = "c".repeat(40); }};
+}
+
+const fix = (before:string, after:string) => JSON.stringify({ edits: [edit(before,after)] });
+it("retests, repairs in the same session and only produces a passing review patch", async () => {
+  const root = await mkdtemp(join(tmpdir(),"pi-repair-"));
+  try {
+    const f = fixture([1,1,0],[fix("broken","wrong"),fix("wrong","fixed")]);
+    const start = () => work(f.run,root,job,true,false,()=>{});
+    const result = await start();
+    expect(result.tests).toEqual([1,1,0]);
+    expect(f.prompts[1]).toContain("expected fixed");
+    expect(f.sessions[0]).toMatch(/pi.jsonl$/);
+    expect(f.sessions[0]).toBe(f.sessions[1]);
+    expect(f.docker[0]).toEqual(expect.arrayContaining(["--network=none","--read-only","--cap-drop=ALL","--security-opt=no-new-privileges"]));
+    expect(f.docker[0]!.join(" ")).toContain("dst=/src,readonly");
+    expect(await readFile(result.patch!, "utf8")).toContain("+fixed");
+    expect((await listPi(root))[0]?.phase).toBe("review");
+    expect(await start()).toEqual(result);
+    expect(f.calls).toEqual(["flint","flint"]);
+    f.advance();
+    await expect(start()).rejects.toThrow("HEAD changed");
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+
+it("resumes local failure with explicit consent and tries Terra before Astra", async () => {
+  const root = await mkdtemp(join(tmpdir(),"pi-tier-"));
+  try {
+    const f = fixture([1,1,0],[...Array(6).fill("invalid"),fix("broken","fixed")]);
+    const first = await work(f.run,root,job,false,false,()=>{});
+    expect(first.status).toBe("blocked");
+    expect(f.calls).toEqual(Array(3).fill("flint"));
+    const next = await work(f.run,root,job,true,false,()=>{});
+    expect(next.status).toBe("review");
+    expect(f.calls.slice(3)).toEqual([...Array(3).fill("gpt-6.1-terra"),"gpt-6.3-astra"]);
+    expect(await controlPi(root,"pi-"+next.id,"also check boundaries")).toBe(true);
+    expect(await controlPi(root,"pi-../elsewhere")).toBe(false);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+
+it("pauses between actions, restores the private edit, and receives manager guidance", async () => {
+  const root = await mkdtemp(join(tmpdir(),"pi-pause-"));
+  try {
+    const f = fixture([1,1,1,0],[fix("broken","wrong"),fix("wrong","fixed")]);
+    let paused = false;
+    const run: Runner = async (command,args,opts) => {
+      if (!paused && command === "rec" && args[0] === "launch") {
+        paused = true;
+        const [view] = await listPi(root);
+        await controlPi(root,view!.record.name);
+      }
+      return f.run(command,args,opts);
+    };
+    const first = await work(run,root,job,false,false,()=>{});
+    expect(first.status).toBe("paused");
+    await controlPi(root,"pi-"+first.id,"check edge cases");
+    const result = await work(run,root,job,false,false,()=>{});
+    expect(result.status).toBe("review");
+    expect(f.prompts[1]).toContain("check edge cases");
+    expect(f.sessions[0]).toBe(f.sessions[1]);
+    expect(await readFile(result.patch!, "utf8")).toContain("+fixed");
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
