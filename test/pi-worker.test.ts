@@ -62,6 +62,7 @@ it("retests, repairs in the same session and only produces a passing review patc
     const f = fixture([1,1,0],[fix("broken","wrong"),fix("wrong","fixed")]);
     const start = () => work(f.run,root,job,true,false,()=>{});
     const result = await start();
+    expect(result.calls).toEqual(Array(2).fill({model:"flint",phase:"implementation",tokens:{input:1,cached:0,output:1}}));
     expect(result.tests).toEqual([1,1,0]);
     expect(f.prompts[1]).toContain("expected fixed");
     expect(f.prompts[0]).toContain("firstLine");
@@ -141,5 +142,53 @@ it("returns a whitespace rejection for correction even when tests pass", async (
     expect(result.history).toContain("patch rejected");
     expect(result.status).toBe("review");
     expect(result.tests).toEqual([1,0,0]);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+
+it("normalizes model counters without counting cached Codex tokens twice", async () => {
+  const {usage} = await import("../src/pi-turn.js");
+  expect(usage({input_tokens:100,cached_input_tokens:75,output_tokens:8}, false)).toEqual({input:100,cached:75,output:8});
+  expect(usage({input:20,cacheRead:75,cacheWrite:5,output:8}, true)).toEqual({input:100,cached:75,output:8});
+  expect(usage(undefined,false)).toBeNull();
+  expect(usage({input_tokens:3,cached_input_tokens:10,output_tokens:2},false)).toBeNull();
+});
+
+it("routes feedback received during passing tests back to the same worker", async () => {
+  const root = await mkdtemp(join(tmpdir(),"pi-repair-"));
+  try {
+    const f = fixture([1,0,0],[fix("broken","almost"),fix("almost","fixed")]);
+    let checks = 0;
+    const run: Runner = async (command,args,opts) => {
+      if (command === "docker" && ++checks === 2) {
+        const [view] = await listPi(root);
+        await controlPi(root,view!.record.name,"check edge cases");
+      }
+      return f.run(command,args,opts);
+    };
+    const result = await work(run,root,job,true,false,()=>{});
+    expect(f.prompts[1]).toContain("check edge cases");
+    expect(result.history).toEqual(["flint edit","flint edit"]);
+    expect(await readFile(result.patch!, "utf8")).toContain("+fixed");
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+
+it("allows rereading loaded instructions without adding them to the test snapshot", () => {
+  const files = new Map<string,string>();
+  const guidance = {"AGENTS.md":"project rules"};
+  expect(act('{"read":"AGENTS.md"}',files,[],guidance)).toContain("project rules");
+  expect(() => act('{"read":"constructor"}',files,[],guidance)).toThrow();
+  expect(() => act('{"edits":[{"file":"AGENTS.md","before":"rules","after":"other"}]}',files,[],guidance)).toThrow();
+  expect(files.size).toBe(0);
+});
+
+it("explains trailing JSON without copying private model output into feedback", async () => {
+  const root = await mkdtemp(join(tmpdir(),"pi-format-"));
+  try {
+    const f = fixture([1,0],['{"search":"private-query"}]',fix("broken","fixed")]);
+    const result = await work(f.run,root,job,true,false,()=>{});
+    expect(f.prompts[1]).toContain("End at the closing brace");
+    expect(f.prompts[1]).not.toContain("private-query");
+    expect(result.status).toBe("review");
+    expect(result.model).toBe("flint");
   } finally { await rm(root,{recursive:true,force:true}); }
 });

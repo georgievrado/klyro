@@ -851,3 +851,19 @@ describe("klyro worker push and fetch", () => {
     expect(EXCLUDED_COMMANDS.some((c) => c.startsWith("git "))).toBe(false);
   });
 });
+
+it("keeps a paused Pi claim exclusive across starts until the owner releases it", async () => {
+  const { svc, stateDir } = await service();
+  const id = "a".repeat(64);
+  const dir = join(stateDir, "pi-workers", id);
+  await mkdir(dir, {recursive:true});
+  await writeFile(join(dir, "view.json"), JSON.stringify({
+    record: {name: "pi-" + id, ref: "octo/app#12"}, state:"exited", phase:"paused",
+  }));
+  await expect(svc.startWorker(ticket)).rejects.toThrow("Pi owns");
+  await expect(svc.reservePi("Octo/App#12", "other", async () => {})).rejects.toThrow("Pi owns");
+  const { releasePi } = await import("../src/pi-control.js");
+  await releasePi(stateDir, "pi-" + id);
+  expect(await svc.piReservations()).toEqual([]);
+  await svc.startWorker(ticket);
+});

@@ -5,7 +5,21 @@ import { checkLocal, readReply } from "./runtimes/local-pi/index.js";
 
 export const models = ["flint", "gpt-6.1-terra", "gpt-6.3-astra"] as const;
 
-export async function turn(run: Runner, cwd: string, model: string, input: string, persist: boolean, onFirstDelta?: () => void) {
+export type Usage = { input: number; cached: number; output: number };
+export function usage(raw: unknown, local: boolean): Usage | null {
+  if (!raw || typeof raw !== "object") return null;
+  const u = raw as Record<string, number>;
+  const cached = local ? u.cacheRead : u.cached_input_tokens;
+  const input = local ? u.input : u.input_tokens;
+  const output = local ? u.output : u.output_tokens;
+  const write = local ? u.cacheWrite ?? 0 : 0;
+  if (input === undefined || cached === undefined || output === undefined ||
+      ![input, cached, output, write].every(n => Number.isSafeInteger(n) && n >= 0) ||
+      (!local && cached > input)) return null;
+  return {input: local ? input + cached + write : input, cached, output};
+}
+
+export async function turn(run: Runner, cwd: string, model: string, input: string, persist: boolean, onFirstDelta?: () => void, meter?: (tokens: Usage | null) => void) {
   if (Buffer.byteLength(input) > 200000) throw new Error("Narrow the context");
   const env = { HOME: process.env.HOME, PATH: process.env.PATH, TMPDIR: cwd };
   const timeoutMs = 600000;
@@ -26,6 +40,9 @@ export async function turn(run: Runner, cwd: string, model: string, input: strin
       }),
     });
     if (result.code) throw trace.failed(result.code);
+    const final = result.stdout.trim().split("\n").map(line => JSON.parse(line))
+      .find(e => e.type === "message_end" && e.message?.role === "assistant");
+    meter?.(usage(final?.message.usage, true));
     return readReply(result.stdout, local).reply;
   }
   const result = await run("codex", ["exec", "--ephemeral", "--ignore-user-config", "--sandbox", "read-only",
@@ -39,6 +56,7 @@ export async function turn(run: Runner, cwd: string, model: string, input: strin
     return event.type === "turn.completed" || event.item?.type === "agent_message" && event.type === "item.completed";
   } });
   const events = result.stdout.trim().split("\n").map(line => JSON.parse(line));
+  meter?.(usage(events.at(-1)?.usage, false));
   if (result.code || events.at(-1)?.type !== "turn.completed" || typeof events.at(-2)?.item?.text !== "string")
     throw new Error("Incomplete Codex response");
   return events.at(-2).item.text as string;
