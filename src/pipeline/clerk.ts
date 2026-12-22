@@ -4,7 +4,7 @@ import type { Clock } from "../clock.js";
 import type { EventBus, NewEvent } from "../events/bus.js";
 import type { CheckRunSummary, CiRun, FindingThreadsRead, LinkedPull, ReviewDecision } from "../codehost/codehost.js";
 import { LockTimeoutError, withLock } from "../lock.js";
-import { activityJson, type SessionActivity } from "../sessions/activity.js";
+import { activityJson, type SessionActivity, waitsOnBackgroundShells } from "../sessions/activity.js";
 import { DEFAULT_SCREEN_READER } from "../runtimes/index.js";
 import { checksDoneLine, nudgeLine, readWait, reviewLine, sendOnce, type Wait, waitLock } from "../sessions/wait.js";
 import type { SessionService, SessionState, SessionView } from "../sessions/service.js";
@@ -478,7 +478,8 @@ export class Clerk {
         lined.add(worker.record.name);
         continue;
       }
-      const building = info !== undefined && isBuilding(info);
+      // A worker whose turn ended while its background shells run is resumed by its runtime when they end: not idle.
+      const building = info !== undefined && isBuilding(info) && !waitsOnBackgroundShells(activity);
       const cause = causeOf(activity.state, building);
       if (cause === undefined || now - activity.since < REPORT_AFTER_MS) continue;
       const name = worker.record.name;
@@ -577,12 +578,13 @@ export class Clerk {
   /**
    * A worker idle REPORT_AFTER_MS with no wait, while its ticket is being
    * built or has changes requested, gets one nudge per idle spell, unless the
-   * watchdog already messaged it in this spell or its screen shows a typed line.
+   * watchdog already messaged it in this spell, its screen shows a typed line,
+   * or its background shells still run.
    */
   private async nudgeIdle(state: ClerkState, report: ClerkReport, worker: SessionView, activity: SessionActivity, info: ClerkState["tickets"][string]): Promise<boolean> {
     const name = worker.record.name;
     const now = this.deps.clock.now();
-    if (now - activity.since < REPORT_AFTER_MS) return false;
+    if (now - activity.since < REPORT_AFTER_MS || waitsOnBackgroundShells(activity)) return false;
     const building = isBuilding(info);
     const fixing = info.status === "review" && info.pull?.changesRequested === true;
     if (!building && !fixing) return false;
