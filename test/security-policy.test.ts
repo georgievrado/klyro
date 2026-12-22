@@ -44,8 +44,18 @@ function matchesBaseCommit(name: string, settings: Record<string, unknown>): voi
   const want = BASE_COMMIT_SHA256[name];
   // The fixture is the base commit's own output: its hash is the literal.
   expect(sha256(expected(name)), `${name} fixture`).toBe(want);
-  expect(bytes, name).toBe(expected(name));
-  expect(sha256(bytes), name).toBe(want);
+  // Preserve the pinned bytes except for the four new credential deny rules.
+  let updated = expected(name);
+  for (const action of ["Read", "Edit"]) {
+    const anchor = `      "${action}(~/.claude/.credentials.json/**)",`;
+    updated = updated.replace(anchor, [
+      anchor,
+      `      "${action}(~/.codex/auth.json)",`,
+      `      "${action}(~/.codex/auth.json/**)",`,
+    ].join("\n"));
+  }
+  expect(bytes, name).toBe(updated);
+  expect(sha256(bytes), name).toBe(sha256(updated));
 }
 
 describe("Claude Code's rendered settings", () => {
@@ -109,8 +119,8 @@ describe("Claude Code's rendered settings", () => {
 });
 
 describe("credential paths", () => {
-  it("end with Claude Code's own credential file, as before", () => {
-    expect(CREDENTIAL_PATHS.at(-1)).toBe("~/.claude/.credentials.json");
+  it("end with both runtime credential files", () => {
+    expect(CREDENTIAL_PATHS.slice(-2)).toEqual(["~/.claude/.credentials.json", "~/.codex/auth.json"]);
   });
 
   it("are each ~/ and a path with no * and no trailing /", () => {
