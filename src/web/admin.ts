@@ -3,8 +3,9 @@ import { open, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import type { Clock } from "../clock.js";
-import { configSchema, getConfigValue, type KlyroConfig, LEGACY_RUNTIME_KEYS, loadConfig, type RawConfig } from "../config.js";
+import { configSchema, getConfigValue, type KlyroConfig, LEGACY_RUNTIME_KEYS, loadConfig, parseConfig, type RawConfig, runtimeEntries } from "../config.js";
 import { configRuntimeOf, inboxBlindPickRuntime, type RuntimeOf, sessionRoleRuntime } from "../runtimes/catalog.js";
+import { DEFAULT_RUNTIME_ID } from "../runtimes/types.js";
 import type { PasskeyStore } from "../decisions/passkey.js";
 import type { EnrollmentStore, RemoteKeyStore } from "../decisions/remote-keys.js";
 import type { FindingStore, LoggedFinding } from "../findings.js";
@@ -586,11 +587,33 @@ export function configFields(config: KlyroConfig, raw: RawConfig, runtimeOf: Run
         walk(child, keyPath);
         continue;
       }
-      fields.push(field(key, keyPath, child, config, raw, catalog[key]));
+      fields.push(field(key, keyPath, child, { value: getConfigValue(config, key), default: child.default, set: isSet(raw, keyPath) }, catalog[key]));
+      if (key === "runtimes") fields.push(...defaultRuntimeFields(child, config, raw));
     }
   };
   walk(root, []);
   return fields;
+}
+
+/**
+ * The built-in runtime's settings, every one its entry's schema has but the
+ * `kind`: they lie under the `runtimes` record, so the schema walk does not
+ * reach them. Each shows the value in use, whichever key sets it: its own,
+ * else the old key it replaced, else the default.
+ */
+function defaultRuntimeFields(runtimes: JsonSchema, config: KlyroConfig, raw: RawConfig): ConfigField[] {
+  const entry = typeof runtimes.additionalProperties === "object" ? (runtimes.additionalProperties.properties ?? {}) : {};
+  const used = runtimeEntries(config);
+  const defaults = runtimeEntries(parseConfig({}));
+  return Object.entries(entry)
+    .filter(([setting]) => setting !== "kind")
+    .map(([setting, schema]) => {
+      const path = ["runtimes", DEFAULT_RUNTIME_ID, setting];
+      const key = path.join(".");
+      const old = Object.entries(LEGACY_RUNTIME_KEYS).find(([, replacement]) => replacement === key)?.[0];
+      const valueIn = (entries: typeof used): unknown => entries[DEFAULT_RUNTIME_ID]?.[setting as keyof (typeof entries)[string]];
+      return field(key, path, schema, { value: valueIn(used), default: valueIn(defaults), set: isSet(raw, path) || (old !== undefined && isSet(raw, old.split("."))) });
+    });
 }
 
 /**
@@ -615,7 +638,14 @@ function catalogChoices(config: KlyroConfig, runtimeOf: RuntimeOf): Readonly<Rec
   return choices;
 }
 
-function field(key: string, path: readonly string[], schema: JsonSchema, config: KlyroConfig, raw: RawConfig, catalog?: readonly string[]): ConfigField {
+/** What a field shows: the value in use, its default (undefined when there is none), and whether the file sets it. */
+interface FieldState {
+  readonly value: unknown;
+  readonly default: unknown;
+  readonly set: boolean;
+}
+
+function field(key: string, path: readonly string[], schema: JsonSchema, state: FieldState, catalog?: readonly string[]): ConfigField {
   const options = schema.anyOf ?? [schema];
   const nullable = options.some((o) => o.type === "null");
   const main = options.find((o) => o.type !== "null") ?? schema;
@@ -645,10 +675,10 @@ function field(key: string, path: readonly string[], schema: JsonSchema, config:
     ...(choices !== undefined ? { choices } : {}),
     ...(main.minimum !== undefined ? { min: main.minimum } : {}),
     ...(main.maximum !== undefined ? { max: main.maximum } : {}),
-    value: JSON.stringify(getConfigValue(config, key)),
+    value: JSON.stringify(state.value),
     // The time zone's default is the machine's own, so it is not one value to show.
-    ...(schema.default !== undefined && key !== "timeZone" ? { default: JSON.stringify(schema.default) } : {}),
-    set: isSet(raw, path),
+    ...(state.default !== undefined && key !== "timeZone" ? { default: JSON.stringify(state.default) } : {}),
+    set: state.set,
     signed: configChangeSigned(key),
     ...(readOnly !== undefined ? { readOnly } : {}),
   };
