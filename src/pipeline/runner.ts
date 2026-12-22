@@ -25,7 +25,7 @@ const LIVE: ReadonlySet<SessionState> = new Set(["running", "needs-trust", "need
 export interface RunnerDeps {
   readonly tracks: Pick<TrackService, "read" | "setStatus" | "readBrief">;
   readonly registry: Pick<TrackRegistry, "list">;
-  readonly sessions: Pick<SessionService, "list" | "startWorker"> & Partial<Pick<SessionService, "piReservations">>;
+  readonly sessions: Pick<SessionService, "list" | "startWorker">;
   readonly events: Pick<EventBus, "append" | "read">;
   readonly overlaps: Pick<OverlapChecker, "inFlight">;
   /** clerk.json's watchdog entries, to name a held ticket's other ticket whose worker has stalled. */
@@ -216,7 +216,6 @@ export class PipelineRunner {
     let flight: Promise<InFlight | null> | undefined;
     const readFlight = (): Promise<InFlight | null> => (flight ??= this.readInFlight(notes));
     const busy = live.map((v) => parseTicketRef(v.record.ref));
-    const pi = await this.deps.sessions.piReservations?.() ?? [];
     const candidates: Candidate[] = [];
     for (const entry of await this.deps.registry.list()) {
       const name = formatTicketRef(entry.ref);
@@ -243,7 +242,6 @@ export class PipelineRunner {
       let ticket: Candidate["ticket"] | undefined;
       let size: Candidate["size"];
       for (const t of view.track.tickets) {
-        if (pi.some(v => v.record.ref.toLowerCase() === formatTicketRef(t.ref).toLowerCase())) continue;
         if (!isStartable(t) || busy.some((b) => sameTicket(b, t.ref))) continue;
         // A ready label set by hand skips `klyro brief write`; a worker cannot deliver without a brief.
         const checked = await this.briefProblem(t.ref, entry.switches.requireBriefReview);
@@ -275,7 +273,7 @@ export class PipelineRunner {
       if (ticket === undefined) notes.push(`${name}: nothing startable`);
       else candidates.push({ track: entry.ref, ticket, ...(size !== undefined ? { size } : {}) });
     }
-    return { candidates, notes, working: live.length + pi.filter(v => v.state === "running").length, unreviewed, held, tickets: read };
+    return { candidates, notes, working: live.length, unreviewed, held, tickets: read };
   }
 
   /**
@@ -315,10 +313,7 @@ export class PipelineRunner {
     const live = (await this.deps.sessions.list()).filter((v) => v.record.role === "worker" && LIVE.has(v.state));
     if (live.some((v) => sameTicket(parseTicketRef(v.record.ref), ref))) throw new Refusal(`${name} already has a running worker`);
     const limit = this.deps.config.maxWorkingSessions;
-    const pi = await this.deps.sessions.piReservations?.() ?? [];
-    if (pi.some(v => v.record.ref.toLowerCase() === name.toLowerCase())) throw new Refusal("Pi already owns " + name);
-    const working = live.length + pi.filter(v => v.state === "running").length;
-    if (working >= limit) throw new Refusal(`${working} workers are running, the limit (${limit}); stop one or raise the limit`);
+    if (live.length >= limit) throw new Refusal(`${live.length} workers are running, the limit (${limit}); stop one or raise the limit`);
     // Another track that cannot be read does not keep this ticket from starting.
     const unread: string[] = [];
     for (const entry of await this.deps.registry.list()) {
@@ -601,8 +596,6 @@ export class PipelineRunner {
    */
   private async claim({ track, ticket, size }: Candidate, notes: string[]): Promise<{ session: string } | { failed: string }> {
     const ref = formatTicketRef(ticket.ref);
-    if ((await this.deps.sessions.piReservations?.())?.some(v => v.record.ref.toLowerCase() === ref.toLowerCase()))
-      return { failed: "Pi already owns " + ref };
     try {
       // Re-read just before the write: refused unless it is still ready.
       await this.deps.tracks.setStatus(ticket.ref, "working", { from: ["ready"] });

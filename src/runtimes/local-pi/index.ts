@@ -1,5 +1,3 @@
-import type { EditScope } from "../../pi-guard.js";
-import { piTrace } from "../../proposal-json.js";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -58,12 +56,10 @@ export function readReply(stdout: string, local: LocalSettings) {
   const reply = result.content.map(part => part.type === "text" ? part.text : "").join("").trim();
   if (!reply || result.model !== local.model || result.provider !== (local.server === "rec" ? "rec" : "local"))
     throw new Error("Unexpected model or empty reply");
-  const session = events[0].id;
-  return { ...(typeof session === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(session) ? { session } : {}),
-    ok: true as const, model: result.model, reply, usage: result.usage, costUsd: 0 };
+  return { ok: true as const, model: result.model, reply, usage: result.usage, costUsd: 0 };
 }
 
-export async function askLocal(run: Runner, config: LocalSettings, input: AskInput & { signal?: import("../../pi-phase.js").PiSignal; idleTimeout?: boolean; firstUpdateMs?: number; editScope?: EditScope }, clock: Pick<Clock, "now"> = systemClock) {
+export async function askLocal(run: Runner, config: LocalSettings, input: AskInput, clock: Pick<Clock, "now"> = systemClock) {
   const local = settings.parse(config);
   if ((input.model !== null && input.model !== local.model) || !input.prompt.trim()) throw new Error("Expected a prompt and the configured model");
   const deadline = clock.now() + input.timeoutMs;
@@ -90,12 +86,10 @@ export async function askLocal(run: Runner, config: LocalSettings, input: AskInp
       await writeFile(join(cwd, "models.json"), JSON.stringify({ providers: { local: provider } }), { mode: 0o600, flag: "wx" });
       flags.push("--provider", "local", "--model", local.model);
     }
-    const trace = piTrace(input.editScope, input.signal);
     const result = await run(local.server === "rec" ? "rec" : "pi", flags,
-      { cwd, env, input: input.prompt, ...(input.firstUpdateMs !== undefined ? {firstUpdateMs: input.firstUpdateMs} : {}),
-        timeoutMs: input.idleTimeout ? input.timeoutMs : remaining(), idleTimeout: !!input.idleTimeout, keepLine: trace.keepLine });
-    if (result.code !== 0) throw trace.failed(result.code);
-    try { return readReply(result.stdout, local); } catch { throw trace.failed(0); }
+      { cwd, env, input: input.prompt, timeoutMs: remaining() });
+    if (result.code !== 0) throw new Error("Pi exited " + result.code);
+    return readReply(result.stdout, local);
   } finally { await rm(cwd, { force: true, recursive: true }); }
 }
 

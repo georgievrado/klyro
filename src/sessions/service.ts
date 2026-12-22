@@ -1,4 +1,3 @@
-import { listPi, ownsTicket } from "../pi-control.js";
 import { createHash } from "node:crypto";
 import { recordSent } from "../away.js";
 import { readFile, realpath, rm } from "node:fs/promises";
@@ -248,36 +247,16 @@ export class SessionService {
     return this.locked(() => this.startWorkerLocked(ref, options));
   }
 
-  async piReservations() {
-    return (await listPi(this.deps.stateDir)).filter(v => v.phase !== "released");
-  }
-
-  /** Publish the Pi reservation under the same capacity lock as a tmux launch. */
-  reservePi(ticket: string, id: string, publish: () => Promise<void>): Promise<void> {
-    return this.locked(async () => {
-      await this.checkWorkerSlot(ticket, "pi-" + id);
-      await publish();
-    });
-  }
-
-  private async checkWorkerSlot(ticket: string, exclude?: string) {
-    const workers = (await this.list()).filter(v => v.record.role === "worker" && LIVE.has(v.state));
-    const pi = (await listPi(this.deps.stateDir)).filter(v => v.record.name !== exclude);
-    if (pi.some(v => ownsTicket(v, ticket))) throw new SessionError("Pi owns " + ticket + ". Resume or release its session first.");
-    if (workers.some(v => v.record.ref.toLowerCase() === ticket.toLowerCase())) throw new SessionError("Worker already running for " + ticket);
-    const working = workers.length + pi.filter(v => v.state === "running").length;
+  private async startWorkerLocked(ref: TicketRef, options: StartOptions): Promise<SessionView> {
+    const name = SessionService.nameFor("worker", ref);
+    await this.refuseIfRunning(name);
+    const working = (await this.list()).filter((v) => v.record.role === "worker" && LIVE.has(v.state)).length;
     const limit = this.deps.config.maxWorkingSessions;
     if (working >= limit) {
       throw new SessionError(
         `${working} workers are running, the most maxWorkingSessions allows (${limit}); stop one or raise the limit`,
       );
     }
-  }
-
-  private async startWorkerLocked(ref: TicketRef, options: StartOptions): Promise<SessionView> {
-    const name = SessionService.nameFor("worker", ref);
-    await this.refuseIfRunning(name);
-    await this.checkWorkerSlot(formatTicketRef(ref));
     // Before the worktree: a worker refused for a missing sandbox leaves nothing behind.
     const settings = await writeSessionSettings(this.deps, name, "worker");
     const worktree = await this.deps.workspaces.ensureWorktree(ref);
@@ -705,8 +684,6 @@ export class SessionService {
       const record = await this.deps.registry.get(name);
       if (record === undefined || record.startedAt !== startedAt) return { kind: "not-gone" };
       if ((await this.deps.tmux.list()).some((s) => s.name === name)) return { kind: "not-gone" };
-      if (record.role === "worker" && (await listPi(this.deps.stateDir)).some(v => ownsTicket(v, record.ref)))
-        return { kind: "not-gone" };
       return this.startAgain(name, record, start);
     });
   }

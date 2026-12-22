@@ -117,7 +117,9 @@ The AI runtime runs every model step Klyro takes: each manager, worker and triag
 | Deliver the role's rules, skills, additions and helper agents | Gives the session Klyro's rules, its role's skills, the owner's additions and the helper agents (see "Roles", Delivery). Today: `AgentRuntime.delivery` (`src/runtimes/claude-code/plugin.ts`): the Klyro plugin, the shared rules followed by the `plugin/rules/claude-code.md` appendix, and `--append-system-prompt`. |
 | List its models and effort levels | Names the models and effort levels a role on it may use. Today: `CLAUDE_CODE_CATALOG` in `src/runtimes/claude-code/index.ts`: the models `haiku`, `sonnet`, `opus` and `fable` (any other model id also passes) and the effort levels `low` to `max`. |
 
-**Hard requirements.** A runtime that cannot probe, launch a session, run a one-shot ask, read a session's state from its screen, deliver the role's rules, or list its models cannot be configured at all. Every other operation is tied to a capability below.
+**Hard requirements.** Every runtime must support readiness checks, tool-free one-shot asks and a model catalog. A session runtime must also launch sessions, read their state from the screen and deliver the role's rules. Every other operation is tied to a capability below.
+
+A one-shot-only runtime (`local-pi`) may serve only an explicit `local-ask` or an explicitly configured inbox blind pick. Configuration rejects it as the default or as a manager, worker or triage runtime. Small workers inherit the worker runtime and helpers inherit their session, so neither can select it. Session launch and rule delivery also refuse direct calls. There is no fallback to another runtime.
 
 **Binding.** Every role is bound to a runtime and a model, as two separate values, `runtime` and `model`, so the per-role `model` settings keep their meaning and an existing install needs no change. The roles are each session role (manager, worker, triage), each helper agent (`plugin/agents/*.md`) and each one-shot model call (today only the decision inbox's blind pick). An install-wide default runtime fills every role that names none, and is `claude-code`. One runtime kind may be configured more than once under different ids, such as two local model servers.
 
@@ -154,7 +156,7 @@ Before it starts a session, Klyro checks the role's needs against its runtime's 
 
 Guarantees Klyro relies on:
 
-- The hard requirements: probe, launch a session, one-shot ask, read a session's state from its screen, deliver the role's rules, and list its models.
+- The hard requirements above apply according to whether the runtime can host sessions or only answer one-shot requests.
 - A declared capability is enforced as "Session sandbox" describes for it. `pre-tool-hook` may fail open, as "Not covered" there says, so the sandbox and the deny rules stay the boundary.
 - A session's state is readable from its screen without a model call.
 - A one-shot ask has no tools.
@@ -903,52 +905,6 @@ Each phase ends with something that works end to end on a real repo.
 
 ### Local Pi one-shot runtime
 
-Pi emits repeated progress snapshots. The runner discards those updates as they arrive, limits both individual lines and retained output to 16 MiB and validates the remaining events before returning an answer.
-
-`local-worker <runtime> --file <path>` accepts a task on stdin in a verified Klyro ticket worktree and takes up to eight named regular text files from one local Git commit. It returns a proposal with the commit ID, validated literal replacements and usage. Each replacement must match once in its original file and replacements cannot overlap. The model has no repository tools. Klyro never applies the proposal, runs its contents, or advances a ticket from this command.
-
-Klyro resolves committed project instructions from the root to each selected directory. Each directory contributes its first nonempty AGENTS.override.md, AGENTS.md, AGENTS.MD, CLAUDE.md or CLAUDE.MD, in that order. Closer rules apply to their subtree. The worker receives SKILL.md front matter from project .agents/skills, .pi/skills and .claude/skills directories. Use `--context-file <path>` for committed type definitions or signatures that the worker may read but cannot edit. These count toward the same source limits. Selection and generation each allow ten minutes of inactivity. Nonempty Pi thinking and text updates restart the idle timer. There is no total worker time limit. A tool-free local pass uses brief target excerpts and selects up to eight relevant skills from the task, paths, descriptions and scoped instruction paragraphs naming eligible skills. The skillSelection result records the mode and selected names. The proposal receives only the selected skill bodies. Reported usage includes both passes. Use `--skill <name>` to bypass automatic selection and choose skills explicitly and `--instruction <path>` for another committed Markdown guide. Guidance is limited to 128 KB and remains subject to the model input budget. The worker cannot run skill scripts or follow file links. Review the guidance and skills lists in the result.
-
 Server readiness checks and inference share a single timeout. When readiness consumes the available time, Klyro skips inference. A failed request removes its temporary directory and returns a generic error without including model output or process diagnostics.
 
 The optional local-pi kind accepts either an existing Rec Flint server or a configured model at a loopback OpenAI-compatible /v1 endpoint. It takes no interactive roles and grants no tool capabilities. It may answer an existing blind pick, or one explicit local-ask request on standard input. Each local-ask invocation reports token usage and zero billed model cost. It stops on the first completed response, invalid stream, failure or five-minute timeout. No timer invokes inference and no unavailable model falls back to a hosted model.
-
-One-shot local worker commands report skill selection (when needed) and generation timing on stderr. Elapsed-time notices do not reset idle deadlines. Standard output remains reserved for the result.
-
-### Supervised Pi implementation sessions
-
-When Rec reports a full queue (HTTP 429) before any model updates, Klyro retries the same preview or supervised call up to eight times with exponential backoff and jitter (15 seconds to five minutes plus up to five seconds). A supervised worker retains its claim, honors pause requests and pauses on exhaustion without escalating. Other errors do not trigger queue retries.
-
-Klyro stops Pi when an 8,192-character window of thinking or text repeats exactly with a period up to 1,024 characters. It checks every 1,024 characters and discards partial results. The edit stream accepts only allowed target headers, ordered delimiters and permitted inspections. Completed proposals still undergo scope, exact-match and atomic validation.
-
-For Rec file previews, each model call waits up to 30 minutes for its first nonempty thinking or text update, then allows 10 minutes of inactivity. Process startup, status checks, and periodic notices do not refresh this timer.
-
-On invalid edit blocks, including interrupted streamed proposals, the CLI reports a one-based block index and a structural error code without source text. Timeouts distinguish waiting for the first model update from inactivity after output starts.
-
-Pi generates literal SEARCH/REPLACE blocks with a target path and exact source text. Both local previews and supervised edits validate the complete response before use. The final parser accepts legacy JSON for non-streamed proposals. Streamed Pi edits require literal blocks. Single-line READ and SEARCH requests use the same scoped access checks. Each model gets at most two inspection actions per attempt. After an edit or a malformed action, the worker prompts for edits only.
-
-A single extra closing bracket after a valid read or search is tolerated. Edits always require a well-formed proposal.
-
-Pi owns implementation, local testing and revisions exclusively through the review handoff. Managers coordinate and independent reviewers report findings without parallel implementation. A paused or interrupted worker retains its claim until resumed or explicitly released. After review and handoff or cancellation the owner runs `klyro pi-release <session>` to relinquish the claim. A released worker can only resume after reacquiring the slot. The checkpoint records per-call model usage including failed actions and retries, marking unavailable counts unknown. Local input includes cache reads and writes. Codex input includes cached reads.
-
-An owner may start or resume a ticket-scoped Pi session against a pinned revision. Klyro brokers reads and exact replacements in a private snapshot, runs owner-defined tests offline in Docker and returns failures for correction. Only a passing change becomes a review patch. Existing repository hooks, publication and independent verification remain with the normal pipeline. Remote escalation requires explicit consent.
-
-From a trusted repository root, an owner runs `klyro session start worker org/repo#42 --pi /private/job.json --escalate`. The process runs in the foreground. Repeat the command with the same manifest and unchanged HEAD to resume. To check a checkpoint use `klyro pi-worker /private/job.json --status`. Use `klyro session list` for names and `session send <name> <message>` or `session stop <name>` to queue guidance or a pause at the next turn. A new task or revision needs a distinct manifest. Each active Pi worker occupies a normal worker slot.
-
-An example owner-written manifest follows. Replace the image ID with a trusted, locally installed test image. Never use a manifest supplied by a ticket or a repository without reviewing every field.
-
-```json
-{
-  "ticket": "org/repo#42",
-  "track": "org/repo#10",
-  "task": "Fix the parser regression without changing accepted inputs",
-  "scope": ["src", "test", "package.json"],
-  "files": ["src/parser.js"],
-  "test": ["node", "--test", "test/parser.test.js"],
-  "image": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-}
-```
-
-The scope allows reading regular committed text files, excluding hidden paths, links and common credential filenames. Review it for sensitive data. Files lists the only editable targets. Pi receives project guidance and selects skills automatically unless the manifest specifies a skills array. Optional focus line numbers choose initial excerpts. The test image sees the snapshot read-only and has scratch space under /tmp. Setting goCache to true also exposes the owner's Go module cache read-only to the test process. Only approve it when the entire cache can be shared. Pi gets no direct shell or Docker access.
-
-Klyro stores private transcripts, checkpoints and review patches under the state directory's pi-workers folder. A model gets up to twelve turns or three failures. The final three turns are reserved for edits and repair. Native thinking and text updates refresh Pi's thirty-minute inactivity timer. The worker reports time to first delta (including queueing and prompt processing) separately from subsequent generation. With --escalate, scoped content including test output and project guidance may go to Codex Terra and then Astra. Without it, a failed local session stops. The owner checks the patch against the pinned revision and uses the ordinary ticket worktree and hook checks for delivery. A passing test run does not grant approval or independent verification.

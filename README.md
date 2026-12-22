@@ -331,17 +331,3 @@ With Rec, provision Pi once through Rec and start Flint before use. Rec manages 
 Run `klyro doctor`, then `printf '%s\n' 'Summarize this test failure ...' | klyro local-ask flint`. Each prompt goes to a fresh Pi process with tools, extensions, context-file discovery and session persistence disabled. The JSON answer includes input, output and cache tokens and zero billed model cost. The server may keep logs. Only use a server you control that performs inference locally.
 
 Use this for bounded questions or an optional blind pick through `inbox.blindPickRuntime`. Verify answers against the source. Session roles, helper execution and autonomous edits remain unavailable pending sandbox and guard coverage. No minimum model size for those roles has been established.
-
-#### Delegate a small edit
-
-From a Klyro ticket worktree, give the local worker a narrow task and name the files it may read. For example, in a repository with a tracked `src/math.ts`, run
-
-```sh
-printf '%s\n' 'Correct the addition operator in add.' | klyro local-worker flint --file src/math.ts
-```
-
-Paths are relative to the repository root. Klyro sends the task, project guidance and selected text from HEAD, ignoring uncommitted changes. Select up to eight regular files with a combined task and source size of 64 KB. Keep secrets out of the selected files. The response includes the commit ID, exact replacements, model and token counts. Review each replacement against that commit and run the project's checks. The command leaves the worktree and ticket untouched. Start with small, independently testable changes. A valid proposal can still be wrong.
-
-Klyro resolves committed project instructions from the root to each selected directory. Each directory contributes its first nonempty AGENTS.override.md, AGENTS.md, AGENTS.MD, CLAUDE.md or CLAUDE.MD, in that order. Closer rules apply to their subtree. The worker receives SKILL.md front matter from project .agents/skills, .pi/skills and .claude/skills directories. Use `--context-file <path>` for committed type definitions or signatures that the worker may read but cannot edit. These count toward the same source limits. Selection and generation each allow ten minutes of inactivity. Nonempty Pi thinking and text updates restart the idle timer. There is no total worker time limit. A tool-free local pass uses brief target excerpts and selects up to eight relevant skills from the task, paths, descriptions and scoped instruction paragraphs naming eligible skills. The skillSelection result records the mode and selected names. The proposal receives only the selected skill bodies. Reported usage includes both passes. Use `--skill <name>` to bypass automatic selection and choose skills explicitly and `--instruction <path>` for another committed Markdown guide. Guidance is limited to 128 KB and remains subject to the model input budget. The worker cannot run skill scripts or follow file links. Review the guidance and skills lists in the result.
-
-If inference fails or Pi returns an invalid edit proposal, local-worker exits with an error and writes a JSON diagnostic to stdout. Capture stdout even on failure. The diagnostic includes the failure stage, reason, revision, elapsed time, skill selection and session ID when available. A timeout reports exit code 124 and the event count when the process started. Diagnostics omit generated text. A response containing extra prose or multiple objects is rejected in full.

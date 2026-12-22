@@ -1,9 +1,4 @@
-import { registerPiWorker } from "./pi-worker.js";
-import { ProposalFailure } from "./proposal-json.js";
 import { askLocal } from "./runtimes/local-pi/index.js";
-import { proposeLocalEdits } from "./runtimes/local-pi/worker.js";
-import { Workspaces } from "./sessions/git.js";
-import { openWorktree } from "./sessions/safe-git.js";
 import { writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -103,7 +98,6 @@ export function buildProgram(deps: ProgramDeps = defaultDeps()): Command {
     // The GitHub budget record names the command that spent each call (src/github/budget.ts).
     .hook("preAction", (_program, action) => setBudgetCommand(commandPath(action)));
 
-  registerPiWorker(program, deps);
   program
     .command("doctor")
     .description("Check that Klyro's tools, config, state and GitHub access are in place")
@@ -121,28 +115,6 @@ export function buildProgram(deps: ProgramDeps = defaultDeps()): Command {
       if (results.some((r) => r.status === "fail")) deps.fail();
     });
 
-  program.command("local-worker <runtime>")
-    .description("Propose edits to selected committed files from a task on stdin, without writing them")
-    .requiredOption("--file <path...>", "repository-relative text files at HEAD")
-    .option("--context-file <path...>", "Committed read-only references")
-    .option("--skill <name...>", "Project skills to load in full")
-    .option("--instruction <path...>", "Additional committed Markdown guides")
-    .action(async (id: string, options: { file: string[]; contextFile?: string[]; skill?: string[]; instruction?: string[] }) => {
-      const entry = (await loadConfig(paths.configFile)).config.runtimes[id];
-      if (entry?.kind !== "local-pi" || !entry.local) throw new Error("Expected a configured local-pi runtime");
-      const cwd = process.cwd();
-      const repo = await new Workspaces(deps.run, paths.stateDir).repoDirOf(cwd);
-      const opened = repo && await openWorktree(deps.run, repo, cwd);
-      if (!opened || "problem" in opened) throw new Error("Run local-worker in a verified Klyro ticket worktree");
-      const task = await (deps.stdin ?? readStdin)();
-      const proposal = await proposeLocalEdits(deps.run, opened.git, entry.local, task, options.file, deps.env,
-        { contextFiles: options.contextFile ?? [], skills: options.skill ?? [], instructions: options.instruction ?? [] }, line => process.stderr.write(line)).catch(error => {
-          if (error instanceof ProposalFailure) deps.out(JSON.stringify(error.diagnostic) + "\n");
-          throw error;
-        });
-      deps.out(JSON.stringify(proposal) + "\n");
-    });
-
   program.command("local-ask <runtime>")
     .description("Send one prompt from stdin to a configured local Pi model and report token usage")
     .action(async (id: string) => {
@@ -150,7 +122,7 @@ export function buildProgram(deps: ProgramDeps = defaultDeps()): Command {
       if (entry?.kind !== "local-pi" || !entry.local) throw new Error("Expected a configured local-pi runtime");
       const prompt = await (deps.stdin ?? readStdin)();
       const env = Object.fromEntries(Object.entries(deps.env).filter((kv): kv is [string, string] => typeof kv[1] === "string"));
-      const result = await askLocal(deps.run, entry.local, { prompt, model: null, env, timeoutMs: 300000, idleTimeout: true });
+      const result = await askLocal(deps.run, entry.local, { prompt, model: null, env, timeoutMs: 300000 });
       deps.out(JSON.stringify(result) + "\n");
     });
 
