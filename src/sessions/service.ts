@@ -25,6 +25,7 @@ import type { RuntimeScreen, ScreenReader, ScreenState, TranscriptSource, TrustP
 import type { Env } from "../paths.js";
 import type { LaunchCurrent, LaunchRecord } from "./launch-record.js";
 import type { Role, SessionRecord, SessionRegistry } from "./registry.js";
+import { handoffDir } from "./handoff.js";
 import { buildSecurityPolicy, type SandboxSupport, settingsFile } from "./sandbox.js";
 import { plainScreen } from "./screen-redact.js";
 import type { Tmux, TmuxSession } from "./tmux.js";
@@ -624,6 +625,12 @@ export class SessionService {
       await rm(dirname(activityFile(this.deps.stateDir, session.record.name)), { recursive: true, force: true });
     } catch {
       // A leftover record is older than the next start, so it does not count.
+    }
+    // The files it wrote for its helpers; the janitor removes what this leaves.
+    try {
+      await rm(handoffDir(this.deps.stateDir, session.record.name), { recursive: true, force: true });
+    } catch {
+      // Never fails the stop: handoffDir throws on a name that has no handoff folder.
     }
     if (session.record.role === "worker") {
       await this.deps.ended?.(session.record, { keepWorktree: options.keepWorktree === true }).catch(() => undefined);
