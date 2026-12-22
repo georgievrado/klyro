@@ -244,7 +244,7 @@ export class LinearTracker implements Tracker {
     const d = await this.detail(ref);
     const known = await readFile(this.receipt(d, viewer), "utf8").then(
       digest => {
-        if (!/^[a-f0-9]{64}$/.test(digest)) throw new Error("Invalid Linear review receipt. Review and save the brief again.");
+        if (!z.string().regex(/^[a-f0-9]{64}$/).safeParse(digest).success) throw new Error("Invalid Linear review receipt. Review and save the brief again.");
         return digest;
       },
       (error: unknown) => { if (!isNotFound(error)) throw error; return undefined; },
