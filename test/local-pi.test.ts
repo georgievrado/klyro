@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { expect, it } from "vitest";
 import { parseConfig } from "../src/config.js";
 import { blindPickRuntime, resolveRuntime } from "../src/runtimes/index.js";
@@ -20,11 +21,13 @@ const ok = (stdout: string) => ({ code: 0, stdout, stderr: "" });
 const status = JSON.stringify({ ready: true, model: "flint", endpoint: "http://127.0.0.1:11500/v1", context: 262144 });
 const message = { role: "assistant", provider: "rec", model: "flint", content: [{ type: "text", text: "answer" }],
   stopReason: "stop", usage: { input: 5, output: 1, totalTokens: 6, cacheRead: 0, cacheWrite: 0 } };
+const user = { role: "user", content: "Which test?" };
+const compatible = { server: "openai-compatible", model: "fixture", baseUrl: "http://127.0.0.1:11434/v1" } as const;
 const stream = [
   { type: "session" }, { type: "agent_start" }, { type: "turn_start" },
-  { type: "message_start", message: { role: "user" } }, { type: "message_end", message: { role: "user" } },
+  { type: "message_start", message: user }, { type: "message_end", message: user },
   { type: "message_start", message }, { type: "message_end", message },
-  { type: "turn_end", message }, { type: "agent_end", messages: [message] },
+  { type: "turn_end", message }, { type: "agent_end", messages: [user, message] },
 ];
 const encode = (events: unknown[]) => events.map(e => JSON.stringify(e)).join("\n");
 const output = encode(stream);
@@ -62,7 +65,8 @@ it("rejects tool updates, tool results and conflicting final messages", () => {
     { type: "message_update", assistantMessageEvent: { type: "text_delta" },
       message: { ...message, content: [{ type: "toolCall" }] } },
   ]) expect(() => readReply(encode([...stream.slice(0, 6), event, ...stream.slice(6)]), local)).toThrow();
-  const end = { type: "agent_end", messages: [{ ...message, model: "different" }] };
+  expect(() => readReply(output.replace('"Which test?"', '[{"type":"toolCall"}]'), local)).toThrow();
+  const end = { type: "agent_end", messages: [user, { ...message, model: "different" }] };
   expect(() => readReply(encode([...stream.slice(0, -1), end]), local)).toThrow();
   expect(() => readReply(encode([...stream.slice(0, -1), { type: "turn_start" }, stream.at(-1)]), local)).toThrow();
 });
@@ -112,13 +116,15 @@ it("accepts Pi settlement but rejects tools, model changes, partial answers and 
 });
 
 it("runs standalone Pi with the discovered model in its private directory", async () => {
-  const config = { server: "openai-compatible", model: "fixture", baseUrl: "http://127.0.0.1:11434/v1" } as const;
+  const config = compatible;
   const run: Runner = async (command, args, opts) => {
     expect(command).toBe("pi");
     if (args[0] === "--version") return ok("1.10.0");
     expect(args).toEqual(expect.arrayContaining(["--no-tools", "--no-context-files", "--provider", "local", "--model", "fixture"]));
     expect(opts?.env?.PI_CODING_AGENT_DIR).toBe(opts?.cwd);
-    const models = JSON.parse(await readFile(join(opts!.cwd!, "models.json"), "utf8"));
+    const models = z.object({ providers: z.object({ local: z.object({
+      baseUrl: z.string(), models: z.array(z.object({ id: z.string() })),
+    }) }) }).parse(JSON.parse(await readFile(join(opts!.cwd!, "models.json"), "utf8")));
     expect(models.providers.local).toMatchObject({ baseUrl: config.baseUrl, models: [{ id: config.model }] });
     return ok(output.replaceAll('"rec"', '"local"').replaceAll('"flint"', '"fixture"'));
   };
@@ -127,7 +133,7 @@ it("runs standalone Pi with the discovered model in its private directory", asyn
 });
 
 it("checks the exact loopback model and forbids redirects", async () => {
-  const config = { server: "openai-compatible", model: "fixture", baseUrl: "http://127.0.0.1:11434/v1" } as const;
+  const config = compatible;
   const run: Runner = async () => ok("1.10.0");
   await checkLocal(run, config, async (url, opts) => {
     expect(url).toBe(config.baseUrl + "/models");

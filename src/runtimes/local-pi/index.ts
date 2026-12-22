@@ -60,9 +60,17 @@ export function readReply(stdout: string, local: LocalSettings) {
   take("session");
   take("agent_start");
   take("turn_start");
+  const promptMessage = z.object({
+    role: z.enum(["user", "system"]),
+    content: z.union([z.string(), z.array(z.object({ type: z.literal("text"), text: z.string() }))]),
+  });
+  const prompts = [];
   for (const role of ["system", "user"]) {
     if (role === "system" && events[i]?.message?.role !== role) continue;
-    if (take("message_start").message?.role !== role || take("message_end").message?.role !== role) invalid();
+    const start = promptMessage.parse(take("message_start").message);
+    const end = promptMessage.parse(take("message_end").message);
+    if (start.role !== role || !isDeepStrictEqual(start, end)) invalid();
+    prompts.push(end);
   }
   const assistant = message.pick({ role: true, model: true, provider: true, content: true });
   function checkPartial(value: unknown) {
@@ -79,9 +87,8 @@ export function readReply(stdout: string, local: LocalSettings) {
   }
   const result = message.parse(take("message_end").message);
   if (!isDeepStrictEqual(message.parse(take("turn_end").message), result)) invalid();
-  const final = z.array(z.object({ role: z.enum(["system", "user", "assistant"]) }).passthrough()).parse(take("agent_end").messages);
-  if (i !== events.length || final.filter(m => m.role === "assistant").length !== 1 ||
-      !isDeepStrictEqual(message.parse(final.at(-1)), result)) invalid();
+  const final = z.array(z.union([promptMessage, message])).parse(take("agent_end").messages);
+  if (i !== events.length || !isDeepStrictEqual(final, [...prompts, result])) invalid();
   const reply = result.content.map(part => part.type === "text" ? part.text : "").join("").trim();
   checkPartial(result);
   if (!reply) throw new Error("Empty reply");

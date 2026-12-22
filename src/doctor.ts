@@ -178,7 +178,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
       return [guard("local " + id, async () => {
         try {
           const context = await checkLocal(deps.run, local);
-          return { status: "ok", detail: local.model + (context ? " ready, context " + context : " listed by local server") };
+          return { status: "ok", detail: local.model + (context ? " server ready (Pi launch unchecked), context " + context : " listed by local server") };
         } catch { return { status: "fail", detail: "Check the local endpoint, model and harness" }; }
       })];
     }),
