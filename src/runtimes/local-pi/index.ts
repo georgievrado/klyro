@@ -49,33 +49,49 @@ export function readReply(stdout: string, local: LocalSettings) {
   const events = stdout.trim().split("\n").map(line => JSON.parse(line));
   // Pi 1.10 emits a final settlement event after agent_end. Rec pins an earlier build.
   if (events.at(-1)?.type === "agent_settled") events.pop();
-  const replies = events.filter(e => e.type === "message_end" && e.message?.role === "assistant");
-  if (events[0]?.type !== "session" || events.at(-1)?.type !== "agent_end" || replies.length !== 1 ||
-      events.some(e => !["session", "agent_start", "turn_start", "message_start", "message_update", "message_end", "turn_end", "agent_end"].includes(e.type)))
-    throw new Error("Expected one complete tool-free Pi response");
-  const result = message.parse(replies[0].message);
-  for (const event of events) {
-    if (event.type === "message_update" && !/^(text|thinking)_(start|delta|end)$/.test(event.assistantMessageEvent?.type))
-      throw new Error("Unexpected Pi update");
-    if (event.toolResults?.length || event.message && !["system", "user", "assistant"].includes(event.message.role))
-      throw new Error("Unexpected Pi tool result");
-    if (event.type === "turn_end" && !isDeepStrictEqual(message.parse(event.message), result))
-      throw new Error("Inconsistent Pi turn");
-    if (event.type === "agent_end" && event.messages !== undefined) {
-      const final = z.array(z.object({ role: z.enum(["system", "user", "assistant"]) }).passthrough()).parse(event.messages);
-      if (final.filter(m => m.role === "assistant").length !== 1 || !isDeepStrictEqual(message.parse(final.at(-1)), result))
-        throw new Error("Inconsistent Pi response");
-    }
+  const invalid = () => { throw new Error("Expected one complete tool-free Pi response"); };
+  let i = 0;
+  function take(type: string) {
+    const event = events[i++];
+    if (event?.type !== type || event.toolResults?.length) invalid();
+    return event;
   }
+  take("session");
+  take("agent_start");
+  take("turn_start");
+  for (const role of ["system", "user"]) {
+    if (role === "system" && events[i]?.message?.role !== role) continue;
+    if (take("message_start").message?.role !== role || take("message_end").message?.role !== role) invalid();
+  }
+  const assistant = message.pick({ role: true, model: true, provider: true, content: true });
+  function checkPartial(value: unknown) {
+    const partial = assistant.parse(value);
+    if (partial.model !== local.model || partial.provider !== (local.server === "rec" ? "rec" : "local")) invalid();
+  }
+  checkPartial(take("message_start").message);
+  while (events[i]?.type === "message_update") {
+    const update = take("message_update");
+    const delta = update.assistantMessageEvent;
+    if (!/^(text|thinking)_(start|delta|end)$/.test(delta?.type)) invalid();
+    if (update.message !== undefined) checkPartial(update.message);
+    if (delta.partial !== undefined) checkPartial(delta.partial);
+  }
+  const result = message.parse(take("message_end").message);
+  if (!isDeepStrictEqual(message.parse(take("turn_end").message), result)) invalid();
+  const final = z.array(z.object({ role: z.enum(["system", "user", "assistant"]) }).passthrough()).parse(take("agent_end").messages);
+  if (i !== events.length || final.filter(m => m.role === "assistant").length !== 1 ||
+      !isDeepStrictEqual(message.parse(final.at(-1)), result)) invalid();
   const reply = result.content.map(part => part.type === "text" ? part.text : "").join("").trim();
   if (!reply || result.model !== local.model || result.provider !== (local.server === "rec" ? "rec" : "local"))
     throw new Error("Unexpected model or empty reply");
   return { ok: true as const, model: result.model, reply, usage: result.usage, costUsd: 0 };
 }
 
+class PromptError extends Error {}
+
 export async function askLocal(run: Runner, config: LocalSettings, input: AskInput, clock: Pick<Clock, "now"> = systemClock) {
   const local = settings.parse(config);
-  if ((input.model !== null && input.model !== local.model) || !input.prompt.trim()) throw new Error("Expected a prompt and the configured model");
+  if ((input.model !== null && input.model !== local.model) || !input.prompt.trim()) throw new PromptError("Expected a prompt and the configured model");
   const deadline = clock.now() + input.timeoutMs;
   const remaining = () => {
     const ms = deadline - clock.now();
@@ -83,7 +99,7 @@ export async function askLocal(run: Runner, config: LocalSettings, input: AskInp
     return ms;
   };
   const context = await checkLocal(run, local, fetch, () => Math.min(10000, remaining()));
-  if (Buffer.byteLength(input.prompt) > Math.min(160000, (context ?? 80000) * 2)) throw new Error("Local prompt too large");
+  if (Buffer.byteLength(input.prompt) > Math.min(160000, (context ?? 80000) * 2)) throw new PromptError("Local prompt too large");
   const cwd = await mkdtemp(join(tmpdir(), "klyro-pi-"));
   try {
     const flags = ["--offline", "--no-tools", "--no-extensions", "--no-skills", "--no-context-files",
@@ -118,7 +134,7 @@ export function localRuntime(id: string, config: LocalSettings): LocalRuntime {
     launchArgs: unsupported, launchOptions: unsupported, promptArgs: unsupported, parseLaunchArgs: () => undefined,
     async ask(run, input) {
       try { return await askLocal(run, config, input); }
-      catch { return { ok: false, error: "Local Pi unavailable or result invalid. Check the configured model with klyro doctor." }; }
+      catch (error) { return { ok: false, error: error instanceof PromptError ? error.message : "Local Pi unavailable or result invalid. Check the configured model with klyro doctor." }; }
     },
   };
 }

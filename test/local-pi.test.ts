@@ -16,7 +16,14 @@ const ok = (stdout: string) => ({ code: 0, stdout, stderr: "" });
 const status = JSON.stringify({ ready: true, model: "flint", endpoint: "http://127.0.0.1:11500/v1", context: 262144 });
 const message = { role: "assistant", provider: "rec", model: "flint", content: [{ type: "text", text: "answer" }],
   stopReason: "stop", usage: { input: 5, output: 1, totalTokens: 6, cacheRead: 0, cacheWrite: 0 } };
-const output = [{ type: "session" }, { type: "message_end", message }, { type: "agent_end" }].map(e => JSON.stringify(e)).join("\n");
+const stream = [
+  { type: "session" }, { type: "agent_start" }, { type: "turn_start" },
+  { type: "message_start", message: { role: "user" } }, { type: "message_end", message: { role: "user" } },
+  { type: "message_start", message }, { type: "message_end", message },
+  { type: "turn_end", message }, { type: "agent_end", messages: [message] },
+];
+const encode = (events: unknown[]) => events.map(e => JSON.stringify(e)).join("\n");
+const output = encode(stream);
 
 it("only permits explicit one-shot use with the configured model", () => {
   const config = parseConfig({ runtimes, inbox: { blindPickRuntime: "offline" } });
@@ -34,9 +41,12 @@ it("rejects tool updates, tool results and conflicting final messages", () => {
   for (const event of [
     { type: "message_update", assistantMessageEvent: { type: "toolcall_start" } },
     { type: "message_end", message: { role: "toolResult" } },
-  ]) expect(() => readReply(output.replace("\n", "\n" + JSON.stringify(event) + "\n"), local)).toThrow();
+    { type: "message_update", assistantMessageEvent: { type: "text_delta" },
+      message: { ...message, content: [{ type: "toolCall" }] } },
+  ]) expect(() => readReply(encode([...stream.slice(0, 6), event, ...stream.slice(6)]), local)).toThrow();
   const end = { type: "agent_end", messages: [{ ...message, model: "different" }] };
-  expect(() => readReply(output.replace('{"type":"agent_end"}', JSON.stringify(end)), local)).toThrow();
+  expect(() => readReply(encode([...stream.slice(0, -1), end]), local)).toThrow();
+  expect(() => readReply(encode([...stream.slice(0, -1), { type: "turn_start" }, stream.at(-1)]), local)).toThrow();
 });
 
 it("keeps malformed Pi output out of local-ask errors", async () => {
@@ -73,8 +83,8 @@ it("checks Rec before launching a tool-free Pi in a disposable directory", async
 
 it("accepts Pi settlement but rejects tools, model changes, partial answers and missing usage", () => {
   expect(readReply(output + '\n{"type":"agent_settled"}', local).reply).toBe("answer");
-  for (const bad of [output.replace("flint", "other"), output.replace("usage", "missing"), output.replace("agent_end", "error"),
-    output.replace("stop", "interrupted"), output.replace("message_end", "tool_execution_start"), output + "\n" + output])
+  for (const bad of [output.replace("flint", "other"), output.replaceAll("usage", "missing"), output.replace("agent_end", "error"),
+    output.replaceAll("stop", "interrupted"), output.replace("message_end", "tool_execution_start"), output + "\n" + output])
     expect(() => readReply(bad, local)).toThrow();
 });
 
