@@ -1,4 +1,4 @@
 ---
 type: feature
 ---
-Use Pi for explicit local one-shot prompts with Rec and Flint or a loopback OpenAI-compatible server. Doctor checks availability. Each local-ask response includes token counts and zero billed model cost.
+Use Pi for one-shot prompts with Rec and Flint or a compatible local server. Doctor checks server availability and each local-ask response reports token counts and zero billed model cost.

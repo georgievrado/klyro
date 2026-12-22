@@ -51,23 +51,34 @@ it("uses the configured local model for a blind pick with no model override", as
   const pick = await runBlindPick(decision, {
     runtime: resolveRuntime(config, blindPickRuntime(config)), env: input.env,
     model: config.inbox.blindPickModel,
-    run: async (_, args) => ok(args[0] === "status" ? status : output.replaceAll("answer", "PICK: disk\\nREASON: Offline.")),
+    run: async (_, args, opts) => ok(args[0] === "status" ? status :
+      output.replaceAll(JSON.stringify(user.content), () => JSON.stringify(opts!.input))
+        .replaceAll('"answer"', '"PICK: disk\\nREASON: Offline."')),
   });
   expect(pick).toEqual({ state: "done", picked: "disk", reason: "Offline." });
 });
 
+it("rejects a valid turn for a different request and malformed tool result containers", async () => {
+  const run: Runner = async (_, args) => ok(args[0] === "status" ? status : output);
+  await expect(askLocal(run, local, { ...input, prompt: "Different question" })).rejects.toThrow();
+  for (const toolResults of [{}, { length: 0 }, false, null, ""]) {
+    const bad = stream.map(event => event.type === "turn_end" ? { ...event, toolResults } : event);
+    expect(() => readReply(encode(bad), local, input.prompt)).toThrow();
+  }
+});
+
 it("rejects tool updates, tool results and conflicting final messages", () => {
-  expect(() => readReply(output + '\n{"type":"agent_settled","toolResults":[{}]}', local)).toThrow();
-  expect(() => readReply(output + '\n{"type":"agent_settled","aborted":true}', local)).toThrow();
+  expect(() => readReply(output + '\n{"type":"agent_settled","toolResults":[{}]}', local, input.prompt)).toThrow();
+  expect(() => readReply(output + '\n{"type":"agent_settled","aborted":true}', local, input.prompt)).toThrow();
   for (const event of [
     { type: "message_update", assistantMessageEvent: { type: "toolcall_start" } },
     { type: "message_end", message: { role: "toolResult" } },
     { type: "message_update", assistantMessageEvent: { type: "text_delta" },
       message: { ...message, content: [{ type: "toolCall" }] } },
-  ]) expect(() => readReply(encode([...stream.slice(0, 6), event, ...stream.slice(6)]), local)).toThrow();
+  ]) expect(() => readReply(encode([...stream.slice(0, 6), event, ...stream.slice(6)]), local, input.prompt)).toThrow();
   const end = { type: "agent_end", messages: [user, { ...message, model: "different" }] };
-  expect(() => readReply(encode([...stream.slice(0, -1), end]), local)).toThrow();
-  expect(() => readReply(encode([...stream.slice(0, -1), { type: "turn_start" }, stream.at(-1)]), local)).toThrow();
+  expect(() => readReply(encode([...stream.slice(0, -1), end]), local, input.prompt)).toThrow();
+  expect(() => readReply(encode([...stream.slice(0, -1), { type: "turn_start" }, stream.at(-1)]), local, input.prompt)).toThrow();
 });
 
 it("rejects tool content even with identical user prompts, and separately rejects a changed final prompt", () => {
@@ -76,9 +87,9 @@ it("rejects tool content even with identical user prompts, and separately reject
     ...stream.slice(5, -1), { type: "agent_end", messages: [final, message] },
   ]);
   const tool = { role: "user", content: [{ type: "toolCall" }] };
-  expect(readReply(promptStream(user, user), local).reply).toBe("answer");
-  expect(() => readReply(promptStream(tool, tool), local)).toThrow();
-  expect(() => readReply(promptStream(user, { ...user, content: "changed" }), local)).toThrow();
+  expect(readReply(promptStream(user, user), local, input.prompt).reply).toBe("answer");
+  expect(() => readReply(promptStream(tool, tool), local, input.prompt)).toThrow();
+  expect(() => readReply(promptStream(user, { ...user, content: "changed" }), local, input.prompt)).toThrow();
 });
 
 it("keeps malformed Pi output out of local-ask errors", async () => {
@@ -119,10 +130,10 @@ it("checks Rec before launching a tool-free Pi in a disposable directory", async
 });
 
 it("accepts Pi settlement but rejects tools, model changes, partial answers and missing usage", () => {
-  expect(readReply(output + '\n{"type":"agent_settled"}', local).reply).toBe("answer");
+  expect(readReply(output + '\n{"type":"agent_settled"}', local, input.prompt).reply).toBe("answer");
   for (const bad of [output.replace("flint", "other"), output.replaceAll("usage", "missing"), output.replace("agent_end", "error"),
     output.replaceAll("stop", "interrupted"), output.replace("message_end", "tool_execution_start"), output + "\n" + output])
-    expect(() => readReply(bad, local)).toThrow();
+    expect(() => readReply(bad, local, input.prompt)).toThrow();
 });
 
 it("runs standalone Pi with the discovered model in its private directory", async () => {

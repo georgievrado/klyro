@@ -45,7 +45,7 @@ const message = z.object({
   usage: z.object({ input: count, output: count, cacheRead: count, cacheWrite: count, totalTokens: count }),
 });
 
-export function readReply(stdout: string, local: LocalSettings) {
+export function readReply(stdout: string, local: LocalSettings, prompt: string) {
   const events = stdout.trim().split("\n").map(line => JSON.parse(line));
   // Pi 1.10 emits a final settlement event after agent_end. Rec pins an earlier build.
   if (events.at(-1)?.type === "agent_settled")
@@ -54,7 +54,8 @@ export function readReply(stdout: string, local: LocalSettings) {
   let i = 0;
   function take(type: string) {
     const event = events[i++];
-    if (event?.type !== type || event.toolResults?.length) invalid();
+    if (event?.type !== type) invalid();
+    if (event.toolResults !== undefined) z.array(z.never()).parse(event.toolResults);
     return event;
   }
   take("session");
@@ -70,6 +71,10 @@ export function readReply(stdout: string, local: LocalSettings) {
     const start = promptMessage.parse(take("message_start").message);
     const end = promptMessage.parse(take("message_end").message);
     if (start.role !== role || !isDeepStrictEqual(start, end)) invalid();
+    if (role === "user") {
+      const echoed = typeof start.content === "string" ? start.content : start.content.map(part => part.text).join("");
+      if (echoed.trim() !== prompt.trim()) invalid();
+    }
     prompts.push(end);
   }
   const assistant = message.pick({ role: true, model: true, provider: true, content: true });
@@ -128,7 +133,7 @@ export async function askLocal(run: Runner, config: LocalSettings, input: AskInp
       { cwd, env, input: input.prompt, timeoutMs: remaining() });
     remaining();
     if (result.code !== 0) throw new Error("Pi exited " + result.code);
-    return readReply(result.stdout, local);
+    return readReply(result.stdout, local, input.prompt);
   } finally { await rm(cwd, { force: true, recursive: true }); }
 }
 
