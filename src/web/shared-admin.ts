@@ -341,6 +341,7 @@ export const SIGN_IN_REMOTE_WARNING =
 
 /** Config keys a change of which weakens a security check: signed with the passkey once one is registered (SPEC "Web UI"). */
 export const SIGNED_CONFIG_PREFIXES = [
+  "gates.",
   "remote.",
   "identity.",
   "sessions.sandbox.",
@@ -396,7 +397,8 @@ function switchValue(value: string): unknown {
 }
 
 export function switchChangeSigned(name: string, value: string): boolean {
-  return Object.hasOwn(SIGNED_SWITCHES, name) && SIGNED_SWITCHES[name] === switchValue(value);
+  // `default` removes the track's own value, which can loosen it through the config's gates.
+  return Object.hasOwn(SIGNED_SWITCHES, name) && (value === "default" || SIGNED_SWITCHES[name] === switchValue(value));
 }
 
 // ---- Passkey and remote access ----
