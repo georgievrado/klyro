@@ -65,10 +65,20 @@ it("rejects tool updates, tool results and conflicting final messages", () => {
     { type: "message_update", assistantMessageEvent: { type: "text_delta" },
       message: { ...message, content: [{ type: "toolCall" }] } },
   ]) expect(() => readReply(encode([...stream.slice(0, 6), event, ...stream.slice(6)]), local)).toThrow();
-  expect(() => readReply(output.replace('"Which test?"', '[{"type":"toolCall"}]'), local)).toThrow();
   const end = { type: "agent_end", messages: [user, { ...message, model: "different" }] };
   expect(() => readReply(encode([...stream.slice(0, -1), end]), local)).toThrow();
   expect(() => readReply(encode([...stream.slice(0, -1), { type: "turn_start" }, stream.at(-1)]), local)).toThrow();
+});
+
+it("rejects tool content even with identical user prompts, and separately rejects a changed final prompt", () => {
+  const promptStream = (prompt: unknown, final: unknown) => encode([
+    ...stream.slice(0, 3), { type: "message_start", message: prompt }, { type: "message_end", message: prompt },
+    ...stream.slice(5, -1), { type: "agent_end", messages: [final, message] },
+  ]);
+  const tool = { role: "user", content: [{ type: "toolCall" }] };
+  expect(readReply(promptStream(user, user), local).reply).toBe("answer");
+  expect(() => readReply(promptStream(tool, tool), local)).toThrow();
+  expect(() => readReply(promptStream(user, { ...user, content: "changed" }), local)).toThrow();
 });
 
 it("keeps malformed Pi output out of local-ask errors", async () => {
