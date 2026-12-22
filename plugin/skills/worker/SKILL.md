@@ -11,6 +11,8 @@ You deliver one ticket as one pull request. The ticket and your worktree are in 
 
 ## 1. Read before you build
 
+For a Linear ticket, use `klyro ticket show <ticket>` and the Linear issue for tracker context instead of `gh issue`. Keep the PR on the mapped GitHub repository. Replace GitHub closing lines throughout this playbook with `Fixes APP-123`, using the actual Linear issue identifier. Verify the native GitHub attachment appears on that issue. If it is missing, ask the manager to check the integration before continuing.
+
 1. `klyro brief show <ticket>` prints the brief. If it says the ticket has no brief, or the brief does not parse, run `klyro worker ask 'The brief for <ticket> is missing or incomplete: <what klyro brief show said>'` and end your turn; the manager fixes it.
 2. `gh issue view <n> --repo <owner/repo> --comments` shows the issue, and any comment saying the brief was revised. The brief in the body is the current one.
 3. Read the repo's own `AGENTS.md`, `CLAUDE.md` and contributing guide. Its rules win over this playbook where they differ.

@@ -65,7 +65,7 @@ function codec(ref: { readonly provider: TrackerId }): RefCodec {
   return CODECS[ref.provider];
 }
 
-/** Reads ticket text as GitHub's: `owner/repo#123` or an issue link. */
+/** Reads an explicit Linear key, a GitHub owner/repo#123 key or a GitHub issue link. */
 export function parseTicketRef(text: string): TicketRef {
   if (text.startsWith("linear:")) return { kind: "ticket", provider: "linear", key: linearRefs.parseTicket(text) };
   return { kind: "ticket", provider: "github", key: githubRefs.parseTicket(text) };

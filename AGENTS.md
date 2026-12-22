@@ -9,7 +9,7 @@ Klyro is an AI software factory on the owner's own machine: it runs Claude Code 
 ## What Klyro is
 
 - One person, their repos on GitHub, and their own Mac or Linux box. Nothing is hosted and no other service calls Klyro, except the owner's own devices over Tailscale when remote access is on.
-- GitHub Issues is the default tracker alongside an opt-in Linear adapter, behind the tracker provider SPEC.md's "Providers" describes, and GitHub the only code host. A **track** is a parent issue labelled `klyro:track`; its sub-issues are **tickets**, keyed `owner/repo#number`, and a ticket's status is one `klyro:*` label. A ticket's **brief** is the `<!-- klyro:brief -->` section of its issue body. One ticket becomes one PR.
+- GitHub Issues is the default tracker alongside an opt-in Linear adapter, behind the tracker provider SPEC.md's "Providers" describes, and GitHub the only code host. Linear uses `linear:workspace:owner/repo:APP-123` and team workflow states. On GitHub a **track** is a parent issue labelled `klyro:track`; its sub-issues are **tickets**, keyed `owner/repo#number`, and a ticket's status is one `klyro:*` label. A ticket's **brief** is the `<!-- klyro:brief -->` section of its issue body. One ticket becomes one PR.
 - One fixed pipeline with per-track switches, not a flow engine. SPEC.md's "Non-goals for v1" lists what is left out on purpose: deploys, release and QA sessions, additional trackers beyond GitHub Issues and Linear or a code host other than GitHub, Projects v2, several Claude organizations.
 - Written in TypeScript only. No Python, anywhere.
 

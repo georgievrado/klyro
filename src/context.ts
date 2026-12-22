@@ -144,7 +144,7 @@ export async function createOverlapChecker(deps: ContextDeps): Promise<{ checker
 /** The overlap check over one signed-in client and track service; `klyro overlaps` and the runner share it. */
 function overlapCheckerFor(deps: ContextDeps, client: GitHubClient, tracks: TrackService): OverlapChecker {
   let login: string | undefined;
-  const hosts = createCodeHosts(client);
+  const hosts = createCodeHosts(client, deps.paths.configDir);
   return new OverlapChecker({
     tracks,
     registry: trackRegistry(deps.paths),
@@ -326,7 +326,7 @@ async function signIn(deps: ContextDeps): Promise<GitHubClient> {
 
 /** The code hosts, signed in with the owner's token. */
 export async function signInCodeHosts(deps: ContextDeps): Promise<CodeHosts> {
-  return createCodeHosts(await signIn(deps));
+  return createCodeHosts(await signIn(deps), deps.paths.configDir);
 }
 
 function trackServiceFor(deps: ContextDeps, client: GitHubClient): TrackService {
@@ -484,7 +484,7 @@ export async function createClerk(deps: ContextDeps, options: { dryRun?: boolean
   const clock = deps.clock ?? systemClock;
   const { config } = await loadConfig(deps.paths.configFile);
   const client = await signIn(deps);
-  const hosts = createCodeHosts(client);
+  const hosts = createCodeHosts(client, deps.paths.configDir);
   const trackers = createTrackers(client, deps.paths);
   let login: string | undefined;
   return new Clerk({

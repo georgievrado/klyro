@@ -1,3 +1,4 @@
+import { linearQuery } from "./attachments.js";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import { ensurePrivateDir, writeFileAtomic } from "../fsutil.js";
@@ -107,16 +108,9 @@ export class LinearTracker implements Tracker {
 
   private async api<T>(query: string, variables: Record<string, unknown>): Promise<T> {
     if (!this.key) throw new Error("Configure linear.key for Linear");
-    const response = await this.request("https://api.linear.app/graphql", {
-      method: "POST", redirect: "error", signal: AbortSignal.timeout(20000),
-      headers: { Authorization: this.key, "Content-Type": "application/json" },
-      body: JSON.stringify({ query, variables }),
-    });
-    if (!response.ok) throw new Error("Linear HTTP " + response.status);
-    const result = z.object({ data: z.unknown(), errors: z.array(z.unknown()).optional() }).parse(await response.json());
     const schema = responses.get(query);
-    if (result.errors?.length || !schema) throw new Error("Linear rejected the request or returned partial data");
-    return schema.parse(result.data) as T;
+    if (!schema) throw new Error("Missing Linear response schema");
+    return await linearQuery(this.key, query, variables, schema, this.request) as T;
   }
 
   private async detail(ref: TicketRef) {

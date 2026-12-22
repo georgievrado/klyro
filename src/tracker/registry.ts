@@ -17,7 +17,7 @@ export function createTrackers(client: GitHubClient, paths?: { configDir: string
 /** The tracker that holds `ref`: the one way callers reach a tracker. */
 export function trackerFor(trackers: Trackers, ref: TicketRef): Tracker {
   const tracker = trackers[ref.provider];
-  if (!tracker) throw new Error("Configure linear.json before using Linear");
+  if (!tracker) throw new Error("Linear tracker unavailable. Check providers.tracker, providers.linear and the config directory supplied to createTrackers.");
   return tracker;
 }
 

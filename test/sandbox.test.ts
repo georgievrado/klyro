@@ -350,6 +350,8 @@ describe("protectedReadPaths", () => {
     const settings = buildSessionSettings({ ...base, role: "worker", sandbox: true, failIfUnavailable: true, realPaths });
     const deny = (settings.permissions as { deny: string[] }).deny;
     const list = await protectedReadPaths({ stateDir: base.stateDir, configDir: base.configDir, home: "/Users/me", realPaths, realpath });
+    expect(isProtectedPath(`${base.configDir}/linear.key`, list, "linux")).toBe(true);
+    expect(isProtectedPath("/Volumes/data/klyro-config/linear.key", list, "linux")).toBe(true);
     const reads = deny.filter((rule) => rule.startsWith("Read("));
     expect(reads.length).toBeGreaterThan(0);
     for (const rule of reads) {

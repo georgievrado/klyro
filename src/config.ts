@@ -1,3 +1,4 @@
+import { mappingSchema } from "./linear/config.js";
 import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
@@ -288,7 +289,8 @@ export const configSchema = z.strictObject({
   providers: z
     .strictObject({
       /** The tracker every track lives in. */
-      tracker: providerId().default("github"),
+      tracker: z.enum(["github", "linear"], { error: "must be a provider Klyro has: github, linear" }).default("github"),
+      linear: mappingSchema.nullable().default(null),
       /** The code host of every repo not in `repoCodeHosts`. */
       codeHost: providerId().default("github"),
       /** A repo's own code host, keyed by lowercase owner/repo, so one track may hold repos on different code hosts. */
@@ -410,6 +412,7 @@ export function parseConfig(raw: unknown, file = "config"): KlyroConfig {
   const result = configSchema.safeParse(raw);
   if (!result.success) throw new ConfigError(file, `\n${z.prettifyError(result.error)}`);
   const config = result.data;
+  if (config.providers.tracker === "linear" && !config.providers.linear) throw new ConfigError(file, "providers.linear is required for Linear");
   const problem = legacyConflict(config) ?? unknownRuntime(config) ?? catalogProblem({ ...config, runtimeOf: configRuntimeOf(config) });
   if (problem !== undefined) throw new ConfigError(file, problem);
   return config;
@@ -535,7 +538,7 @@ function findProtoKey(value: unknown, path: string): string | undefined {
 }
 
 /** The distinct providers the config names, as tracker or code host, sorted. */
-export function providersInUse(config: KlyroConfig): ProviderId[] {
+export function providersInUse(config: KlyroConfig): (ProviderId | "linear")[] {
   const { tracker, codeHost, repoCodeHosts } = config.providers;
   return [...new Set([tracker, codeHost, ...Object.values(repoCodeHosts)])].sort();
 }

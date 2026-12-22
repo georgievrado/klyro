@@ -155,3 +155,12 @@ export const githubRefs: RefCodec = {
     return match !== null && validName(match[1] ?? "") && validName(match[2] ?? "") ? url : undefined;
   },
 };
+
+/** Only canonical PR URLs for the mapped repository are association candidates. */
+export function attachedPullNumber(url: string, repo: string): number | undefined {
+  const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)$/.exec(url);
+  if (!match || match[1]!.toLowerCase() !== repo.toLowerCase()) return;
+  const number = Number(match[2]);
+  if (!Number.isSafeInteger(number)) throw new Error("Invalid GitHub PR number");
+  return number;
+}

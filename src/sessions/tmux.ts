@@ -16,7 +16,7 @@ const TMUX_POINTERS: ReadonlySet<string> = new Set(["TMUX", "TMUX_PANE"]);
  * owner's tmux pointers.
  */
 function inherited(name: string): boolean {
-  return TMUX_POINTERS.has(name) || INHERITED_ENV_PREFIXES.some((prefix) => name.startsWith(prefix));
+  return name === "LINEAR_API_KEY" || TMUX_POINTERS.has(name) || INHERITED_ENV_PREFIXES.some((prefix) => name.startsWith(prefix));
 }
 
 export function sessionEnv(env: Env): NodeJS.ProcessEnv {

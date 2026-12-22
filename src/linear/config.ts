@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, openSync, fstatSync, closeSync, constants } from "node:fs";
 import { join } from "node:path";
 import { isNotFound } from "../fsutil.js";
 import { z } from "zod";
@@ -8,19 +8,31 @@ export const mappingSchema = z.strictObject({
   workspace: z.string().regex(/^[a-z0-9-]+$/),
   prefix: z.string().regex(/^[A-Z][A-Z0-9]*$/),
   team: z.uuid(),
-  repo: z.string().transform(parseRepoName),
+  repo: z.string().toLowerCase().refine(value => {
+    try { return value === parseRepoName(value); } catch { return false; }
+  }, "Use a lowercase GitHub owner/repo"),
 });
 
 export function loadLinear(dir: string) {
-  try { return mappingSchema.parse(JSON.parse(readFileSync(join(dir, "linear.json"), "utf8"))); }
-  catch (error) { if (!isNotFound(error)) throw error; }
+  try {
+    const { providers } = z.object({ providers: z.object({ tracker: z.enum(["linear", "github"]).optional(), linear: mappingSchema.nullish() }).optional() })
+      .parse(JSON.parse(readFileSync(join(dir, "config.json"), "utf8")));
+    if (providers?.tracker === "linear") return mappingSchema.parse(providers.linear);
+  }
+  catch (error) {
+    if (!isNotFound(error)) throw new Error(`Check providers.linear in ${join(dir, "config.json")}. Set workspace, prefix, team UUID and repo (owner/repo).`);
+  }
 }
 
 export function linearKey(dir: string) {
   const file = join(dir, "linear.key");
   try {
-    if (statSync(file).mode & 0o077) throw new Error("linear.key must be owner-only");
-    return readFileSync(file, "utf8").trim();
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.mode & 0o077) throw new Error("linear.key must be owner-only");
+      return readFileSync(fd, "utf8").trim();
+    } finally { closeSync(fd); }
   } catch (error) { if (!isNotFound(error)) throw error; }
   return undefined;
 }

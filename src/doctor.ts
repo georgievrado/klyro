@@ -1,3 +1,5 @@
+import { loadLinear, linearKey } from "./linear/config.js";
+import { linearQuery } from "./linear/attachments.js";
 import { randomBytes } from "node:crypto";
 import { lstat, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -491,10 +493,33 @@ async function tokenLine(deps: DoctorDeps, host: GitHubCodeHost, repo: string): 
 }
 
 /** Each provider's own reachable and signed-in check, one per `ProviderId`, so a new provider cannot compile without one. */
-const PROVIDER_CHECKS: Readonly<Record<ProviderId, (deps: DoctorDeps) => Promise<CheckResult>>> = { github: checkGitHub };
+const PROVIDER_CHECKS: Readonly<Record<ProviderId | "linear", (deps: DoctorDeps) => Promise<CheckResult>>> = {
+  github: checkGitHub,
+  linear: deps => guard("linear", async () => {
+    const mapping = loadLinear(deps.paths.configDir);
+    if (!mapping) return { status: "fail", detail: "Configure providers.linear" };
+    let key;
+    try { key = linearKey(deps.paths.configDir); }
+    catch { return { status: "fail", detail: "Use a regular linear.key file owned by you with mode 0600" }; }
+    if (!key) return { status: "fail", detail: "Create a nonempty owner-only linear.key file" };
+    try {
+      await linearQuery(key, "query KlyroLinearDoctor($id:String!) { viewer { organization { urlKey } } team(id:$id) { id key } }",
+        { id: mapping.team }, z.object({
+          viewer: z.object({ organization: z.object({ urlKey: z.literal(mapping.workspace) }) }),
+          team: z.object({ id: z.literal(mapping.team), key: z.literal(mapping.prefix) }),
+        }));
+      return { status: "ok", detail: "Signed in to the configured Linear workspace and team with an owner-only key" };
+    } catch (error) {
+      if (error instanceof z.ZodError) return { status: "fail", detail: "Check the configured Linear workspace, team UUID and prefix" };
+      if (error instanceof Error && /^Linear HTTP (401|403)$/.test(error.message))
+        return { status: "fail", detail: "Linear denied access. Check the API key and team permissions" };
+      return { status: "fail", detail: "Could not read the Linear team. Check connectivity and team access" };
+    }
+  }),
+};
 
 /** Names the tracker, the default code host and the providers in use; the defaults when the config cannot be read. */
-function checkProviders(config: KlyroConfig | undefined, inUse: readonly ProviderId[]): Omit<CheckResult, "name"> {
+function checkProviders(config: KlyroConfig | undefined, inUse: readonly (ProviderId | 'linear')[]): Omit<CheckResult, "name"> {
   const ids = inUse.join(", ");
   if (config === undefined) return { status: "warn", detail: `not read: see the config check; checking the defaults (in use: ${ids})` };
   const { tracker, codeHost, repoCodeHosts } = config.providers;

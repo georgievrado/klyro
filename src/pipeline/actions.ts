@@ -32,7 +32,8 @@ export async function runnerOnce(deps: ContextDeps, options: { peek: boolean }):
     const held = peek.held.map((h) => ({ track: formatTicketRef(h.track), ticket: formatTicketRef(h.ticket), other: formatTicketRef(h.other), files: h.files }));
     // Kept on purpose: runner --peek --json prints unreviewed refs as { owner, repo, number }, as on main,
     // until #195. test/fixtures/state-194/golden/runner-peek.txt pins that shape.
-    const unreviewed = peek.unreviewed.map((u) => ({ ...u, track: githubParts(u.track), ticket: githubParts(u.ticket) }));
+    const reportRef = (ref: TicketRef) => ref.provider === "linear" ? formatTicketRef(ref) : githubParts(ref);
+    const unreviewed = peek.unreviewed.map((u) => ({ ...u, track: reportRef(u.track), ticket: reportRef(u.ticket) }));
     return { lines, json: { ...peek, unreviewed, candidates, held }, failed: false };
   }
   const restored = await restoreFirst(deps);

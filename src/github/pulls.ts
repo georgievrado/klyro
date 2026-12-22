@@ -1,4 +1,5 @@
-import { type ChangeRef, formatChangeRef, type TicketRef } from "../refs.js";
+import { z } from "zod";
+import { ticketRepo, type ChangeRef, formatChangeRef, type TicketRef } from "../refs.js";
 import type { GitHubClient } from "./client.js";
 import { changeFromParts, githubParts, refFromNameWithOwner } from "./refs.js";
 import type { PullFile } from "../pipeline/dependencies.js";
@@ -18,12 +19,7 @@ export const SAFE_ID = /^[A-Za-z0-9_=-]{1,100}$/;
 
 const PULLS_PER_TICKET = 10;
 
-const LINKED_PULLS_QUERY = `
-query KlyroLinkedPulls($owner: String!, $repo: String!, $number: Int!, $withChecks: Boolean!, $checksApp: Int) {
-  repository(owner: $owner, name: $repo) {
-    issue(number: $number) {
-      closedByPullRequestsReferences(first: ${PULLS_PER_TICKET}, includeClosedPrs: true) {
-        nodes {
+const PULL_FIELDS = `
           number url state isDraft mergedAt headRefName headRefOid baseRefName mergeable mergeStateStatus reviewDecision
           author { login }
           repository { nameWithOwner defaultBranchRef { name } }
@@ -34,7 +30,15 @@ query KlyroLinkedPulls($owner: String!, $repo: String!, $number: Int!, $withChec
             } } } }
           closingIssuesReferences(first: 1) { totalCount }
           latestOpinionatedReviews(first: 100, writersOnly: true) { nodes { id submittedAt state author { login } commit { oid } } }
-          reviewThreads(first: 100) { nodes { id isResolved comments(first: 1) { nodes { author { __typename login } } } } }
+          reviewThreads(first: 100) { nodes { id isResolved comments(first: 1) { nodes { author { __typename login } } } } }`;
+
+const LINKED_PULLS_QUERY = `
+query KlyroLinkedPulls($owner: String!, $repo: String!, $number: Int!, $withChecks: Boolean!, $checksApp: Int) {
+  repository(owner: $owner, name: $repo) {
+    issue(number: $number) {
+      closedByPullRequestsReferences(first: ${PULLS_PER_TICKET}, includeClosedPrs: true) {
+        nodes {
+          ${PULL_FIELDS}
         }
       }
     }
@@ -61,7 +65,7 @@ interface GqlPull {
         oid: string;
         statusCheckRollup: { state: string } | null;
         status?: { contexts: Array<{ context: string; state: string; description?: string | null; creator: { login: string } | null }> } | null;
-        checkSuites?: { totalCount?: number | null; nodes: Array<GqlCheckSuite | null> | null } | null;
+        checkSuites?: undefined | { totalCount?: number | null; nodes: Array<GqlCheckSuite | null> | null } | null;
       };
     } | null> | null;
   };
@@ -115,6 +119,57 @@ export async function fetchLinkedPulls(
     .filter((n): n is GqlPull => n !== null)
     .map(toPull)
     .sort((a, b) => order[a.state] - order[b.state] || githubParts(b.ref).number - githubParts(a.ref).number);
+}
+
+const actor = z.object({ login: z.string() }).nullable();
+const suites = z.object({
+  totalCount: z.number(), nodes: z.array(z.object({
+    app: z.object({ databaseId: z.number().nullable() }).nullable(),
+    checkRuns: z.object({ totalCount: z.number(), nodes: z.array(z.object({
+      databaseId: z.number().nullable(), name: z.string(), status: z.string(), conclusion: z.string().nullable(),
+    })) }),
+  })),
+});
+const associatedPull = z.object({
+  number: z.number().int().positive(), url: z.url(), state: z.enum(["OPEN", "CLOSED", "MERGED"]),
+  isDraft: z.boolean(), mergedAt: z.string().nullable(), headRefName: z.string(), headRefOid: z.string().min(1),
+  baseRefName: z.string(), mergeable: z.string(), mergeStateStatus: z.string(), reviewDecision: z.string().nullable(),
+  repository: z.object({ nameWithOwner: z.string(), defaultBranchRef: z.object({ name: z.string() }).nullable() }),
+  author: actor, isCrossRepository: z.literal(false), closingIssuesReferences: z.object({ totalCount: z.literal(0) }),
+  commits: z.object({ nodes: z.array(z.object({ commit: z.object({
+    oid: z.string(), statusCheckRollup: z.object({ state: z.string() }).nullable(),
+    status: z.object({ contexts: z.array(z.object({
+      context: z.string(), state: z.string(), description: z.string().nullable(), creator: actor,
+    })) }).nullable(), checkSuites: suites.optional(),
+  }) })) }),
+  latestOpinionatedReviews: z.object({ nodes: z.array(z.object({
+    id: z.string(), submittedAt: z.string().nullable(), state: z.string(), author: actor, commit: z.object({ oid: z.string() }).nullable(),
+  })) }),
+  reviewThreads: z.object({ nodes: z.array(z.object({
+    id: z.string(), isResolved: z.boolean(), comments: z.object({ nodes: z.array(z.object({
+      author: z.object({ __typename: z.string(), login: z.string() }).nullable(),
+    })) }),
+  })) }),
+});
+
+export async function fetchAssociatedPulls(client: GitHubClient, ticket: TicketRef, numbers: number[], options?: { checksApp?: number | null }): Promise<LinkedPull[]> {
+  const [owner, repo] = ticketRepo(ticket).split("/");
+  const checksApp = options?.checksApp ?? null;
+  const pulls: LinkedPull[] = [];
+  for (const number of numbers) {
+    const data = await client.graphql<unknown>(
+      `query KlyroAssociatedPull($owner:String!, $repo:String!, $number:Int!, $withChecks:Boolean!, $checksApp:Int) {
+        repository(owner:$owner, name:$repo) { pullRequest(number:$number) { isCrossRepository ${PULL_FIELDS} } }
+      }`, { owner, repo, number, withChecks: checksApp !== null, checksApp });
+    const result = z.object({ repository: z.object({ pullRequest: associatedPull }) }).safeParse(data);
+    const p = result.data?.repository.pullRequest;
+    if (!p || p.number !== number || p.repository.nameWithOwner.toLowerCase() !== ticketRepo(ticket).toLowerCase() ||
+        (checksApp !== null && p.commits.nodes.some(n => !n.commit.checkSuites)))
+      throw new Error("Cannot verify exclusive GitHub PR for Linear ticket");
+    pulls.push({ ...toPull(p), closesCount: 1 });
+  }
+  const order = { open: 0, merged: 1, closed: 2 } as const;
+  return pulls.sort((a, b) => order[a.state] - order[b.state] || githubParts(b.ref).number - githubParts(a.ref).number);
 }
 
 function toPull(node: GqlPull): LinkedPull {

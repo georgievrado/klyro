@@ -34,6 +34,7 @@ Klyro runs Claude Code sessions on your Mac or Linux box and takes tickets from 
 - [Why Klyro](#why-klyro)
 - [How it works](#how-it-works)
 - [Providers](#providers)
+  - [Linear tracker adapter](#linear-tracker-adapter)
 - [Features](#features)
 - [Requirements](#requirements)
 - [Install](#install)
@@ -51,7 +52,7 @@ Klyro runs Claude Code sessions on your Mac or Linux box and takes tickets from 
 ## Why Klyro
 
 - **Your machine, your account.** Klyro runs where your code and your Claude Code sign-in already are. Nothing is hosted, and no other service calls it.
-- **Your tracker is the board.** With GitHub Issues, the only tracker today, a track is a parent issue, its sub-issues are the tickets, and a ticket's status is one `klyro:*` label. There is no other tracker to keep in sync.
+- **Your tracker is the board.** With GitHub Issues, a track is a parent issue, its sub-issues are the tickets, and a ticket's status is one `klyro:*` label. There is no other tracker to keep in sync.
 - **Cheap to leave running.** Waiting and checking happen in plain code: the runner exits when nothing is startable, and a manager blocks on an event file instead of polling with model calls.
 - **You stay in charge.** No session ever merges, approves its own work or answers for you. Risky answers, such as a merge, are signed with your passkey (Touch ID on a Mac).
 
@@ -86,6 +87,18 @@ flowchart LR
 Klyro talks to two providers. The tracker is where tracks and tickets live. The code host is where branches, changes, checks and reviews live.
 
 GitHub Issues is the default tracker. The optional Linear adapter supports tracker operations against one mapped team. GitHub remains the code host. [SPEC.md "Providers"](SPEC.md#providers) describes the boundary.
+
+### Linear tracker adapter
+
+For one team, put a mapping like the following in `config.json` in the Klyro config directory and the Linear API key in an owner-only `linear.key` file (mode 0600).
+
+```json
+{"providers":{"tracker":"linear","linear":{"workspace":"example","prefix":"APP","team":"11111111-1111-4111-8111-111111111111","repo":"owner/app"}}}
+```
+
+Try `klyro track show linear:example:owner/app:APP-123` to read a parent without enrolling it. Use Backlog, Todo, In Progress, In Review and Done workflow states. Holds and merge approval use Klyro labels. Review receipts cover the last body written through this adapter and its document revision. An unknown editor requires review.
+
+Connect the mapped repository through Linear’s GitHub integration and run `klyro doctor`. Register the parent with `klyro track add linear:example:owner/app:APP-123`. Include `Fixes APP-124` for its child in the GitHub PR description and verify that the PR appears on the Linear issue. Klyro reads the native integration attachment, checks its reverse link and obtains reviews, CI and merge status from GitHub. It refuses forks, ambiguous links and PRs that also close GitHub issues.
 
 ## Features
 
@@ -312,15 +325,3 @@ Klyro is heavily influenced by Devflow, an internal project at Payhawk created b
 ## License
 
 Klyro is released under the [MIT License](LICENSE).
-
-### Linear tracker adapter
-
-For one team, put a mapping like the following in `linear.json` in the Klyro config directory and the Linear API key in an owner-only `linear.key` file (mode 0600).
-
-```json
-{"workspace":"example","prefix":"APP","team":"11111111-1111-4111-8111-111111111111","repo":"owner/app"}
-```
-
-Try `klyro track show linear:example:owner/app:APP-123` to read a parent without enrolling it. Use Backlog, Todo, In Progress, In Review and Done workflow states. Holds and merge approval use Klyro labels. Review receipts cover the last body written through this adapter and its document revision. An unknown editor requires review.
-
-This contribution covers tracker operations. Web search and automated GitHub PR association for Linear are separate work. Keep production tracks on GitHub until those integrations are available.

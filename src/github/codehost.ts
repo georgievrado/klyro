@@ -8,6 +8,7 @@ import { createGitHubClient, fetchTokenAccess, fetchViewer, type GitHubClient, t
 import { readBranchProtection } from "./protection.js";
 import {
   fetchFindingThreads,
+  fetchAssociatedPulls,
   fetchLinkedPulls,
   fetchPullFiles,
   postPullComment,
@@ -49,13 +50,17 @@ export async function obtainCredentials(env: Env, run: Runner, connection: GitHu
 export class GitHubCodeHost implements CodeHost {
   readonly provider = "github" as const;
 
-  constructor(private readonly client: GitHubClient) {}
+  constructor(private readonly client: GitHubClient, private readonly associated?: (ticket: TicketRef) => Promise<number[]>) {}
 
   async owner(): Promise<string> {
     return (await fetchViewer(this.client)).login;
   }
 
   changesClosing(ticket: TicketRef, options?: { checksApp?: number | null }): Promise<LinkedPull[]> {
+    if (ticket.provider === "linear") {
+      if (!this.associated) throw new Error("Linear association unavailable");
+      return this.associated(ticket).then(numbers => fetchAssociatedPulls(this.client, ticket, numbers, options));
+    }
     return fetchLinkedPulls(this.client, ticket, options);
   }
 
