@@ -30,6 +30,7 @@ export function editStream(scope: EditScope, report: (block: number, detail: str
   let count = 0;
   let source = "";
   let before = "";
+  let anchorLines = 0;
   function reject(detail: string) {
     report(state === "header" ? count + 1 : Math.max(1, count), detail);
     return false;
@@ -46,6 +47,7 @@ export function editStream(scope: EditScope, report: (block: number, detail: str
       count++;
       source = scope.sources.get(text.slice("<<<<<<< SEARCH ".length)) ?? "";
       before = "";
+      anchorLines = 0;
       state = "before";
     } else if (state === "inspection") {
       return !text.trim() || reject("multiple_actions");
@@ -61,6 +63,11 @@ export function editStream(scope: EditScope, report: (block: number, detail: str
     } else if (/^(?:<<<<<<<|=======|>>>>>>>)/.test(text)) {
       return reject(state === "before" ? "missing_separator" : "missing_terminator");
     } else if (state === "before") {
+      // Check short prefixes immediately, then double the interval to bound source scans.
+      // A repeated prefix can become unique later. The final separator still checks the exact anchor.
+      anchorLines++;
+      if ((anchorLines <= 4 || (anchorLines & (anchorLines - 1)) === 0) && !source.includes(before + text))
+        return reject("search_not_found");
       before += text + "\n";
       if (before.length > source.length + 1) return reject("search_not_found");
     }

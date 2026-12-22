@@ -33,6 +33,8 @@ function excerpt(text: string, line: number) {
 function correction(stage: string, error: unknown) {
   if (error instanceof ProposalFailure && error.diagnostic.reason === "repetitive_output")
     return "Repeated output stopped. Give a smaller concrete edit without repetition.";
+  if (error instanceof ProposalFailure && error.diagnostic.detail === "missing_separator")
+    return "No edits applied. Block " + error.diagnostic.block + " omitted =======. Use a short unique SEARCH anchor, then a line containing only =======, then the replacement and >>>>>>> REPLACE.";
   if (error instanceof ProposalFailure && error.diagnostic.reason === "invalid_edit_stream")
     return "Block " + error.diagnostic.block + " failed (" + error.diagnostic.detail + "). Begin with <<<<<<< SEARCH and the exact allowed file path. Copy a unique exact source span. Send only complete blocks.";
   if (stage === "action") {

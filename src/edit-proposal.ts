@@ -23,7 +23,7 @@ function assertNoUnfinishedEdits(edits: unknown): void {
 
 export const editFormat = (paths: readonly string[]) => [
   "Output only literal SEARCH/REPLACE blocks. Repeat the entire block including its path for each change. Omit unchanged blocks. Every marker must be on its own line. No JSON, escapes, fences or commentary.",
-  "Copy a unique exact span from the target with original indentation. Use actual newlines and tabs. Keep blocks disjoint. Supply complete code without placeholder implementations.",
+  "Copy the shortest unique exact span with original indentation. For insertions use one unique nearby line when possible and repeat it in REPLACE. Put ======= on its own line immediately after SEARCH text, before writing any new code. Use actual newlines and tabs. Keep blocks disjoint. Supply complete code without placeholder implementations.",
   "Allowed headers: " + paths.map(path => "<<<<<<< SEARCH " + path).join(" or "),
   "<<<<<<< SEARCH " + paths[0],
   "exact old source",

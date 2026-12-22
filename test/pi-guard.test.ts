@@ -68,3 +68,29 @@ it.each([
   expect(result).toMatchObject({reason:"invalid_edit_stream",block:2,detail});
   expect(JSON.stringify(result)).not.toMatch(/private|updated|main.ts/);
 });
+
+it("stops a mismatched SEARCH before waiting for a separator or the rest of the response", () => {
+  const trace = piTrace({...scope, sources: new Map([["src/main.ts", "old\n".repeat(2000)]])});
+  trace.keepLine(event("<<<<<<< SEARCH src/main.ts\npriv"));
+  expect(() => trace.keepLine(event("ate\n"))).toThrow();
+  expect(trace.failed(1).diagnostic).toMatchObject({reason:"invalid_edit_stream", block:1, detail:"search_not_found"});
+  expect(JSON.stringify(trace.failed(1))).not.toContain("private");
+});
+
+it("allows repeated first lines to become unique and accepts a final anchor without a newline", () => {
+  const trace = piTrace({...scope, sources: new Map([["src/main.ts", "same\nfirst\nsame\nlast"]])});
+  for (const char of "<<<<<<< SEARCH src/main.ts\nsame\nlast\n=======\nsame\nchanged\n>>>>>>> REPLACE\n")
+    trace.keepLine(event(char));
+});
+
+it("still diagnoses a missing separator after a matching anchor", () => {
+  const trace = piTrace(scope);
+  expect(() => trace.keepLine(event("<<<<<<< SEARCH src/main.ts\nold\n>>>>>>> REPLACE\n"))).toThrow();
+  expect(trace.failed(1).diagnostic).toMatchObject({block:1, detail:"missing_separator"});
+});
+
+it("rejects a mismatched anchor even when each line occurs separately", () => {
+  const trace = piTrace({...scope, sources: new Map([["src/main.ts","one\ntwo\nthree"]])});
+  expect(() => trace.keepLine(event("<<<<<<< SEARCH src/main.ts\none\nthree\n"))).toThrow();
+  expect(trace.failed(1).diagnostic).toMatchObject({block:1, detail:"search_not_found"});
+});
