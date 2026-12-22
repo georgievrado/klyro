@@ -86,7 +86,7 @@ flowchart LR
 
 Klyro talks to two providers. The tracker is where tracks and tickets live. The code host is where branches, changes, checks and reviews live.
 
-GitHub Issues is the default tracker. The optional Linear adapter supports tracker operations against one mapped team. GitHub remains the code host. [SPEC.md "Providers"](SPEC.md#providers) describes the boundary.
+GitHub Issues is the default tracker. The optional Linear adapter supports tracker operations against one mapped team. GitHub remains the code host. [SPEC.md "Providers"](SPEC.md#providers) describes the boundary. [docs/providers.md](docs/providers.md) says how to add one.
 
 ### Linear tracker adapter
 
