@@ -73,7 +73,7 @@ export function readReply(stdout: string, local: LocalSettings, prompt: string) 
     if (start.role !== role || !isDeepStrictEqual(start, end)) invalid();
     if (role === "user") {
       const echoed = typeof start.content === "string" ? start.content : start.content.map(part => part.text).join("");
-      if (echoed.trim() !== prompt.trim()) invalid();
+      if (echoed !== prompt) invalid();
     }
     prompts.push(end);
   }
@@ -129,11 +129,13 @@ export async function askLocal(run: Runner, config: LocalSettings, input: AskInp
       await writeFile(join(cwd, "models.json"), JSON.stringify({ providers: { local: provider } }), { mode: 0o600, flag: "wx" });
       flags.push("--provider", "local", "--model", local.model);
     }
+    // Both Pi launchers trim stdin. Bind the transcript to exactly what we send.
+    const prompt = input.prompt.trim();
     const result = await run(local.server === "rec" ? "rec" : "pi", flags,
-      { cwd, env, input: input.prompt, timeoutMs: remaining() });
+      { cwd, env, input: prompt, timeoutMs: remaining() });
     remaining();
     if (result.code !== 0) throw new Error("Pi exited " + result.code);
-    return readReply(result.stdout, local, input.prompt);
+    return readReply(result.stdout, local, prompt);
   } finally { await rm(cwd, { force: true, recursive: true }); }
 }
 

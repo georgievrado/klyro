@@ -61,6 +61,13 @@ it("uses the configured local model for a blind pick with no model override", as
 it("rejects a valid turn for a different request and malformed tool result containers", async () => {
   const run: Runner = async (_, args) => ok(args[0] === "status" ? status : output);
   await expect(askLocal(run, local, { ...input, prompt: "Different question" })).rejects.toThrow();
+  expect(() => readReply(output, local, "    " + input.prompt)).toThrow();
+  expect(() => readReply(output.replaceAll(input.prompt, "    " + input.prompt), local, input.prompt)).toThrow();
+  await expect(askLocal(async (_, args, opts) => {
+    if (args[0] === "status") return ok(status);
+    expect(opts?.input).toBe(input.prompt);
+    return ok(output);
+  }, local, { ...input, prompt: input.prompt + "\n" })).resolves.toMatchObject({ reply: "answer" });
   for (const toolResults of [{}, { length: 0 }, false, null, ""]) {
     const bad = stream.map(event => event.type === "turn_end" ? { ...event, toolResults } : event);
     expect(() => readReply(encode(bad), local, input.prompt)).toThrow();

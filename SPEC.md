@@ -905,6 +905,8 @@ Each phase ends with something that works end to end on a real repo.
 
 ### Local Pi one-shot runtime
 
+Pi trims outer whitespace on stdin. Klyro applies that normalization before launch and requires the echoed user text to match the submitted text exactly, including internal whitespace. The complete transcript must agree with the recorded prompt and assistant messages. Tool results must be absent or an empty array, and an optional final settlement may only report a non-aborted completion.
+
 The owner supplies a trusted local server and Pi installation. Klyro refuses redirects during compatible model discovery and passes the same base URL to Pi. Rec manages its own Pi provider. Klyro cannot enforce either client's inference redirect policy or prevent a server from forwarding prompts. Use only a service configured for local inference.
 
 Server readiness checks and inference share a single timeout. When readiness consumes the available time, Klyro skips inference. A failed request removes its temporary directory and returns a generic error without including model output or process diagnostics.
