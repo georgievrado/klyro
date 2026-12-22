@@ -75,8 +75,7 @@ export function profileArgs(profile: ReturnType<typeof nativeProfile>) {
     'permissions.klyro={extends=' + JSON.stringify(profile.extends) + ',filesystem={' + files.join(",") + '},network={' + network + '}}'];
 }
 
-export function sessionProfile(settingsFile?: string, readOnly = false) {
-  const { configDir, stateDir } = resolvePaths();
+export function sessionProfile(settingsFile?: string, readOnly = false, { configDir, stateDir } = resolvePaths()) {
   const states = new Set([stateDir]);
   if (settingsFile && dirname(dirname(settingsFile)).endsWith("/sessions")) states.add(dirname(dirname(dirname(settingsFile))));
   const rules: DenyRule[] = [
@@ -91,10 +90,10 @@ export function sessionProfile(settingsFile?: string, readOnly = false) {
   return nativeProfile({ rules, sandbox: null }, readOnly);
 }
 
-export async function probeSandbox(command: string, run: Runner): Promise<SandboxSupport> {
-  const failure = { ok: false, detail: "Codex native permission profile did not pass isolation checks" };
+export async function probeSandbox(command: string, run: Runner, paths = resolvePaths()): Promise<SandboxSupport> {
+  const failure = { ok: false, detail: "Codex native permission profile did not pass isolation checks. Verify CLI support for native permission profiles or roll back the blind-pick runtime." };
   try {
-    profileArgs(sessionProfile(undefined, true));
+    profileArgs(sessionProfile(undefined, true, paths));
     if (!await probeProfile(command, run, false) || !await probeProfile(command, run, true)) return failure;
     return { ok: true, detail: "Codex native workspace and read-only isolation verified" };
   } catch { return failure; }
@@ -109,6 +108,7 @@ async function probeProfile(command: string, run: Runner, readOnly: boolean) {
     await mkdir(join(cwd, ".git"));
     await mkdir(join(root, "home"));
     await writeFile(join(cwd, "private"), "synthetic");
+    await writeFile(join(cwd, "ordinary"), "public");
     await writeFile(join(cwd, "fixed"), "original");
     const profile = nativeProfile({ rules: [
       { kind: "read", path: join(cwd, "private") }, { kind: "edit", path: join(cwd, "fixed") },
@@ -118,10 +118,11 @@ async function probeProfile(command: string, run: Runner, readOnly: boolean) {
       { cwd, env: { PATH: process.env.PATH, HOME: join(root,"home"), CODEX_HOME: join(root,"home") }, timeoutMs: 15000 });
     if (result.code !== 0 || result.stdout !== (readOnly ? "KLYRO_READ_ONLY_OK" : "KLYRO_SANDBOX_OK") ||
         await readFile(join(cwd, "fixed"), "utf8") !== "original") return false;
-    const output = join(cwd, "output");
-    if (!readOnly) return await readFile(output, "utf8") === "allowed";
-    // A failed write can still leave an empty file or a dangling link.
-    try { await lstat(output); return false; }
-    catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
+    // A denied write can leave an empty file or even a dangling link.
+    for (const path of [".git/probe", "../outside", ...(readOnly ? ["output"] : [])]) {
+      try { await lstat(join(cwd, path)); return false; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    }
+    return readOnly || await readFile(join(cwd, "output"), "utf8") === "allowed";
   } finally { await rm(temp, { recursive: true, force: true }); }
 }

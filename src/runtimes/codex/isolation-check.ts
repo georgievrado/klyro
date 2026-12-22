@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 
 // Only run by probeSandbox in a disposable workspace.
 const denied = (error: NodeJS.ErrnoException) => ["EACCES", "EPERM", "EROFS"].includes(error.code ?? "");
+assert.equal(readFileSync("ordinary", "utf8"), "public");
 assert.equal(readFileSync("fixed", "utf8"), "original");
 assert.throws(() => readFileSync("private"), denied);
 for (const file of ["fixed", ".git/probe", "../outside"])

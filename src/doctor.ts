@@ -680,7 +680,7 @@ function runtimeChecks(deps: DoctorDeps, config: KlyroConfig): Array<Promise<Che
       if (probe.status === "rejected") throw probe.reason;
       const result = runtimeResult(runtime, probe.value);
       if (runtime.kind !== "codex" || result.status !== "ok") return result;
-      const isolation = await runtime.security.sandboxReadiness(deps.platform, deps.run);
+      const isolation = await runtime.security.sandboxReadiness(deps.platform, deps.run, deps.paths);
       return { status: isolation.ok ? "ok" : "fail", detail: result.detail + ". " + isolation.detail };
     }),
   );

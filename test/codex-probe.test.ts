@@ -80,3 +80,11 @@ it("refuses readiness when the configured blind-pick profile cannot be built", a
     expect(run).not.toHaveBeenCalled();
   } finally { vi.unstubAllEnvs(); }
 });
+
+it.each([".git/probe", "../outside"])("rejects a denied write that left %s behind", async path => {
+  expect(await probe(async (_command, _args, options) => {
+    expect(await readFile(join(options!.cwd!, "ordinary"), "utf8")).toBe("public");
+    await writeFile(join(options!.cwd!, path), "");
+    return readOnly;
+  })).toBe(false);
+});

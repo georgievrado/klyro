@@ -1,3 +1,4 @@
+import { resolvePaths } from "../../paths.js";
 import { CODEX_CREDENTIAL_PATHS } from "./credentials.js";
 import { nativeProfile, probeSandbox, profileArgs, sessionProfile } from "./sandbox.js";
 import { codexHooksAdapter } from "./hooks.js";
@@ -21,7 +22,7 @@ export interface CodexRuntime extends AgentRuntime { readonly kind: "codex";
 
 const turnEvent = z.object({
   type: z.string(),
-  item: z.object({ type: z.enum(["agent_message", "reasoning"]), phase: z.string().nullish(), text: z.string().optional() }).optional(),
+  item: z.object({ type: z.enum(["agent_message", "reasoning"]), phase: z.enum(["commentary", "final_answer"]).nullish(), text: z.string().optional() }).optional(),
 });
 
 const metadata = z.strictObject({
@@ -37,7 +38,7 @@ export function codexRuntime(id: string, { command }: { command: string }): Code
     probe: run => codexProbe(command, run),
     security: {
       credentialPaths: CODEX_CREDENTIAL_PATHS,
-      sandboxReadiness: (_platform, run) => probeSandbox(command, run),
+      sandboxReadiness: (_platform, run, paths) => probeSandbox(command, run, paths),
       render: policy => ({ argv: profileArgs(nativeProfile(policy)) }),
     },
     screen, transcripts: codexTranscripts,
@@ -67,7 +68,7 @@ export function codexRuntime(id: string, { command }: { command: string }): Code
     async ask(run, input) {
       const cwd = await mkdtemp(join(tmpdir(), "klyro-codex-"));
       try {
-        const result = await run(command, ["exec", "--ephemeral", "--ignore-user-config", ...profileArgs(sessionProfile(undefined, true)),
+        const result = await run(command, ["exec", "--ephemeral", "--ignore-user-config", ...profileArgs(sessionProfile(undefined, true, resolvePaths(input.env))),
           "--skip-git-repo-check", "--json", "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "apps",
           "--disable", "memories", "--disable", "multi_agent", "--disable", "multi_agent_v2",
           "-c", 'web_search="disabled"', "-c", "project_doc_max_bytes=0",
@@ -80,6 +81,7 @@ export function codexRuntime(id: string, { command }: { command: string }): Code
         if (events[0]?.type !== "thread.started" || events[1]?.type !== "turn.started" ||
             events.at(-1)?.type !== "turn.completed" || items.at(-1)?.type !== "item.completed" ||
             items.some(e => !e.item || !["item.started", "item.completed"].includes(e.type)) ||
+            items.some(e => e.type === "item.completed" && e.item?.type === "agent_message" && !e.item.text?.trim()) ||
             items.filter(e => e.type === "item.completed" && e.item?.phase === "final_answer").length !== 1 ||
             final?.type !== "agent_message" || final.phase !== "final_answer" || !final.text?.trim()) throw new Error();
         return { ok: true, reply: final.text };

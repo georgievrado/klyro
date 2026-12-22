@@ -8,7 +8,7 @@ import type { ApiErrorWord } from "../sessions/api-errors.js";
  */
 
 import type { Runner } from "../exec.js";
-import type { Env } from "../paths.js";
+import type { Env, KlyroPaths } from "../paths.js";
 import type { Role } from "../sessions/registry.js";
 import type { SandboxSupport } from "../sessions/os-sandbox.js";
 import type { RemoteControl } from "../web/shared.js";
@@ -164,7 +164,7 @@ export interface RuntimeSecurity {
   /** The settings the runtime is started with. */
   render(policy: SecurityPolicy): Record<string, unknown>;
   /** Whether this runtime can get the OS sandbox here. */
-  sandboxReadiness(platform: NodeJS.Platform, run: Runner): Promise<SandboxSupport>;
+  sandboxReadiness(platform: NodeJS.Platform, run: Runner, paths?: KlyroPaths): Promise<SandboxSupport>;
 }
 
 // Hook events (klyro-sh/klyro#258): what a runtime's hooks tell Klyro, and what Klyro answers, in Klyro's own words.

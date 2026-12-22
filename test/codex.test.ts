@@ -83,18 +83,20 @@ it("uses a separate read-only one-shot process and rejects any tool activity", a
     expect(args).toContain("--ephemeral");
     expect(args.join(" ")).toContain('extends=":read-only"');
     expect(args.join(" ")).toContain('.codex/auth.json"="deny"');
+    expect(args.join(" ")).toContain("/custom-klyro-state/memory");
     expect(opts?.input).toBe("question");
     const events = [{ type: "thread.started" }, { type: "turn.started" },
       ...(tool ? [{ type: "item.started", item: { type: "command_execution" } }] : []),
       { type: "item.completed", item: { type: "agent_message", phase: "final_answer", text: variant === "empty" ? " " : "answer" } },
       { type: "turn.completed" }];
+    if (variant === "invalid") events.splice(2, 0, { type: "item.completed", item: { type: "agent_message", phase: "invalid", text: "" } });
     if (variant === "missing") events.splice(1, 1);
     if (variant === "multiple") events.push({ type: "turn.completed" });
     return { code: 0, stdout: events.map(e => JSON.stringify(e)).join("\n"), stderr: "" };
-  }, { prompt: "question", model: null, env: {}, timeoutMs: 2000 });
+  }, { prompt: "question", model: null, env: { KLYRO_STATE_DIR: "/custom-klyro-state" }, timeoutMs: 2000 });
   expect(await ask(false)).toEqual({ ok: true, reply: "answer" });
   expect(await ask(true)).toMatchObject({ ok: false });
-  for (const variant of ["missing", "multiple", "empty"]) expect(await ask(false, variant)).toMatchObject({ ok: false });
+  for (const variant of ["missing", "multiple", "empty", "invalid"]) expect(await ask(false, variant)).toMatchObject({ ok: false });
 });
 
 it("recognizes trust and permission prompts without granting trust", () => {
