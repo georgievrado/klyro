@@ -2,9 +2,7 @@ import { z } from "zod";
 import { profileArgs, sessionProfile } from "./sandbox.js";
 import { join } from "node:path";
 import { readFileSync } from "node:fs";
-import type { Runner } from "../../exec.js";
-import type { AgentRuntime, LaunchInput, ProbeRun, RuntimeProbe } from "../types.js";
-import type { SandboxSupport } from "../../sessions/sandbox.js";
+import type { LaunchInput, ProbeRun, RuntimeProbe } from "../types.js";
 
 // Same probe shape as #263. Keep CLI output, including any account details, private.
 export async function codexProbe(command: string, run: ProbeRun): Promise<RuntimeProbe> {
@@ -15,14 +13,6 @@ export async function codexProbe(command: string, run: ProbeRun): Promise<Runtim
   const message = login ? (login.stdout + "\n" + login.stderr).trim() : "";
   const signedIn = login?.code === 0 && /^Logged in\b/i.test(message) ? true : /^Not logged in\b/i.test(message) ? false : null;
   return { installed, version: installed ? parsed : null, versionOk: installed && parsed ? true : null, requirement: null, signedIn };
-}
-
-export async function codexReadiness(run: Runner, runtime: AgentRuntime, platform: NodeJS.Platform): Promise<SandboxSupport> {
-  const status = await runtime.probe(run);
-  if (!status.installed) return { ok: false, detail: "Install the Codex CLI on PATH" };
-  if (status.signedIn !== true) return { ok: false, detail: status.signedIn === false ? "Sign in with codex login" : "Cannot verify Codex sign-in" };
-  const probe = await runtime.security.sandboxReadiness(platform, run);
-  return probe.ok ? { ok: true, detail: (status.version ?? "Codex") + " signed in. " + probe.detail } : probe;
 }
 
 function quote(s: string) {

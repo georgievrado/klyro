@@ -19,7 +19,7 @@ With `null`, Klyro passes no model override. Codex runs once in a temporary dire
 
 ## Verify blind picks
 
-Run `klyro doctor`. Look for `codex cx` reporting sign-in and `Codex native workspace and read-only isolation verified`. Doctor tests both profiles with disposable files. To verify an actual answer, check the next eligible decision in the inbox for a second pick and reason.
+Run `klyro doctor`. Look for `runtime cx` reporting sign-in and `Codex native workspace and read-only isolation verified`. Doctor tests both profiles with disposable files. To verify an actual answer, check the next eligible decision in the inbox for a second pick and reason.
 
 Blind picks require no interactive hook setup or trust. Doctor grants no hook or folder trust.
 

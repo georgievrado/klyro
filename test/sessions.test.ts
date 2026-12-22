@@ -197,7 +197,7 @@ describe("SessionService", () => {
     const { svc, workspaces } = await service({
       runtimes: { cx: { kind: "codex" } }, sessions: { worker: { runtime: "cx" } },
     });
-    await expect(svc.startWorker(ticket)).rejects.toThrow("pre-tool-hook, file-deny-rules");
+    await expect(svc.startWorker(ticket)).rejects.toThrow("select Claude Code");
     expect(workspaces.ensured).toEqual([]);
   });
 

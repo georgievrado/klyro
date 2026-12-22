@@ -1,8 +1,8 @@
-import { mkdir, realpath, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, realpath, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { parseConfig } from "../src/config.js";
-import { codexProbe, codexReadiness } from "../src/runtimes/codex/cli.js";
+import { codexProbe } from "../src/runtimes/codex/cli.js";
 import { resolveRuntime } from "../src/runtimes/index.js";
 import { codexTranscripts, usageLines } from "../src/runtimes/codex/transcripts.js";
 import { tempDir } from "./helpers.js";
@@ -11,24 +11,15 @@ it("keeps Claude as the default and rejects unknown runtime values", () => {
   expect(parseConfig({}).defaultRuntime).toBe("claude-code");
   expect(() => parseConfig({ sessions: { runtime: "other" } })).toThrow();
 });
-it("requires sign-in and both isolation checks without interactive hooks", async () => {
+it("denies Codex credentials in the shared runtime renderer", () => {
   const runtime = resolveRuntime(parseConfig({ runtimes: { cx: { kind: "codex" } } }), "cx");
-  const cli = (args: readonly string[]) => args[0] === "--version" ? "codex-cli 0.177.4" :
-    args[0] === "login" ? "Logged in using ChatGPT" : "hooks stable true";
-  for (const enabled of [false,true]) {
-    const status = await codexReadiness(async (_, args) => ({ code: 0, stdout: cli(args).replace("true", String(enabled)), stderr: "" }), runtime, process.platform);
-    expect(status.ok).toBe(false);
-  }
-  const ready = await codexReadiness(async (_, args, options) => {
-    expect(args).not.toContain("features");
-    if (args[0] !== "sandbox") return { code: 0, stdout: cli(args), stderr: "" };
-    expect(args).toContain('default_permissions="klyro"');
-    if (args.join(" ").includes('extends=":read-only"')) return { code: 0, stdout: "KLYRO_READ_ONLY_OK", stderr: "" };
-    await writeFile(join(options!.cwd!, "output"), "allowed");
-    return { code: 0, stdout: "KLYRO_SANDBOX_OK", stderr: "" };
-  }, runtime, process.platform);
-  expect(ready.ok).toBe(true);
+  const settings = runtime.security.render({
+    role: "worker", autoCompactPercent: null, remoteControl: "owner", sandbox: null,
+    rules: runtime.security.credentialPaths.map(path => ({ kind: "read", path })),
+  });
+  expect(settings.argv).toEqual(expect.arrayContaining([expect.stringContaining('.codex/auth.json"="deny"')]));
 });
+
 it("uses the role rules, lifecycle hooks and native approval policy", async () => {
   const runtime = resolveRuntime(parseConfig({ runtimes: { cx: { kind: "codex" } } }), "cx");
   const input = { name: "klyro-worker-test", settingsFile: "/data/settings", pluginDir: join(import.meta.dirname, "../plugin"), model: null, effort: "high", appendSystemPrompt: "owner additions" };
@@ -88,18 +79,22 @@ it("reads incremental usage once and separates cached input", () => {
 
 it("uses a separate read-only one-shot process and rejects any tool activity", async () => {
   const runtime = resolveRuntime(parseConfig({ runtimes: { cx: { kind: "codex" } } }), "cx");
-  const ask = (tool: boolean) => runtime.ask(async (_, args, opts) => {
+  const ask = (tool: boolean, variant = "") => runtime.ask(async (_, args, opts) => {
     expect(args).toContain("--ephemeral");
     expect(args.join(" ")).toContain('extends=":read-only"');
+    expect(args.join(" ")).toContain('.codex/auth.json"="deny"');
     expect(opts?.input).toBe("question");
     const events = [{ type: "thread.started" }, { type: "turn.started" },
       ...(tool ? [{ type: "item.started", item: { type: "command_execution" } }] : []),
-      { type: "item.completed", item: { type: "agent_message", phase: "final_answer", text: "answer" } },
+      { type: "item.completed", item: { type: "agent_message", phase: "final_answer", text: variant === "empty" ? " " : "answer" } },
       { type: "turn.completed" }];
+    if (variant === "missing") events.splice(1, 1);
+    if (variant === "multiple") events.push({ type: "turn.completed" });
     return { code: 0, stdout: events.map(e => JSON.stringify(e)).join("\n"), stderr: "" };
   }, { prompt: "question", model: null, env: {}, timeoutMs: 2000 });
   expect(await ask(false)).toEqual({ ok: true, reply: "answer" });
   expect(await ask(true)).toMatchObject({ ok: false });
+  for (const variant of ["missing", "multiple", "empty"]) expect(await ask(false, variant)).toMatchObject({ ok: false });
 });
 
 it("recognizes trust and permission prompts without granting trust", () => {
@@ -141,6 +136,8 @@ it("guards the entire Codex patch, including move destinations, before any write
   const root = await tempDir();
   await mkdir(join(root, "src"));
   await symlink(await tempDir(), join(root, "src", "linked"), "dir");
+  await writeFile(join(root, "original"), "protected");
+  await link(join(root, "original"), join(root, "src", "hardlink"));
   const guard = (tool_name: string, command: string, sandbox_permissions?: string) =>
     runGuardHook("guard-codex", { KLYRO_ROLE: "worker", KLYRO_ROOT: root }, JSON.stringify({
       hook_event_name: "PreToolUse", tool_name, cwd: join(root, "src"), tool_input: { command, sandbox_permissions },
@@ -150,6 +147,7 @@ it("guards the entire Codex patch, including move destinations, before any write
   expect(await guard("Bash", "pwd")).toBe("");
   for (const output of [
     await patch("*** Delete File: ../../.env"),
+    await patch("*** Update File: hardlink"),
     await patch("*** Add File: linked/new.ts"),
     await patch("*** Add File: .ssh/config"),
     await patch("*** Add File: .codex/auth.json"),

@@ -19,6 +19,11 @@ export interface CodexRuntime extends AgentRuntime { readonly kind: "codex";
   probe(run: Parameters<typeof codexProbe>[1]): ReturnType<typeof codexProbe>;
 }
 
+const turnEvent = z.object({
+  type: z.string(),
+  item: z.object({ type: z.enum(["agent_message", "reasoning"]), phase: z.string().nullish(), text: z.string().optional() }).optional(),
+});
+
 const metadata = z.strictObject({
   name: z.string().min(1), settingsFile: z.string().min(1), pluginDir: z.literal(join(CLONE_ROOT, "plugin")),
   model: z.string().nullable(), effort: z.string().nullable(), appendSystemPrompt: z.string().nullable(),
@@ -69,12 +74,15 @@ export function codexRuntime(id: string, { command }: { command: string }): Code
           ...(input.model ? ["--model", input.model] : []), "-"],
           { cwd, env: { ...input.env }, timeoutMs: input.timeoutMs, input: input.prompt });
         if (result.code !== 0) return { ok: false, error: command + " exited " + result.code };
-        const events = result.stdout.trim().split("\n").map(line => JSON.parse(line));
-        const final = events.filter(e => e.type === "item.completed" && e.item?.type === "agent_message" && e.item.phase === "final_answer");
-        if (events[0]?.type !== "thread.started" || events.at(-1)?.type !== "turn.completed" || final.length !== 1 ||
-            typeof final[0].item.text !== "string" || events.some(e => !["thread.started","turn.started","turn.completed","item.started","item.completed"].includes(e.type) ||
-              (e.type.startsWith("item.") && !["agent_message","reasoning"].includes(e.item?.type)))) throw new Error();
-        return { ok: true, reply: final[0].item.text };
+        const events = result.stdout.trim().split("\n").map(line => turnEvent.parse(JSON.parse(line)));
+        const items = events.slice(2, -1);
+        const final = items.at(-1)?.item;
+        if (events[0]?.type !== "thread.started" || events[1]?.type !== "turn.started" ||
+            events.at(-1)?.type !== "turn.completed" || items.at(-1)?.type !== "item.completed" ||
+            items.some(e => !e.item || !["item.started", "item.completed"].includes(e.type)) ||
+            items.filter(e => e.type === "item.completed" && e.item?.phase === "final_answer").length !== 1 ||
+            final?.type !== "agent_message" || final.phase !== "final_answer" || !final.text?.trim()) throw new Error();
+        return { ok: true, reply: final.text };
       } catch { return { ok: false, error: "Incomplete Codex reply or unexpected tool activity" }; }
       finally { await rm(cwd, { force: true, recursive: true }); }
     },

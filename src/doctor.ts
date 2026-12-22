@@ -1,10 +1,9 @@
-import { codexReadiness } from "./runtimes/codex/cli.js";
 import { randomBytes } from "node:crypto";
 import { lstat, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ConfigError, type KlyroConfig, loadConfig, parseConfig, providersInUse } from "./config.js";
 import type { ProviderId } from "./refs.js";
-import { type KnownRuntime, type RuntimeProbe, requirementText, resolveRuntime, roleRuntime, runtimesInUse, runtimeVerdict, versionText } from "./runtimes/index.js";
+import { type KnownRuntime, type RuntimeProbe, requirementText, resolveRuntime, roleRuntime, codexSessionRefusal, runtimesInUse, runtimeVerdict, versionText } from "./runtimes/index.js";
 import type { Runner } from "./exec.js";
 import { ensurePrivateDir, writeFileAtomic } from "./fsutil.js";
 import { repoAccess } from "./codehost/access.js";
@@ -173,12 +172,6 @@ export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
       : []),
     guard("auto update", () => checkAutoUpdate(deps)),
     guard("triage", () => checkTriage(deps)),
-    ...Object.entries(config?.runtimes ?? {}).filter(([, entry]) => entry.kind === "codex").map(([id]) =>
-      guard("codex " + id, async () => {
-        const status = await codexReadiness(deps.run, resolveRuntime(runtimeConfig, id), deps.platform);
-        if (!status.ok) return { status: "fail", detail: status.detail };
-        return { status: "ok", detail: status.detail };
-      })),
     guard("sandbox", () => checkSandbox(deps)),
     guard("disk", () => checkDisk(deps)),
     guard("sessions", () => checkRestore(deps)),
@@ -521,7 +514,8 @@ async function checkSandbox(deps: DoctorDeps): Promise<Omit<CheckResult, "name">
   }
   for (const role of ["worker", "manager", "triage"] as const) {
     const runtime = resolveRuntime(config, roleRuntime(config, role));
-    if (runtime.kind === "codex") return { status: "fail", detail: `${role} cannot run on runtime ${runtime.id}: missing file deny rules and full tool guard coverage` };
+    const refusal = codexSessionRefusal(runtime, role);
+    if (refusal) return { status: "fail", detail: refusal };
   }
   const options = config.sessions.sandbox;
   if (!options.enabled) return { status: "warn", detail: "off (sessions.sandbox.enabled): workers run without deny rules or the Bash sandbox" };
@@ -684,7 +678,10 @@ function runtimeChecks(deps: DoctorDeps, config: KlyroConfig): Array<Promise<Che
       const probe = (await probes).get(id);
       if (probe === undefined) throw new Error("the probe did not run");
       if (probe.status === "rejected") throw probe.reason;
-      return runtimeResult(runtime, probe.value);
+      const result = runtimeResult(runtime, probe.value);
+      if (runtime.kind !== "codex" || result.status !== "ok") return result;
+      const isolation = await runtime.security.sandboxReadiness(deps.platform, deps.run);
+      return { status: isolation.ok ? "ok" : "fail", detail: result.detail + ". " + isolation.detail };
     }),
   );
 }

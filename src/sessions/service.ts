@@ -20,7 +20,7 @@ import {
   screenChangedAt,
 } from "./activity.js";
 import type { Workspaces } from "./git.js";
-import { DEFAULT_RUNTIME_ID, type DeliveryInput, type KnownRuntime, resolveRuntime, roleRuntime, runtimeScreenFor, type SecurityPolicy, type TranscriptRole } from "../runtimes/index.js";
+import { DEFAULT_RUNTIME_ID, type DeliveryInput, type KnownRuntime, resolveRuntime, roleRuntime, codexSessionRefusal, runtimeScreenFor, type SecurityPolicy, type TranscriptRole } from "../runtimes/index.js";
 import type { RuntimeScreen, ScreenReader, ScreenState, TranscriptSource, TrustProblem } from "../runtimes/types.js";
 import type { Env } from "../paths.js";
 import type { LaunchCurrent, LaunchRecord } from "./launch-record.js";
@@ -932,7 +932,8 @@ function hadTurn(activity: { readonly event: string; readonly at: string } | und
  */
 export async function sessionSecurityPolicy(deps: SessionServiceDeps, role: Role, runtime: KnownRuntime): Promise<SecurityPolicy> {
   const { sandbox: host, config, stateDir } = deps;
-  if (runtime.kind === "codex") throw new SessionError(`${role} cannot run on runtime ${runtime.id}: it lacks pre-tool-hook, file-deny-rules`);
+  const refusal = codexSessionRefusal(runtime, role);
+  if (refusal) throw new SessionError(refusal);
   const options = config.sessions.sandbox;
   const { autoCompactPercent, remoteControl } = config.sessions[role];
   if (host === undefined || !options.enabled) return { role, autoCompactPercent, remoteControl, rules: null, sandbox: null };

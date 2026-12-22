@@ -142,3 +142,8 @@ export function runtimesInUse(config: KlyroConfig): string[] {
   const roles = (["manager", "worker", "triage"] as const).map((role) => roleRuntime(config, role));
   return [...new Set([...roles, blindPickRuntime(config)])].sort();
 }
+
+/** Temporary Codex-only refusal pending #264 and #390. */
+export function codexSessionRefusal(runtime: KnownRuntime, role: string) {
+  if (runtime.kind === "codex") return `${role} cannot run on runtime ${runtime.id}: select Claude Code for interactive sessions. Codex supports blind picks only.`;
+}
