@@ -1,6 +1,6 @@
 # Adding a provider
 
-Klyro reaches trackers and code hosts only through interfaces, and adding a provider means implementing them and passing their contract suites. GitHub Issues and GitHub are the only implementations today.
+Klyro reaches trackers and code hosts only through interfaces, and adding a provider means implementing them and passing their contract suites. GitHub Issues is the default tracker. [Linear](../README.md#linear-tracker-adapter) is an optional tracker for one mapped team. GitHub hosts the code and pull requests for both.
 
 ## The interfaces
 
@@ -18,7 +18,7 @@ GitHub's implementations are `src/github/tracker.ts`, `src/github/codehost.ts`, 
 - Add the code host to `createCodeHosts` in `src/codehost/registry.ts`.
 - Add the repo access to `repoAccess` in `src/codehost/access.ts`.
 
-Config's `providers.tracker`, `providers.codeHost` and `providers.repoCodeHosts` accept any id in `PROVIDER_IDS` (`src/config.ts`). Today both registries take a GitHub client, so the first provider added after GitHub must also change their signatures (klyro-sh/klyro#161).
+Config's `providers.tracker` also accepts `linear` with a `providers.linear` mapping. Both registries use the config directory to find the mapping and owner-only key. The code host settings `providers.codeHost` and `providers.repoCodeHosts` still accept only GitHub. See `src/linear/tracker.ts` for issue operations and `src/linear/attachments.ts` for matching Linear issues to GitHub pull requests.
 
 ## Pass the contract suites
 
