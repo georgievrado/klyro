@@ -4991,6 +4991,56 @@ describe("clerk: carry-on lines and the nudge", () => {
     expect(w.typing.sent).toEqual([[W, CHECKS]]);
   });
 
+  it("answers one finish of a head's checks once: a second ci wait on the same head gets no line", async () => {
+    const w = await ciWorld();
+    await stoppedWait(w, W, { on: "ci" });
+    await w.clerk().run();
+    expect(w.typing.sent).toEqual([[W, CHECKS]]);
+    // The worker woke, recorded another ci wait on the unchanged head and ended its turn again.
+    w.clock.advance(REPORT_AFTER_MS);
+    await stoppedWait(w, W, { on: "ci" });
+    await w.clerk().run();
+    expect(w.typing.sent).toEqual([[W, CHECKS]]);
+  });
+
+  it("sends no line while a job re-runs on the head, and one more once the re-run finished", async () => {
+    const w = await ciWorld();
+    await stoppedWait(w, W, { on: "ci" });
+    await w.clerk().run();
+    expect(w.typing.sent).toEqual([[W, CHECKS]]);
+    // A job is re-run on the same head: its checks are pending again.
+    w.pull.checks = "PENDING";
+    w.clock.advance(REPORT_AFTER_MS);
+    await stoppedWait(w, W, { on: "ci" });
+    await w.clerk().run();
+    expect((await saved(w)).sent).not.toHaveProperty([`checks-done:o/r#10:${HEAD}`]);
+    expect(w.typing.sent).toEqual([[W, CHECKS]]);
+    w.pull.checks = "SUCCESS";
+    w.clock.advance(REPORT_AFTER_MS);
+    await w.clerk().run();
+    expect(w.typing.sent).toEqual([[W, CHECKS], [W, CHECKS]]);
+  });
+
+  it("sends a ready PR's ci line again when a re-run fails again, though ci-failed goes out once per head", async () => {
+    const w = await ciWorld("FAILURE");
+    w.pull.isDraft = false;
+    const ciFailed = async () => (await w.log()).filter((e) => e.type === "ci-failed");
+    await stoppedWait(w, W, { on: "ci" });
+    await w.clerk().run();
+    expect(w.typing.sent).toEqual([[W, CHECKS]]);
+    expect(await ciFailed()).toHaveLength(1);
+    w.pull.checks = "PENDING";
+    w.clock.advance(REPORT_AFTER_MS);
+    await stoppedWait(w, W, { on: "ci" });
+    await w.clerk().run();
+    expect((await saved(w)).sent).not.toHaveProperty([`checks-done:o/r#10:${HEAD}`]);
+    w.pull.checks = "FAILURE";
+    w.clock.advance(REPORT_AFTER_MS);
+    await w.clerk().run();
+    expect(w.typing.sent).toEqual([[W, CHECKS], [W, CHECKS]]);
+    expect(await ciFailed()).toHaveLength(1);
+  });
+
   it("marks a head's checks done only when they passed or failed", async () => {
     for (const [checks, done] of [["SUCCESS", true], ["FAILURE", true], ["PENDING", false], [null, false]] as const) {
       const w = await ciWorld(checks);
