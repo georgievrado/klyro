@@ -91,6 +91,16 @@ export function sessionRegistry(paths: KlyroPaths): SessionRegistry {
   return new SessionRegistry(klyroFiles.sessions(paths.stateDir));
 }
 
+export async function localAsk(deps: ContextDeps, id: string, prompt: string) {
+  const { config } = await loadConfig(deps.paths.configFile);
+  const runtime = resolveRuntime(config, id);
+  if (runtime.kind !== "local-pi") throw new Error("Expected a configured local-pi runtime");
+  const env = Object.fromEntries(Object.entries(deps.env).filter((kv): kv is [string, string] => typeof kv[1] === "string"));
+  const result = await runtime.ask(deps.run, { prompt, model: null, env, timeoutMs: 300000 });
+  if (!result.ok) throw new Error(result.error);
+  return result;
+}
+
 /** The web terminal: sessions' screens and their WebSocket, for the registry's sessions only. */
 export function sessionTerminals(deps: ContextDeps, log?: (line: string) => void): SessionTerminals {
   return new SessionTerminals({ registry: sessionRegistry(deps.paths), run: deps.run, env: deps.env, clock: deps.clock ?? systemClock, ...(log !== undefined ? { log } : {}) });

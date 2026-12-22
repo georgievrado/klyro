@@ -905,6 +905,8 @@ Each phase ends with something that works end to end on a real repo.
 
 ### Local Pi one-shot runtime
 
+The owner supplies a trusted local server and Pi installation. Klyro refuses redirects during compatible model discovery and passes the same base URL to Pi. Rec manages its own Pi provider. Klyro cannot enforce either client's inference redirect policy or prevent a server from forwarding prompts. Use only a service configured for local inference.
+
 Server readiness checks and inference share a single timeout. When readiness consumes the available time, Klyro skips inference. A failed request removes its temporary directory and returns a generic error without including model output or process diagnostics.
 
 The optional local-pi kind accepts either an existing Rec Flint server or a configured model at a loopback OpenAI-compatible /v1 endpoint. It takes no interactive roles and grants no tool capabilities. It may answer an existing blind pick, or one explicit local-ask request on standard input. Each local-ask invocation reports token usage and zero billed model cost. It stops on the first completed response, invalid stream, failure or five-minute timeout. No timer invokes inference and no unavailable model falls back to a hosted model.

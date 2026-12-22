@@ -1,4 +1,3 @@
-import { askLocal } from "./runtimes/local-pi/index.js";
 import { writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -14,7 +13,7 @@ import { registerRepoTrustCommands } from "./commands/repo-trust.js";
 import { registerPipelineCommands } from "./commands/pipeline.js";
 import { registerSessionCommands, registerWorkerCommands } from "./commands/sessions.js";
 import { registerTrackCommands } from "./commands/tracks.js";
-import { type ContextDeps, settingsService } from "./context.js";
+import { type ContextDeps, localAsk, settingsService } from "./context.js";
 import { registerExtraCommands } from "./commands/extras.js";
 import { registerFindingCommands } from "./commands/findings.js";
 import { registerMemoryCommands } from "./commands/memory.js";
@@ -118,11 +117,7 @@ export function buildProgram(deps: ProgramDeps = defaultDeps()): Command {
   program.command("local-ask <runtime>")
     .description("Send one prompt from stdin to a configured local Pi model and report token usage")
     .action(async (id: string) => {
-      const entry = (await loadConfig(paths.configFile)).config.runtimes[id];
-      if (entry?.kind !== "local-pi" || !entry.local) throw new Error("Expected a configured local-pi runtime");
-      const prompt = await (deps.stdin ?? readStdin)();
-      const env = Object.fromEntries(Object.entries(deps.env).filter((kv): kv is [string, string] => typeof kv[1] === "string"));
-      const result = await askLocal(deps.run, entry.local, { prompt, model: null, env, timeoutMs: 300000 });
+      const result = await localAsk(deps, id, await (deps.stdin ?? readStdin)());
       deps.out(JSON.stringify(result) + "\n");
     });
 

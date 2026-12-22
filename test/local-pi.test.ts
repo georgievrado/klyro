@@ -3,7 +3,11 @@ import { parseConfig } from "../src/config.js";
 import { resolveRuntime } from "../src/runtimes/index.js";
 import { askLocal, checkLocal, readReply, settings } from "../src/runtimes/local-pi/index.js";
 import type { Runner } from "../src/exec.js";
-import { stat } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { resolvePaths } from "../src/paths.js";
+import { buildProgram } from "../src/cli.js";
 
 const local = { server: "rec", model: "flint" } as const;
 const runtimes = { offline: { kind: "local-pi", local } };
@@ -24,6 +28,30 @@ it("only permits explicit one-shot use with the configured model", () => {
     expect(() => parseConfig({ runtimes, sessions: { [role]: { runtime: "offline" } } })).toThrow("one-shot");
   }
   expect(() => parseConfig({ runtimes, inbox: { blindPickRuntime: "offline", blindPickModel: "other" } })).toThrow("match");
+});
+
+it("rejects tool updates, tool results and conflicting final messages", () => {
+  for (const event of [
+    { type: "message_update", assistantMessageEvent: { type: "toolcall_start" } },
+    { type: "message_end", message: { role: "toolResult" } },
+  ]) expect(() => readReply(output.replace("\n", "\n" + JSON.stringify(event) + "\n"), local)).toThrow();
+  const end = { type: "agent_end", messages: [{ ...message, model: "different" }] };
+  expect(() => readReply(output.replace('{"type":"agent_end"}', JSON.stringify(end)), local)).toThrow();
+});
+
+it("keeps malformed Pi output out of local-ask errors", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "local-ask-test-"));
+  try {
+    const paths = resolvePaths({ KLYRO_CONFIG_DIR: dir }, dir);
+    await writeFile(paths.configFile, JSON.stringify({ runtimes }));
+    const program = buildProgram({
+      paths, env: input.env, stdin: async () => input.prompt, interactive: async () => 0,
+      run: async (_, args) => ok(args[0] === "status" ? status : "private diagnostics"),
+      out: () => { throw new Error("unexpected output"); }, fail: () => {},
+    });
+    await expect(program.parseAsync(["node", "klyro", "local-ask", "offline"]))
+      .rejects.toThrow(/^Local Pi unavailable or result invalid\. Check the configured model with klyro doctor\.$/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 it("checks Rec before launching a tool-free Pi in a disposable directory", async () => {

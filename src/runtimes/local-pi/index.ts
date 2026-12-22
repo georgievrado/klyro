@@ -1,5 +1,6 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import { z } from "zod";
 import { systemClock, type Clock } from "../../clock.js";
@@ -53,6 +54,19 @@ export function readReply(stdout: string, local: LocalSettings) {
       events.some(e => !["session", "agent_start", "turn_start", "message_start", "message_update", "message_end", "turn_end", "agent_end"].includes(e.type)))
     throw new Error("Expected one complete tool-free Pi response");
   const result = message.parse(replies[0].message);
+  for (const event of events) {
+    if (event.type === "message_update" && !/^(text|thinking)_(start|delta|end)$/.test(event.assistantMessageEvent?.type))
+      throw new Error("Unexpected Pi update");
+    if (event.toolResults?.length || event.message && !["system", "user", "assistant"].includes(event.message.role))
+      throw new Error("Unexpected Pi tool result");
+    if (event.type === "turn_end" && !isDeepStrictEqual(message.parse(event.message), result))
+      throw new Error("Inconsistent Pi turn");
+    if (event.type === "agent_end" && event.messages !== undefined) {
+      const final = z.array(z.object({ role: z.enum(["system", "user", "assistant"]) }).passthrough()).parse(event.messages);
+      if (final.filter(m => m.role === "assistant").length !== 1 || !isDeepStrictEqual(message.parse(final.at(-1)), result))
+        throw new Error("Inconsistent Pi response");
+    }
+  }
   const reply = result.content.map(part => part.type === "text" ? part.text : "").join("").trim();
   if (!reply || result.model !== local.model || result.provider !== (local.server === "rec" ? "rec" : "local"))
     throw new Error("Unexpected model or empty reply");
