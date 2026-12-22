@@ -264,7 +264,7 @@ A worker that contests an AI review finding, in its thread or by a PR comment th
 
 ### One PR read per head
 
-Each clerk run reads every open ticket's linked PRs (one `KlyroLinkedPulls` GraphQL query per ticket). A worker's `klyro check report` and `klyro worker wait-review` used to read the same list again seconds later; they now reuse the clerk's read while it is fresh, and read GitHub as before otherwise.
+At each open ticket's turn, a clerk run lists the PRs that close it (`KlyroLinkedChanges`), then reads each open one's head, checks, reviews and threads in one request of its own (`KlyroPullDetails`). GitHub charges by what a query could return: these cost one point each, where one query for up to 10 PRs with all their details cost 12, even for a ticket with no PR. A closed or merged PR's checks and reviews are not read. A worker's `klyro check report` and `klyro worker wait-review` used to read the same list again seconds later; they now reuse the clerk's read while it is fresh, and read GitHub as before otherwise.
 
 - **The cache.** `<cache>/pulls/<hash>.json`, one file per ticket, named by the first 32 hex characters of the sha256 of the ticket's ref, lower-cased. Each holds `{ "v": 1, "key", "fetchedAt", "pulls": [{ "ref", "url", "state", "headSha", "headRef", "author", "baseRef" }] }`: refs, URLs, states, branch names, logins and SHAs, never a token or a body. The folder is owner-only (0700) and each file is owner-only (0600), written atomically.
 - **Who writes it.** Only the clerk, after each successful linked-PR read of a ticket. A read that fails writes nothing, and a dry run writes nothing. A write that fails warns and never stops the run. The overlap check's reads do not write it.
