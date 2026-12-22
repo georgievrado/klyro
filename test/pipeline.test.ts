@@ -1258,6 +1258,67 @@ describe("clerk", () => {
     expect((await new ClerkStateStore(join(w.dir, "clerk.json")).read()).pullHeads["o/r#2"]?.heads).toEqual([NEW_HEAD]);
   });
 
+  it("merges past a cancelled AI review run a later review took over, and still sends ci-failed for one nothing took over", async () => {
+    const reviewRun = (conclusion: string, completedAt: string) => ({
+      __typename: "CheckRun",
+      name: "AI review",
+      status: "COMPLETED",
+      conclusion,
+      startedAt: "2026-12-13T10:00:00Z",
+      completedAt,
+      checkSuite: { app: { databaseId: 15368 }, workflowRun: { event: "pull_request_target", workflow: { databaseId: 1 } } },
+    });
+    const w = await world({ "o/r#2": ["klyro:review"] }, { autoMerge: "true", readyFloor: "0" });
+    // A review command cancelled the push's review, then approved the head itself.
+    w.gh.addPull("o/r#10", {
+      closes: ["o/r#2"],
+      checks: "FAILURE",
+      mergeStateStatus: "UNSTABLE",
+      rollupContexts: [reviewRun("CANCELLED", "2026-12-13T10:01:00Z")],
+      reviews: [{ state: "APPROVED", oid: HEAD, type: "Bot", at: "2026-12-13T10:05:00Z" }],
+    });
+    await w.clerk().run();
+    w.clock.advance(SETTLE_MS);
+    await w.clerk().run();
+    expect(w.gh.merges).toEqual([{ pull: "o/r#10", merge_method: "squash", sha: HEAD }]);
+    expect((await w.log()).map((e) => e.type)).toEqual(["merged"]);
+
+    // Nothing took over: the bot's review came before the cancel, or the later one is a person's, or by a bot without write access.
+    const early = { state: "APPROVED", oid: HEAD, type: "Bot" as const, at: "2026-12-13T10:00:30Z" };
+    const late = "2026-12-13T10:05:00Z";
+    for (const reviews of [
+      [early],
+      [early, { state: "APPROVED", oid: HEAD, by: "writer", at: late }],
+      [early, { state: "APPROVED", oid: HEAD, by: "outsider", writer: false, at: late }],
+      [early, { state: "APPROVED", oid: HEAD, by: "outside-app", type: "Bot" as const, writer: false, at: late }],
+    ]) {
+      const red = await world({ "o/r#2": ["klyro:review"] }, { autoMerge: "true", readyFloor: "0" });
+      red.gh.addPull("o/r#10", {
+        closes: ["o/r#2"],
+        checks: "FAILURE",
+        mergeStateStatus: "UNSTABLE",
+        rollupContexts: [reviewRun("CANCELLED", "2026-12-13T10:01:00Z")],
+        reviews,
+      });
+      for (let i = 0; i < 2; i += 1) {
+        await red.clerk().run();
+        red.clock.advance(SETTLE_MS);
+      }
+      expect(red.gh.merges).toEqual([]);
+      expect((await red.log()).map((e) => e.type)).toEqual(["ci-failed"]);
+    }
+  });
+
+  it("holds an unstable head whose checks GitHub itself calls green: no cancelled run explains it", async () => {
+    const w = await world({ "o/r#2": ["klyro:review"] }, { autoMerge: "true", readyFloor: "0" });
+    w.gh.addPull("o/r#10", { closes: ["o/r#2"], checks: "SUCCESS", mergeStateStatus: "UNSTABLE", reviews: [{ state: "APPROVED", oid: HEAD }] });
+    for (let i = 0; i < 2; i += 1) {
+      await w.clerk().run();
+      w.clock.advance(SETTLE_MS);
+    }
+    expect(w.gh.merges).toEqual([]);
+  });
+
   describe("quality gate", () => {
     const pass = (sha: string, creator = "owner") =>
       ["klyro/security", "klyro/review", "klyro/proof"].map((context) => ({ repo: "o/r", sha, context, state: "success", creator }));
