@@ -42,7 +42,7 @@ flowchart LR
   S -->|serves decisions, owner answers| State
 ```
 
-- **Code decides, models judge.** The runner, the clerk, the janitor, the daily job and the web server are plain code and make no model calls. Model work happens only inside sessions: the manager, the workers, the daily triage, and the helper agents they start.
+- **Code decides, models judge.** The runner, the clerk, the janitor and the daily job make no model calls. Managers, workers, daily triage and their helpers run inside sessions. The decision inbox blind pick and explicit `local-ask` command are the only exceptions. Both use a tool-free one-shot ask.
 - **Sessions never wait on chat.** A manager blocks on its track's event file (`klyro events wait`) without model calls. A question for the owner becomes a decision in the inbox; the session keeps working on what does not depend on it.
 - **Only the clerk merges.** No session merges, enables auto-merge, approves its own work or sets a commit status by hand; the plugin's guard refuses each. The clerk merges a PR once its checks pass, someone other than its author approved the head, it settled, and the track's switches allow it.
 - **One CLI.** `src/bin.ts` is the `klyro` binary. The hook commands the plugin runs on every tool call (`klyro hook guard-*` and the activity hooks) load only what they need; everything else loads the commander program in `src/cli.ts`.

@@ -1,9 +1,13 @@
 import { expect, it } from "vitest";
 import { parseConfig } from "../src/config.js";
-import { resolveRuntime } from "../src/runtimes/index.js";
+import { blindPickRuntime, resolveRuntime } from "../src/runtimes/index.js";
+import { runBlindPick } from "../src/decisions/blind.js";
+import { DecisionStore } from "../src/decisions/store.js";
+import { sampleDecision } from "./decision-fixtures.js";
+import { FakeClock, tempDir } from "./helpers.js";
 import { askLocal, checkLocal, readReply, settings } from "../src/runtimes/local-pi/index.js";
 import type { Runner } from "../src/exec.js";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolvePaths } from "../src/paths.js";
@@ -37,7 +41,21 @@ it("only permits explicit one-shot use with the configured model", () => {
   expect(() => parseConfig({ runtimes, inbox: { blindPickRuntime: "offline", blindPickModel: "other" } })).toThrow("match");
 });
 
+it("uses the configured local model for a blind pick with no model override", async () => {
+  const config = parseConfig({ runtimes, inbox: { blindPickRuntime: "offline" } });
+  const store = new DecisionStore({ dir: await tempDir(), clock: new FakeClock() });
+  const { decision } = await store.post(sampleDecision({ important: true }));
+  const pick = await runBlindPick(decision, {
+    runtime: resolveRuntime(config, blindPickRuntime(config)), env: input.env,
+    model: config.inbox.blindPickModel,
+    run: async (_, args) => ok(args[0] === "status" ? status : output.replaceAll("answer", "PICK: disk\\nREASON: Offline.")),
+  });
+  expect(pick).toEqual({ state: "done", picked: "disk", reason: "Offline." });
+});
+
 it("rejects tool updates, tool results and conflicting final messages", () => {
+  expect(() => readReply(output + '\n{"type":"agent_settled","toolResults":[{}]}', local)).toThrow();
+  expect(() => readReply(output + '\n{"type":"agent_settled","aborted":true}', local)).toThrow();
   for (const event of [
     { type: "message_update", assistantMessageEvent: { type: "toolcall_start" } },
     { type: "message_end", message: { role: "toolResult" } },
@@ -78,7 +96,12 @@ it("checks Rec before launching a tool-free Pi in a disposable directory", async
   };
   expect(await askLocal(run, local, input)).toMatchObject({ reply: "answer", usage: { totalTokens: 6 }, costUsd: 0 });
   await expect(stat(directory)).rejects.toMatchObject({ code: "ENOENT" });
-  await expect(askLocal(async () => ok(status.replace("true", "false")), local, input)).rejects.toThrow();
+  const calls: string[] = [];
+  await expect(askLocal(async (_, args) => {
+    calls.push(args[0]!);
+    return ok(status.replace("true", "false"));
+  }, local, input)).rejects.toThrow();
+  expect(calls).toEqual(["status"]);
 });
 
 it("accepts Pi settlement but rejects tools, model changes, partial answers and missing usage", () => {
@@ -86,6 +109,21 @@ it("accepts Pi settlement but rejects tools, model changes, partial answers and 
   for (const bad of [output.replace("flint", "other"), output.replaceAll("usage", "missing"), output.replace("agent_end", "error"),
     output.replaceAll("stop", "interrupted"), output.replace("message_end", "tool_execution_start"), output + "\n" + output])
     expect(() => readReply(bad, local)).toThrow();
+});
+
+it("runs standalone Pi with the discovered model in its private directory", async () => {
+  const config = { server: "openai-compatible", model: "fixture", baseUrl: "http://127.0.0.1:11434/v1" } as const;
+  const run: Runner = async (command, args, opts) => {
+    expect(command).toBe("pi");
+    if (args[0] === "--version") return ok("1.10.0");
+    expect(args).toEqual(expect.arrayContaining(["--no-tools", "--no-context-files", "--provider", "local", "--model", "fixture"]));
+    expect(opts?.env?.PI_CODING_AGENT_DIR).toBe(opts?.cwd);
+    const models = JSON.parse(await readFile(join(opts!.cwd!, "models.json"), "utf8"));
+    expect(models.providers.local).toMatchObject({ baseUrl: config.baseUrl, models: [{ id: config.model }] });
+    return ok(output.replaceAll('"rec"', '"local"').replaceAll('"flint"', '"fixture"'));
+  };
+  const answer = await askLocal(run, config, input, undefined, async () => Response.json({ data: [{ id: "fixture" }] }));
+  expect(answer).toMatchObject({ model: "fixture", reply: "answer", costUsd: 0 });
 });
 
 it("checks the exact loopback model and forbids redirects", async () => {
@@ -97,6 +135,7 @@ it("checks the exact loopback model and forbids redirects", async () => {
     return Response.json({ data: [{ id: "fixture" }] });
   });
   await expect(checkLocal(run, config, async () => Response.json({ data: [] }))).rejects.toThrow("does not list");
+  await expect(checkLocal(run, config, async () => Response.json({ data: [{ id: "other" }] }))).rejects.toThrow("does not list");
   for (const baseUrl of ["https://example.com/v1", "http://127.0.0.1:99999/v1", "http://127.0.0.1:1234/v1?token=x"])
     expect(settings.safeParse({ ...config, baseUrl }).success).toBe(false);
 });
@@ -133,6 +172,11 @@ it("charges readiness against the Pi timeout and skips launch when time runs out
   };
   await askLocal(run, local, input, clock);
   expect(budgets).toEqual([2000, 1250]);
+  await expect(askLocal(async (_, args) => {
+    if (args[0] === "status") return ok(status);
+    now += input.timeoutMs + 1;
+    return ok(output);
+  }, local, input, clock)).rejects.toThrow("Local Pi timed out");
   budgets.length = 0;
   elapsed = input.timeoutMs;
   await expect(askLocal(run, local, input, clock)).rejects.toThrow("Local Pi timed out");

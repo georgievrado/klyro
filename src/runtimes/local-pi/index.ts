@@ -48,7 +48,8 @@ const message = z.object({
 export function readReply(stdout: string, local: LocalSettings) {
   const events = stdout.trim().split("\n").map(line => JSON.parse(line));
   // Pi 1.10 emits a final settlement event after agent_end. Rec pins an earlier build.
-  if (events.at(-1)?.type === "agent_settled") events.pop();
+  if (events.at(-1)?.type === "agent_settled")
+    z.strictObject({ type: z.literal("agent_settled"), aborted: z.literal(false).optional() }).parse(events.pop());
   const invalid = () => { throw new Error("Expected one complete tool-free Pi response"); };
   let i = 0;
   function take(type: string) {
@@ -82,14 +83,14 @@ export function readReply(stdout: string, local: LocalSettings) {
   if (i !== events.length || final.filter(m => m.role === "assistant").length !== 1 ||
       !isDeepStrictEqual(message.parse(final.at(-1)), result)) invalid();
   const reply = result.content.map(part => part.type === "text" ? part.text : "").join("").trim();
-  if (!reply || result.model !== local.model || result.provider !== (local.server === "rec" ? "rec" : "local"))
-    throw new Error("Unexpected model or empty reply");
+  checkPartial(result);
+  if (!reply) throw new Error("Empty reply");
   return { ok: true as const, model: result.model, reply, usage: result.usage, costUsd: 0 };
 }
 
 class PromptError extends Error {}
 
-export async function askLocal(run: Runner, config: LocalSettings, input: AskInput, clock: Pick<Clock, "now"> = systemClock) {
+export async function askLocal(run: Runner, config: LocalSettings, input: AskInput, clock: Pick<Clock, "now"> = systemClock, request = fetch) {
   const local = settings.parse(config);
   if ((input.model !== null && input.model !== local.model) || !input.prompt.trim()) throw new PromptError("Expected a prompt and the configured model");
   const deadline = clock.now() + input.timeoutMs;
@@ -98,7 +99,7 @@ export async function askLocal(run: Runner, config: LocalSettings, input: AskInp
     if (ms <= 0) throw new Error("Local Pi timed out");
     return ms;
   };
-  const context = await checkLocal(run, local, fetch, () => Math.min(10000, remaining()));
+  const context = await checkLocal(run, local, request, () => Math.min(10000, remaining()));
   if (Buffer.byteLength(input.prompt) > Math.min(160000, (context ?? 80000) * 2)) throw new PromptError("Local prompt too large");
   const cwd = await mkdtemp(join(tmpdir(), "klyro-pi-"));
   try {
@@ -118,6 +119,7 @@ export async function askLocal(run: Runner, config: LocalSettings, input: AskInp
     }
     const result = await run(local.server === "rec" ? "rec" : "pi", flags,
       { cwd, env, input: input.prompt, timeoutMs: remaining() });
+    remaining();
     if (result.code !== 0) throw new Error("Pi exited " + result.code);
     return readReply(result.stdout, local);
   } finally { await rm(cwd, { force: true, recursive: true }); }
