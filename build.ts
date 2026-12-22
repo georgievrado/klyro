@@ -299,11 +299,17 @@ export async function reportMainFailure(env: (name: string) => string | undefine
   }
   const macosNote = "\n\nThe macOS check runs only on `main`, so this failure may come from an earlier merge whose macOS job got no runner.";
   const body = failed.some((job) => job.name === MACOS_CHECK) ? facts + macosNote : facts;
+  // gh refuses the whole issue for a label the repo does not have, and Klyro creates klyro:urgent only when it next changes a ticket.
+  // Any failed read counts as no label: the issue matters more than its place in the queue.
+  const urgent = await GhTasks.api(`repos/${repo}/labels/klyro%3Aurgent`).then(
+    () => ["klyro:urgent"],
+    () => [],
+  );
   await GhTasks.issueCreate((s) =>
     s
       .repo(repo)
       .title(`${MAIN_FAILURE_TITLE}: ${failed.map((job) => job.name).join(", ")}`)
-      .label("klyro:new")
+      .label("klyro:new", ...urgent)
       .parent(MAIN_FAILURE_TRACK)
       .body(body),
   );

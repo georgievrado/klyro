@@ -32,7 +32,7 @@ import { HeldFindings } from "./held-findings.js";
 import { type LoginResumeDeps, resumeSignedIn } from "./login-resume.js";
 import { MACOS_JOB, MACOS_RERUNS, runnerLess } from "./macos-rerun.js";
 import { ciRunHref, type CiRunFound, CiRunStore } from "./ci-runs.js";
-import { marksFor } from "../tracker/marks.js";
+import { isUrgent, marksFor } from "../tracker/marks.js";
 import { readBudget } from "../github/budget.js";
 import { budgetLow, guardLogLine, noteOnce, resetTime } from "../github/budget-guard.js";
 
@@ -369,6 +369,7 @@ export class Clerk {
       const startable = view.track.tickets.filter(isStartable).length;
       if (!entry.switches.paused && !view.track.closed) {
         run.readyFloor(startable);
+        run.urgentTickets(view.track.tickets);
       }
       facts.set(name.toLowerCase(), {
         closed: view.track.closed,
@@ -1867,6 +1868,19 @@ export class TrackRun {
       type: "ready-low",
       detail: `${startable} startable ticket${startable === 1 ? "" : "s"} left, below the floor of ${floor}; brief more`,
     });
+  }
+
+  /** Wakes the manager once for each urgent ticket that still needs a brief. One marked again, or set back to new, is told again. */
+  urgentTickets(tickets: readonly Ticket[]): void {
+    for (const ticket of tickets) {
+      const key = `urgent-ticket:${ticketIdentity(ticket.ref)}`;
+      if (!isUrgent(ticket) || ticket.closed || ticket.status !== "new") {
+        delete this.state.sent[key];
+        continue;
+      }
+      const t = formatTicketRef(ticket.ref);
+      this.emit(key, { type: "urgent-ticket", ticket: t, detail: `${t} is urgent and has no brief yet; brief it before any other ticket` });
+    }
   }
 }
 
