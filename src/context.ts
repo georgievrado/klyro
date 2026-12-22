@@ -21,7 +21,7 @@ import { fetchReviewDetail } from "./github/review-panel.js";
 import { Clerk, type ClerkDeps } from "./pipeline/clerk.js";
 import { PipelineRunner } from "./pipeline/runner.js";
 import { pluginDir } from "./plugin/hooks.js";
-import { ClerkStateStore, healthStalls, mergeHolds } from "./pipeline/state.js";
+import { ClerkStateStore, escalationsOf, healthStalls, mergeHolds } from "./pipeline/state.js";
 import { liveWaits, RunnerWaitsStore } from "./pipeline/waits.js";
 import { ciRunLinks } from "./pipeline/ci-runs.js";
 import { Workspaces } from "./sessions/git.js";
@@ -268,7 +268,8 @@ export function createWebViews(deps: ContextDeps, inbox: Inbox): WebViews {
     config: async () => (await loadConfig(deps.paths.configFile)).config,
     settings: settingsService(deps),
     clock: deps.clock ?? systemClock,
-    escalations: async () => Object.values((await clerkStateStore(deps).read()).escalated),
+    escalations: async () => escalationsOf(await clerkStateStore(deps).read()),
+    tickets: async () => (await clerkStateStore(deps).read()).tickets,
     stalls: async () => healthStalls((await clerkStateStore(deps).read()).watchdog),
     waits: async () => liveWaits(await new RunnerWaitsStore({ stateDir: deps.paths.stateDir }).read(), Object.values((await clerkStateStore(deps).read()).watchdog)),
     mergeHolds: async () => mergeHolds(await clerkStateStore(deps).read()),
@@ -535,6 +536,7 @@ export async function createClerk(deps: ContextDeps, options: { dryRun?: boolean
     watchdog: config.watchdog,
     // Each role's runtime reads its sessions' screens and names itself in owner texts.
     screens: clerkScreens(config),
+    signedIn: async (role) => (await resolveRuntime(config, roleRuntime(config, role)).probe(deps.run)).signedIn,
     checksApp: config.github.checksApp.id,
     sensitivePaths: config.sensitivePaths,
     budgetGuardPercent: config.github.budgetGuardPercent,

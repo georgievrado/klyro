@@ -19,7 +19,7 @@ import { type Decision, MAX_EVIDENCE, MAX_FACT } from "../decisions/model.js";
 import { safeText } from "../text.js";
 import { mergeRecordDetail, mergeRecordLine, type SkippedGate } from "../gates.js";
 import { errorReason } from "./errors.js";
-import { approvalKey, type ClerkState, type ClerkStateStore, type GateRecord, mergeQuestionKey, SENT_RETENTION_MS } from "./state.js";
+import { approvalKey, type ClerkState, type ClerkStateStore, type GateRecord, managerKey, mergeQuestionKey, SENT_RETENTION_MS } from "./state.js";
 import { dependencyChanges, dependencyCount, markedFirst, markerTail, moreLine, type PullFile, splitChanges } from "./dependencies.js";
 import { hasRollbackSection } from "../quality/pr-body.js";
 import { scenarioDigest, scenarioGap } from "../quality/scenario.js";
@@ -29,6 +29,7 @@ import { type TrackFacts, type WatchdogDeps, watchStalls } from "./watchdog.js";
 import type { KlyroConfig } from "../config.js";
 import { Acceptance } from "./acceptance.js";
 import { HeldFindings } from "./held-findings.js";
+import { type LoginResumeDeps, resumeSignedIn } from "./login-resume.js";
 import { MACOS_JOB, MACOS_RERUNS, runnerLess } from "./macos-rerun.js";
 import { ciRunHref, type CiRunFound, CiRunStore } from "./ci-runs.js";
 import { marksFor } from "../tracker/marks.js";
@@ -57,8 +58,8 @@ const LIVE: ReadonlySet<SessionState> = new Set(["running", "needs-trust", "need
 export const REPORT_AFTER_MS = 2 * 60_000;
 /**
  * A stuck worker the manager was told about and that is still stuck this long
- * after is raised to the owner on the Now page; so is a worker question left
- * unanswered this long.
+ * after gets its manager one reminder, and the Health page names it after
+ * this long again; so does a worker question left unanswered.
  */
 export const ESCALATE_MS = 20 * 60_000;
 
@@ -191,6 +192,8 @@ export interface ClerkDeps {
   readonly watchdog?: KlyroConfig["watchdog"];
   /** A role's runtime's screen reader and display name, for the watchdog and `screenClear`; unset, Claude Code's. */
   readonly screens?: NonNullable<WatchdogDeps["screens"]>;
+  /** Whether a role's runtime is signed in; asked only while a session is stopped on a login problem. */
+  readonly signedIn?: LoginResumeDeps["signedIn"];
   /**
    * The owner's Klyro GitHub App (`github.checksApp.id`): its newest check run
    * on a head decides a quality gate context alone. Null or missing: only the
@@ -390,7 +393,9 @@ export class Clerk {
     }
     const left = sessions.filter((s) => !stopped.has(s.record.name));
     const trackNames = entries.map((e) => formatTicketRef(e.ref));
-    const told = await this.watchSessions(state, report, left, trackNames);
+    const active = new Set(entries.filter((e) => !e.switches.paused).map((e) => formatTicketRef(e.ref).toLowerCase()));
+    const resumed = await resumeSignedIn(this.deps, state, report, left, active);
+    const told = await this.watchSessions(state, report, left, trackNames, resumed);
     // Folder-trust questions: local inputs only, so they run when GitHub cannot be reached.
     await watchTrust(this.deps, state, report, left, trackNames);
     // Stalled sessions: local inputs and this run's reads only, so it runs when GitHub cannot be reached.
@@ -453,23 +458,24 @@ export class Clerk {
    * screen; no model call), with each ticket's last-known status, so it runs
    * even when GitHub cannot be read. A worker that waits on a prompt, ended
    * its turn while its ticket is still being built, went quiet, or stalled on
-   * an API error is reported to its track's manager once per cause. When it is
-   * still stuck ESCALATE_MS later, or no manager is listening, it is raised to
-   * the owner. A stall only the owner can fix, or one that came back after the
-   * manager was told, is raised at once, so an outage never loops between the
-   * manager and the worker. A worker question is already an event
-   * (`klyro worker ask`); it is raised when left unanswered.
+   * an API error is reported to its track's manager once per cause. A stall
+   * only the owner can fix is raised to them at once. For anything else, a
+   * manager that listens gets one reminder ESCALATE_MS later; another
+   * ESCALATE_MS later, or at once when no manager listens or the stall came
+   * back after the manager was told, the Health page names the worker
+   * (`managerKey`), so an outage never loops between the manager and the
+   * worker. A worker question is already an event (`klyro worker ask`).
    */
-  private async watchSessions(state: ClerkState, report: ClerkReport, sessions: readonly SessionView[], tracks: readonly string[]): Promise<Set<string>> {
+  private async watchSessions(state: ClerkState, report: ClerkReport, sessions: readonly SessionView[], tracks: readonly string[], resumed: ReadonlySet<string>): Promise<Set<string>> {
     const now = this.deps.clock.now();
     /** Workers that got a carry-on line or a nudge this run: no event, no escalation, and no watchdog message for them this run. */
-    const lined = new Set<string>();
+    const lined = new Set<string>(resumed);
     const pending = new Map<string, Array<{ key: string; event: NewEvent }>>();
     // The worker entries are rebuilt below; the clerk's own (a merge question that failed) stay.
     for (const [key, entry] of Object.entries(state.escalated)) if (entry.session !== CLERK_SESSION) delete state.escalated[key];
     for (const worker of sessions) {
       const activity = worker.activity;
-      if (worker.record.role !== "worker" || !LIVE.has(worker.state) || activity === undefined) continue;
+      if (worker.record.role !== "worker" || !LIVE.has(worker.state) || activity === undefined || resumed.has(worker.record.name)) continue;
       const t = worker.record.ref;
       const info = state.tickets[t.toLowerCase()];
       const track = tracks.find((name) => name.toLowerCase() === (info?.track ?? worker.record.track ?? "").toLowerCase());
@@ -497,14 +503,31 @@ export class Clerk {
       // A quiet manager may be in a long step; its events wait for it, and its own health check warns the owner.
       const listening =
         manager !== undefined && manager.state === "running" && (manager.activity === undefined || MANAGER_LISTENING.has(manager.activity.state));
-      let atOnce: string | undefined;
-      if (activity.failure?.ownerOnly === true) atOnce = "only you can fix it";
-      else if (activity.failure !== undefined && activity.since > told) atOnce = "it stalled again after the manager was told";
-      if (atOnce === undefined && listening && now - told < ESCALATE_MS) continue;
-      const why = atOnce ?? (listening
-        ? `the manager has not cleared it in ${duration(now - told)}`
+      const raise = (at: string, why: string) => {
+        state.escalated[at] = { track, ticket: t, session: name, state: activity.state, since: activity.since, at: now, text: `${t}: worker ${text}; ${why}` };
+      };
+      if (activity.failure?.ownerOnly === true) {
+        raise(key, "only you can fix it");
+        continue;
+      }
+      // Only the manager can clear the rest: one reminder, then the Health page names it. The owner gets no item.
+      const again = activity.failure !== undefined && activity.since > told;
+      if (listening && !again) {
+        if (now - told < ESCALATE_MS) continue;
+        const reminder = `${key}:reminded`;
+        const reminded = state.sent[reminder];
+        if (reminded === undefined) {
+          const list = pending.get(track) ?? [];
+          list.push({ key: reminder, event: { type: cause, ticket: t, session: name, detail: reminderText(cause, name, t, text, activity.failure) } });
+          pending.set(track, list);
+          continue;
+        }
+        if (now - reminded < ESCALATE_MS) continue;
+      }
+      const why = again ? "it stalled again after the manager was told" : (listening
+        ? `the manager has not cleared it in ${duration(now - told)}, though Klyro reminded it`
         : `no manager is listening on ${track}${manager === undefined ? "" : ` (${manager.record.name} is ${manager.activity !== undefined ? activityText(activityJson(manager.activity), now) : manager.state})`}`);
-      state.escalated[key] = { track, ticket: t, session: name, state: activity.state, since: activity.since, at: now, text: `${t}: worker ${text}; ${why}` };
+      raise(managerKey(key), why);
     }
     for (const [track, items] of pending) {
       for (const { key } of items) state.sent[key] = now;
@@ -1879,6 +1902,14 @@ function causeOf(state: string, building: boolean): WorkerCause | undefined {
     default:
       return undefined;
   }
+}
+
+/** What the manager reads when a worker it was told about is still stuck. */
+function reminderText(cause: WorkerCause, name: string, ticket: string, text: string, failure?: SessionActivity["failure"]): string {
+  const hint = cause === "worker-question"
+    ? `${name} (${ticket}) is ${text}; answer it with \`klyro session send ${name} "<text>"\`, or post a decision if only the owner can say`
+    : managerHint(cause, name, ticket, text, failure);
+  return `Reminder, this still stands: ${hint}`;
 }
 
 /** What the manager reads in the event: what is wrong and the commands that look and act. */
