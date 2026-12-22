@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
@@ -92,7 +92,7 @@ async function world() {
     }
   };
   return {
-    tracker: new LinearTracker(mapping, dir, "fixture", request), owner, seed, issues,
+    tracker: new LinearTracker(mapping, dir, "fixture", request), owner, seed, issues, dir,
     commentAs(ref: TicketRef, login: string, body: string) {
       return { id: commentId(addComment(ticketShortId(ref), login, body).id) };
     },
@@ -101,10 +101,20 @@ async function world() {
       row.body = body;
       row.editedAt = time();
     },
-  } satisfies TrackerWorld & { issues: typeof issues };
+  } satisfies TrackerWorld & { issues: typeof issues; dir: string };
 }
 
 trackerContract("linear", world);
+
+it("reports malformed Linear review receipts with recovery instructions", async () => {
+  const { dir, tracker, seed } = await world();
+  const ref = seed("Zed/App#100");
+  await tracker.writeBody(ref, "approved");
+  const folder = join(dir, "linear-reviews");
+  const [file] = await readdir(folder);
+  await writeFile(join(folder, file!), "corrupt");
+  await expect(tracker.readBrief(ref)).rejects.toThrow("Review and save the brief again");
+});
 
 it("binds owner review to the current document revision even when previous text returns", async () => {
   const { tracker, seed, issues } = await world();

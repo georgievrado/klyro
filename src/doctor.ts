@@ -450,11 +450,11 @@ async function checkGitHub(deps: DoctorDeps): Promise<CheckResult> {
     const { remaining, limit, resetAt } = viewer.rateLimit;
     const low = remaining < limit * 0.1;
     const signedIn = `signed in as ${viewer.login} (token from ${credentials.source}); ${remaining}/${limit} API points left${low ? `, resets ${resetAt}` : ""}`;
-    // Reads no repo while points are low, and none when the tracks cannot be read (their own check says so).
+    // The configured Linear repo is independent of the registry, which has its own check.
     if (low) return { status: "warn", detail: signedIn };
     let repos: string[];
     try {
-      repos = await trackRepos(deps);
+      repos = await trackRepos(deps).catch(() => []);
       const mapping = loadLinear(deps.paths.configDir);
       if (mapping) repos = [mapping.repo, ...repos.filter(repo => repo !== mapping.repo)];
     } catch {

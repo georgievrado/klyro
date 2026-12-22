@@ -45,8 +45,8 @@ A new provider's own modules get a boundary test like these.
 
 ## Before you open the PR
 
-1. Implement `Tracker`, `CodeHost`, `RepoAccess` and `RefCodec` for the provider.
-2. Register it in `PROVIDER_IDS`, `CODECS`, `createTrackers`, `createCodeHosts` and `repoAccess`.
-3. Run `trackerContract` and `codeHostContract` against it, with its transport faked.
+1. Implement the relevant interfaces. A tracker needs `Tracker` and a ref codec. A code host needs `CodeHost` and `RepoAccess`.
+2. Register the codec and the supported roles. For a tracker using an existing code host, connect the tracker’s PR lookup to that host.
+3. Run `trackerContract` for trackers and `codeHostContract` for code hosts, with the transport faked.
 4. Add a boundary test for its own modules, and keep the existing ones green.
 5. Run `./zuke`.

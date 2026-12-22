@@ -1290,6 +1290,17 @@ describe("the github check's token reads of track repos", () => {
     expect(fake.requests.filter((r) => r.path === "/repos/o/r")).toHaveLength(0);
   });
 
+  it("checks a configured Linear repo before enrollment even if the track registry is unreadable", async () => {
+    const fake = fakeFetch({ "/repos/o/r": repo(true) });
+    const d = await setup(fake.fetch, []);
+    await writeFile(join(d.paths.configDir, "tracks.json"), "{ nope");
+    await writeFile(d.paths.configFile, JSON.stringify({ providers: {
+      tracker: "linear", linear: { workspace: "example", prefix: "APP", team: "11111111-1111-4111-8111-111111111111", repo: "o/r" },
+    } }));
+    await runDoctor(d);
+    expect(fake.requests.some(r => r.path === "/repos/o/r")).toBe(true);
+  });
+
   it("keeps today's detail when tracks.json cannot be read", async () => {
     const fake = fakeFetch({});
     const d = await deps({ env: { GITHUB_TOKEN: "fake-test-token" }, github: { fetch: fake.fetch, throttle: false }, now: NOW });
