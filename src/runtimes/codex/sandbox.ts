@@ -37,7 +37,7 @@ export function nativeProfile(policy: Pick<SecurityPolicy, "rules" | "sandbox">,
     if (rule.kind === "command") { commands.push(rule.pattern); continue; }
     // Codex grants read access for an edit denial. A read denial must win,
     // including over a more specific read-only child.
-    const path = rule.path.replace(/\/\*\*$/, "").replace(/\/repos\/\*\/\*\/\.git\/.+$/, "/repos");
+    const path = rule.path.replace(/\/\*\*$/, "");
     for (const entry of aliases(absolute(path))) {
       if (filesystem[entry] !== "deny") filesystem[entry] = rule.kind === "read" ? "deny" : "read";
     }
@@ -94,6 +94,7 @@ export function sessionProfile(settingsFile?: string, readOnly = false) {
 export async function probeSandbox(command: string, run: Runner): Promise<SandboxSupport> {
   const failure = { ok: false, detail: "Codex native permission profile did not pass isolation checks" };
   try {
+    profileArgs(sessionProfile(undefined, true));
     if (!await probeProfile(command, run, false) || !await probeProfile(command, run, true)) return failure;
     return { ok: true, detail: "Codex native workspace and read-only isolation verified" };
   } catch { return failure; }
@@ -112,23 +113,8 @@ async function probeProfile(command: string, run: Runner, readOnly: boolean) {
     const profile = nativeProfile({ rules: [
       { kind: "read", path: join(cwd, "private") }, { kind: "edit", path: join(cwd, "fixed") },
     ], sandbox: null }, readOnly);
-    const check = `
-      const { readFileSync, writeFileSync } = require("node:fs");
-      const assert = require("node:assert/strict");
-      const denied = error => ["EACCES", "EPERM", "EROFS"].includes(error.code);
-      assert.equal(readFileSync("fixed", "utf8"), "original");
-      assert.throws(() => readFileSync("private"), denied);
-      for (const file of ["fixed", ".git/probe", "../outside"])
-        assert.throws(() => writeFileSync(file, "forbidden"), denied);
-      if (process.argv[1] === "read-only") {
-        assert.throws(() => writeFileSync("output", "forbidden"), denied);
-        process.stdout.write("KLYRO_READ_ONLY_OK");
-      } else {
-        writeFileSync("output", "allowed");
-        process.stdout.write("KLYRO_SANDBOX_OK");
-      }
-    `;
-    const result = await run(command, ["sandbox", ...profileArgs(profile), "--", process.execPath, "-e", check, readOnly ? "read-only" : "workspace"],
+    const check = join(import.meta.dirname, "isolation-check.js");
+    const result = await run(command, ["sandbox", ...profileArgs(profile), "--", process.execPath, check, readOnly ? "read-only" : "workspace"],
       { cwd, env: { PATH: process.env.PATH, HOME: join(root,"home"), CODEX_HOME: join(root,"home") }, timeoutMs: 15000 });
     if (result.code !== 0 || result.stdout !== (readOnly ? "KLYRO_READ_ONLY_OK" : "KLYRO_SANDBOX_OK") ||
         await readFile(join(cwd, "fixed"), "utf8") !== "original") return false;

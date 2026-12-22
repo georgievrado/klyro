@@ -1,6 +1,6 @@
 import { lstat, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { Runner } from "../src/exec.js";
 import { probeSandbox } from "../src/runtimes/codex/sandbox.js";
 
@@ -47,7 +47,7 @@ it("checks one-shot reads and write refusal in a fresh read-only profile", async
   expect(profile).toContain(JSON.stringify(join(cwd, "private")) + '="deny"');
   expect(profile).toContain("network={enabled=false}");
   expect(profile).not.toContain('="write"');
-  expect(args.slice(-4)).toEqual([process.execPath, "-e", expect.any(String), "read-only"]);
+  expect(args.slice(-3)).toEqual([process.execPath, expect.stringMatching(/isolation-check\.js$/), "read-only"]);
 });
 
 it.each([1, 10, 11])("rejects a read-only failure with exit %i despite the marker", async code => {
@@ -70,4 +70,13 @@ it("detects even an empty output left behind despite reported refusal", async ()
 
 it("cleans both fixtures when the second runner throws", async () => {
   expect(await probe(async () => { throw new Error("runner failed"); })).toBe(false);
+});
+
+it("refuses readiness when the configured blind-pick profile cannot be built", async () => {
+  vi.stubEnv("KLYRO_STATE_DIR", "/example/[unsupported]");
+  try {
+    const run = vi.fn<Runner>();
+    expect((await probeSandbox("codex", run)).ok).toBe(false);
+    expect(run).not.toHaveBeenCalled();
+  } finally { vi.unstubAllEnvs(); }
 });

@@ -174,13 +174,12 @@ it("renders native path protection for #260 policies and refuses lossy command t
   const rules = [
     { kind: "read", path: alias + "/**" },
     { kind: "edit", path: secret + "/file" },
-    { kind: "edit", path: base + "/repos/*/*/.git/config" },
   ] as const;
   const profile = nativeProfile({ rules, sandbox: { allowedHosts: [], outsideCommands: [], failIfUnavailable: true, writable: [join(base, "cache")] } });
   expect(profile.filesystem[alias]).toBe("deny");
   expect(profile.filesystem[await realpath(secret)]).toBe("deny");
   expect(profile.filesystem[secret + "/file"]).toBeUndefined();
-  expect(profile.filesystem[base + "/repos"]).toBe("read");
+  expect(() => nativeProfile({ rules: [{ kind: "edit", path: base + "/repos/*/*/.git/config" }], sandbox: null })).toThrow(/Unsupported/);
   expect(profile.filesystem[base + "/cache"]).toBe("write");
   expect(() => nativeProfile({ rules, sandbox: { allowedHosts: [], outsideCommands: [], failIfUnavailable: true, writable: [secret] } })).toThrow(/overlaps/);
   expect(() => nativeProfile({ rules: null, sandbox: null })).toThrow();
