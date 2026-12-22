@@ -173,9 +173,9 @@ export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
       : []),
     guard("auto update", () => checkAutoUpdate(deps)),
     guard("triage", () => checkTriage(deps)),
-    ...Object.entries(config?.runtimes ?? {}).filter(([, entry]) => entry.kind === "codex").map(([id, entry]) =>
+    ...Object.entries(config?.runtimes ?? {}).filter(([, entry]) => entry.kind === "codex").map(([id]) =>
       guard("codex " + id, async () => {
-        const status = await codexReadiness(deps.run, entry.command);
+        const status = await codexReadiness(deps.run, resolveRuntime(runtimeConfig, id), deps.platform);
         if (!status.ok) return { status: "fail", detail: status.detail };
         return { status: "ok", detail: status.detail };
       })),

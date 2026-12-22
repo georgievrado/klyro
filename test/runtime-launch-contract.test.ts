@@ -106,6 +106,7 @@ it("launches Codex with the native workspace profile, explicit approval mode and
     "-c", 'model_reasoning_effort="high"',
     "-c", "project_doc_max_bytes=131072", "-c", 'project_doc_fallback_filenames=["CLAUDE.md","CLAUDE.MD"]',
     "-c", expect.stringMatching(/^developer_instructions="# Klyro rules/),
+    "-c", expect.stringMatching(/^klyro_launch=/),
     "-c", expect.stringMatching(/^hooks\.SessionStart=/),
     "-c", expect.stringMatching(/^hooks\.UserPromptSubmit=/),
     "-c", expect.stringMatching(/^hooks\.PreToolUse=/),

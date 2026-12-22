@@ -12,10 +12,11 @@ it("keeps Claude as the default and rejects unknown runtime values", () => {
   expect(() => parseConfig({ sessions: { runtime: "other" } })).toThrow();
 });
 it("requires sign-in and both isolation checks without interactive hooks", async () => {
+  const runtime = resolveRuntime(parseConfig({ runtimes: { cx: { kind: "codex" } } }), "cx");
   const cli = (args: readonly string[]) => args[0] === "--version" ? "codex-cli 0.177.4" :
     args[0] === "login" ? "Logged in using ChatGPT" : "hooks stable true";
   for (const enabled of [false,true]) {
-    const status = await codexReadiness(async (_, args) => ({ code: 0, stdout: cli(args).replace("true", String(enabled)), stderr: "" }));
+    const status = await codexReadiness(async (_, args) => ({ code: 0, stdout: cli(args).replace("true", String(enabled)), stderr: "" }), runtime, process.platform);
     expect(status.ok).toBe(false);
   }
   const ready = await codexReadiness(async (_, args, options) => {
@@ -25,7 +26,7 @@ it("requires sign-in and both isolation checks without interactive hooks", async
     if (args.join(" ").includes('extends=":read-only"')) return { code: 0, stdout: "KLYRO_READ_ONLY_OK", stderr: "" };
     await writeFile(join(options!.cwd!, "output"), "allowed");
     return { code: 0, stdout: "KLYRO_SANDBOX_OK", stderr: "" };
-  });
+  }, runtime, process.platform);
   expect(ready.ok).toBe(true);
 });
 it("uses the role rules, lifecycle hooks and native approval policy", async () => {
@@ -42,7 +43,9 @@ it("uses the role rules, lifecycle hooks and native approval policy", async () =
   expect(args).not.toContain("--sandbox");
   expect(runtime.parseLaunchArgs(args.map(a => a.replace("enabled=false","enabled=true")))).toBeUndefined();
   expect(args.join(" ")).toContain("Klyro");
-  expect(args.join(" ")).toContain("owner additions");
+  const instructions = args.find(arg => arg.startsWith("developer_instructions="))!;
+  expect(instructions.match(/owner additions/g)).toHaveLength(1);
+  expect(instructions).not.toContain(input.settingsFile);
   expect(args).toContain("project_doc_max_bytes=131072");
   expect(args).toContain('project_doc_fallback_filenames=["CLAUDE.md","CLAUDE.MD"]');
   expect(args.join(" ")).toContain("AGENTS.override.md");

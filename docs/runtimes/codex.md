@@ -37,4 +37,4 @@ Restore the previous `inbox.blindPickRuntime` and `inbox.blindPickModel`, removi
 
 ## Project instructions
 
-Interactive sessions start in the assigned directory. Codex loads its native AGENTS.override.md and AGENTS.md hierarchy with a 128 KiB project document budget and CLAUDE.md or CLAUDE.MD fallback. It discovers .agents/skills by description. Workers check for closer guidance before editing nested files. Klyro permissions and review gates still apply. Isolated blind picks keep project discovery disabled.
+Interactive roles are blocked. The adapter is prepared for the following behavior once those roles are supported. Codex loads its native AGENTS.override.md and AGENTS.md hierarchy with a 128 KiB project document budget and CLAUDE.md or CLAUDE.MD fallback. It discovers .agents/skills by description. Workers check for closer guidance before editing nested files. Klyro permissions and review gates still apply. Isolated blind picks keep project discovery disabled.

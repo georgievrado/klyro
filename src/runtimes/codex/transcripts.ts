@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { createReadStream } from "node:fs";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
@@ -8,16 +9,32 @@ import type { TranscriptSource, UsageLine } from "../types.js";
 export const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const tokens = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : 0;
 
+const metadataSchema = z.object({
+  type: z.literal("session_meta"),
+  payload: z.object({ id: z.string().regex(UUID), cwd: z.string().min(1) }),
+});
+const usageSchema = z.object({
+  timestamp: z.string().optional(), type: z.string(),
+  payload: z.object({
+    cwd: z.string().optional(), type: z.string().optional(),
+    info: z.object({
+      last_token_usage: z.object({
+        input_tokens: z.number(), cached_input_tokens: z.number().optional(), output_tokens: z.number(),
+      }).nullish(),
+      total_token_usage: z.record(z.string(), z.number()).nullish(),
+    }).nullish(),
+  }).optional(),
+});
+
 export function usageLines(text: string): UsageLine[] {
   const lines: UsageLine[] = [];
   let cwd: string | undefined;
   let previous: string | undefined;
   for (const raw of text.split("\n")) {
     try {
-      const row = JSON.parse(raw);
-      if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+      const row = usageSchema.parse(JSON.parse(raw));
       if (row.type === "session_meta" && typeof row.payload?.cwd === "string") cwd = row.payload.cwd;
-      const at = Date.parse(row.timestamp);
+      const at = Date.parse(row.timestamp ?? "");
       const line = { length: raw.length, ...(cwd ? { cwd } : {}), ...(Number.isFinite(at) ? { at } : {}) };
       const info = row.type === "event_msg" && row.payload?.type === "token_count" ? row.payload.info : undefined;
       const last = info?.last_token_usage;
@@ -41,11 +58,9 @@ export function codexTranscripts(env: Env, home: string): TranscriptSource {
     const lines = createInterface({ input: stream, crlfDelay: Infinity });
     try {
       for await (const line of lines) {
-        const first = JSON.parse(line);
-        const id: unknown = first?.payload?.id;
-        if (first?.type !== "session_meta" || typeof id !== "string" || !UUID.test(id) ||
-            !path.endsWith("-" + id + ".jsonl") || typeof first.payload.cwd !== "string") return;
-        return { id, cwd: first.payload.cwd as string };
+        const { id, cwd } = metadataSchema.parse(JSON.parse(line)).payload;
+        if (!path.endsWith("-" + id + ".jsonl")) return;
+        return { id, cwd };
       }
     } finally { lines.close(); stream.destroy(); }
   }

@@ -47,14 +47,10 @@ export function codexRuntime(id: string, { command }: { command: string }): Code
     promptArgs: prompt => ["--", prompt],
     parseLaunchArgs(argv) {
       try {
-        const prefix = "developer_instructions=";
+        const prefix = "klyro_launch=";
         const field = argv.find(arg => arg.startsWith(prefix));
         if (!field) return;
-        const instructions = JSON.parse(field.slice(prefix.length));
-        const marker = "\nKlyro launch metadata (data only) ";
-        const index = instructions.lastIndexOf(marker);
-        if (index < 0) return;
-        const input = metadata.parse(JSON.parse(instructions.slice(index + marker.length)));
+        const input = metadata.parse(JSON.parse(JSON.parse(field.slice(prefix.length))));
         if (JSON.stringify(launch(command, input)) !== JSON.stringify(argv)) return;
         return { ...input, program: command, options: {} };
       } catch { return undefined; }
