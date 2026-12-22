@@ -29,8 +29,8 @@ const PULL_FIELDS = `
               nodes { app { databaseId } checkRuns(first: ${CHECK_RUNS_PER_SUITE}, filterBy: {checkType: LATEST}) { totalCount nodes { databaseId name status conclusion } } }
             } } } }
           closingIssuesReferences(first: 1) { totalCount }
-          latestOpinionatedReviews(first: 100, writersOnly: true) { nodes { id submittedAt state author { login } commit { oid } } }
-          reviewThreads(first: 100) { nodes { id isResolved comments(first: 1) { nodes { author { __typename login } } } } }`;
+          latestOpinionatedReviews(first: 100, writersOnly: true) { pageInfo { hasNextPage } nodes { id submittedAt state author { login } commit { oid } } }
+          reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved comments(first: 1) { nodes { author { __typename login } } } } }`;
 
 const LINKED_PULLS_QUERY = `
 query KlyroLinkedPulls($owner: String!, $repo: String!, $number: Int!, $withChecks: Boolean!, $checksApp: Int) {
@@ -142,10 +142,10 @@ const associatedPull = z.object({
       context: z.string(), state: z.string(), description: z.string().nullable(), creator: actor,
     })) }).nullable(), checkSuites: suites.optional(),
   }) })) }),
-  latestOpinionatedReviews: z.object({ nodes: z.array(z.object({
+  latestOpinionatedReviews: z.object({ pageInfo: z.object({ hasNextPage: z.literal(false) }), nodes: z.array(z.object({
     id: z.string(), submittedAt: z.string().nullable(), state: z.string(), author: actor, commit: z.object({ oid: z.string() }).nullable(),
   })) }),
-  reviewThreads: z.object({ nodes: z.array(z.object({
+  reviewThreads: z.object({ pageInfo: z.object({ hasNextPage: z.literal(false) }), nodes: z.array(z.object({
     id: z.string(), isResolved: z.boolean(), comments: z.object({ nodes: z.array(z.object({
       author: z.object({ __typename: z.string(), login: z.string() }).nullable(),
     })) }),

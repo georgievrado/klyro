@@ -34,7 +34,7 @@ function host(overrides = {}) {
     expect(variables).toMatchObject({ number: 81, owner: "owner", repo: "app", withChecks: true, checksApp: 7 });
     return { repository: { pullRequest: {
       number: 81, url, isDraft: false, mergedAt: null, baseRefName: "main", reviewDecision: null,
-      reviewThreads: { nodes: [] }, latestOpinionatedReviews: { nodes: [] }, state: "OPEN", mergeStateStatus: "CLEAN", mergeable: "MERGEABLE", headRefName: "custom/feature", headRefOid: "abc", author: { login: "owner" },
+      reviewThreads: { pageInfo, nodes: [] }, latestOpinionatedReviews: { pageInfo, nodes: [] }, state: "OPEN", mergeStateStatus: "CLEAN", mergeable: "MERGEABLE", headRefName: "custom/feature", headRefOid: "abc", author: { login: "owner" },
       repository: { nameWithOwner: "owner/app", defaultBranchRef: { name: "main" } },
       commits: { nodes: [] }, isCrossRepository: false, closingIssuesReferences: { totalCount: 0 }, ...overrides,
     } } };
@@ -50,7 +50,9 @@ it("refuses ambiguous, missing or mismatched reverse links, wrong workspaces and
     await expect(associatedPulls(ticket, mapping, "fixture", request)).rejects.toThrow();
 });
 it("rejects foreign repositories, forks, different numbers and mixed GitHub closures", async () => {
-  for (const overrides of [{ repository: { nameWithOwner: "owner/other" } }, { number: 42 }, { isCrossRepository: true },
+  for (const overrides of [
+    { reviewThreads: { nodes: [], pageInfo: { hasNextPage: true } } }, { latestOpinionatedReviews: { nodes: [], pageInfo: { hasNextPage: true } } },
+    { repository: { nameWithOwner: "owner/other" } }, { number: 42 }, { isCrossRepository: true },
     { latestOpinionatedReviews: { nodes: [{ state: "APPROVED" }] } }, { reviewThreads: { nodes: [{ isResolved: true }] } },
     { commits: { nodes: [{ commit: { oid: "abc", checkSuites: {} } }] } }, { closingIssuesReferences: { totalCount: 1 } }])
     await expect(host(overrides).changesClosing(ticket, { checksApp: 7 })).rejects.toThrow("exclusive");

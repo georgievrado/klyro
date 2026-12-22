@@ -455,6 +455,8 @@ async function checkGitHub(deps: DoctorDeps): Promise<CheckResult> {
     let repos: string[];
     try {
       repos = await trackRepos(deps);
+      const mapping = loadLinear(deps.paths.configDir);
+      if (mapping) repos = [mapping.repo, ...repos.filter(repo => repo !== mapping.repo)];
     } catch {
       return { status: "ok", detail: signedIn };
     }

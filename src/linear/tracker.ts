@@ -1,7 +1,7 @@
 import { linearQuery } from "./attachments.js";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
-import { ensurePrivateDir, writeFileAtomic } from "../fsutil.js";
+import { ensurePrivateDir, isNotFound, writeFileAtomic } from "../fsutil.js";
 import { join } from "node:path";
 import { ticketShortId, ticketUrl, type TicketRef } from "../refs.js";
 import type { Ticket, Track } from "../tickets/model.js";
@@ -242,7 +242,10 @@ export class LinearTracker implements Tracker {
   async readBrief(ref: TicketRef) {
     const viewer = await this.owner();
     const d = await this.detail(ref);
-    const known = await readFile(this.receipt(d, viewer), "utf8").catch(() => "");
+    const known = await readFile(this.receipt(d, viewer), "utf8").then(
+      digest => z.string().regex(/^[a-f0-9]{64}$/).parse(digest),
+      (error: unknown) => { if (!isNotFound(error)) throw error; return undefined; },
+    );
     const { closed, status } = this.ticket(d);
     const edit = d.history.nodes.find(h => h.descriptionUpdatedBy?.length)?.descriptionUpdatedBy;
     const last = edit ? (edit.length === 1 ? edit[0]?.id : undefined) : d.history.pageInfo.hasNextPage ? undefined : d.creator?.id;
