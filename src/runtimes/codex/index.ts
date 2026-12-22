@@ -1,4 +1,5 @@
-import { profileArgs, sessionProfile } from "./sandbox.js";
+import { CODEX_CREDENTIAL_PATHS } from "./credentials.js";
+import { nativeProfile, probeSandbox, profileArgs, sessionProfile } from "./sandbox.js";
 import { codexHooksAdapter } from "./hooks.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -29,6 +30,11 @@ export function codexRuntime(id: string, { command }: { command: string }): Code
     installHint: "Install Codex CLI from https://developers.openai.com/codex/cli/",
     signInArgs: ["login"],
     probe: run => codexProbe(command, run),
+    security: {
+      credentialPaths: CODEX_CREDENTIAL_PATHS,
+      sandboxReadiness: (_platform, run) => probeSandbox(command, run),
+      render: policy => ({ argv: profileArgs(nativeProfile(policy)) }),
+    },
     screen, transcripts: codexTranscripts,
     hooks: codexHooksAdapter,
     delivery: {

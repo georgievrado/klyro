@@ -11,7 +11,7 @@ it("keeps Claude as the default and rejects unknown runtime values", () => {
   expect(parseConfig({}).defaultRuntime).toBe("claude-code");
   expect(() => parseConfig({ sessions: { runtime: "other" } })).toThrow();
 });
-it("requires a signed-in Codex CLI with hooks", async () => {
+it("requires sign-in and both isolation checks without interactive hooks", async () => {
   const cli = (args: readonly string[]) => args[0] === "--version" ? "codex-cli 0.177.4" :
     args[0] === "login" ? "Logged in using ChatGPT" : "hooks stable true";
   for (const enabled of [false,true]) {
@@ -19,6 +19,7 @@ it("requires a signed-in Codex CLI with hooks", async () => {
     expect(status.ok).toBe(false);
   }
   const ready = await codexReadiness(async (_, args, options) => {
+    expect(args).not.toContain("features");
     if (args[0] !== "sandbox") return { code: 0, stdout: cli(args), stderr: "" };
     expect(args).toContain('default_permissions="klyro"');
     if (args.join(" ").includes('extends=":read-only"')) return { code: 0, stdout: "KLYRO_READ_ONLY_OK", stderr: "" };
@@ -172,13 +173,13 @@ it("renders native path protection for #260 policies and refuses lossy command t
     { kind: "edit", path: secret + "/file" },
     { kind: "edit", path: base + "/repos/*/*/.git/config" },
   ] as const;
-  const profile = nativeProfile({ rules, sandbox: { writable: [join(base, "cache")] } });
+  const profile = nativeProfile({ rules, sandbox: { allowedHosts: [], outsideCommands: [], failIfUnavailable: true, writable: [join(base, "cache")] } });
   expect(profile.filesystem[alias]).toBe("deny");
   expect(profile.filesystem[await realpath(secret)]).toBe("deny");
   expect(profile.filesystem[secret + "/file"]).toBeUndefined();
   expect(profile.filesystem[base + "/repos"]).toBe("read");
   expect(profile.filesystem[base + "/cache"]).toBe("write");
-  expect(() => nativeProfile({ rules, sandbox: { writable: [secret] } })).toThrow(/overlaps/);
+  expect(() => nativeProfile({ rules, sandbox: { allowedHosts: [], outsideCommands: [], failIfUnavailable: true, writable: [secret] } })).toThrow(/overlaps/);
   expect(() => nativeProfile({ rules: null, sandbox: null })).toThrow();
   expect(() => nativeProfile({ rules: [{ kind: "read", path: "relative" }], sandbox: null })).toThrow();
   expect(() => profileArgs(nativeProfile({ rules: [{kind: "command", pattern: "restricted"}], sandbox: null }))).toThrow();
@@ -203,15 +204,15 @@ it("reports parsed readiness without returning account details or inferring sign
 it("keeps one-shots offline and requires the native proxy for an explicit host list", async () => {
   const { nativeProfile, profileArgs } = await import("../src/runtimes/codex/sandbox.js");
   const policy = { rules: [{ kind: "read", path: "/test/private" }], sandbox: {
-    writable: [], allowedHosts: ["github.com", "*.githubusercontent.com"],
+    outsideCommands: [], failIfUnavailable: true, writable: [], allowedHosts: ["github.com", "*.githubusercontent.com"],
   } } as const;
   const args = profileArgs(nativeProfile(policy));
   expect(args.slice(0,2)).toEqual(["--enable","network_proxy"]);
   expect(args.at(-1)).toContain('"*.githubusercontent.com"="allow"');
   expect(args.at(-1)).toContain('allow_local_binding=false,allow_upstream_proxy=false');
   expect(profileArgs(nativeProfile(policy,true)).at(-1)).toContain("network={enabled=false}");
-  expect(() => profileArgs(nativeProfile({rules: policy.rules, sandbox: {writable:[],outsideCommands:["gh *"]}}))).toThrow(/command/);
+  expect(() => profileArgs(nativeProfile({rules: policy.rules, sandbox: {...policy.sandbox,outsideCommands:["gh *"]}}))).toThrow(/command/);
   for (const host of ["*", "localhost", "127.0.0.1", "example.com/path", "example.com:443", "bad\nname"]) {
-    expect(() => nativeProfile({ rules: policy.rules, sandbox: {writable:[],allowedHosts:[host]} })).toThrow(/domain/);
+    expect(() => nativeProfile({ rules: policy.rules, sandbox: {...policy.sandbox,allowedHosts:[host]} })).toThrow(/domain/);
   }
 });

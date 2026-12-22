@@ -17,28 +17,18 @@ Claude Code remains the default. This preview lets Codex give a second opinion o
 
 With `null`, Klyro passes no model override. Codex runs once in a temporary directory with a read-only profile, ignores user configuration and disables shell tools and web search. The reserved `claude-code` ID and the `plugin` and `permissionMode` fields are invalid for Codex.
 
-## Verify and review hooks
+## Verify blind picks
 
 Run `klyro doctor`. Look for `codex cx` reporting sign-in and `Codex native workspace and read-only isolation verified`. Doctor tests both profiles with disposable files. To verify an actual answer, check the next eligible decision in the inbox for a second pick and reason.
 
-A warning about pending interactive hooks means readiness checks passed but hook trust is unconfirmed. The hooks are specific to Klyro's launch flags. A standalone Codex session may not list them. If reviewing them in a Klyro session, open `/hooks` and compare each command with your Node executable and Klyro's installed `dist/bin.js` followed by the command below.
-
-| Event | Command |
-| --- | --- |
-| SessionStart | `hook session-start` |
-| UserPromptSubmit | `hook prompt` |
-| PreToolUse | `hook guard-codex` |
-| Stop | `hook stop` |
-
-All except PreToolUse carry the prefix `KLYRO_HOOK_RUNTIME=codex`. Doctor checks for enabled, trusted or managed definitions with matching commands and events. It grants no hook or folder trust. Leave unfamiliar definitions unapproved. No trust change is needed for a blind pick.
+Blind picks require no interactive hook setup or trust. Doctor grants no hook or folder trust.
 
 Even a clean check leaves interactive managers, workers, triage and helpers unavailable on Codex. Keep the sandbox, guards, independent reviews and security gates in place.
 
 ## Troubleshoot
 
 - **CLI or sign-in failure** — Check the configured executable and login under Klyro's account. Keep account output private.
-- **Hooks disabled or isolation failed** — Check `codex features list` for enabled hooks and verify CLI support for native permission profiles. Roll back if isolation fails.
-- **Hook status unknown** — Doctor could not inspect the hook list. Check Codex app-server support and rerun doctor.
+- **Isolation failed** — Verify CLI support for native permission profiles. Roll back if isolation fails.
 - **Failed pick** — Check model availability and CLI compatibility. Klyro rejects incomplete replies, unexpected tool activity and picks outside the supplied options.
 
 ## Roll back

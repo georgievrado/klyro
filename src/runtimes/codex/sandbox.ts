@@ -7,17 +7,7 @@ import { resolvePaths } from "../../paths.js";
 import { CREDENTIAL_PATHS, klyroSecretPaths, PROTECTED_WRITES } from "../../sessions/protected-paths.js";
 import type { SandboxSupport } from "../../sessions/sandbox.js";
 
-// Structural subset of #260. Until its policy builder lands, use the same
-// credential, protected-write and state locations as the session settings.
-type Rule = { readonly kind: "read" | "edit"; readonly path: string } | { readonly kind: "command"; readonly pattern: string };
-type Policy = {
-  readonly rules: readonly Rule[] | null;
-  readonly sandbox: {
-    readonly writable: readonly string[];
-    readonly allowedHosts?: readonly string[];
-    readonly outsideCommands?: readonly string[];
-  } | null;
-};
+import type { SecurityPolicy, DenyRule } from "../types.js";
 
 function absolute(path: string) {
   const full = path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
@@ -39,7 +29,7 @@ function aliases(path: string) {
   }
 }
 
-export function nativeProfile(policy: Policy, readOnly = false) {
+export function nativeProfile(policy: Pick<SecurityPolicy, "rules" | "sandbox">, readOnly = false) {
   if (!policy.rules) throw new Error("Codex requires file protection rules");
   const filesystem: Record<string, "deny" | "read" | "write"> = {};
   const commands: string[] = [];
@@ -89,7 +79,7 @@ export function sessionProfile(settingsFile?: string, readOnly = false) {
   const { configDir, stateDir } = resolvePaths();
   const states = new Set([stateDir]);
   if (settingsFile && dirname(dirname(settingsFile)).endsWith("/sessions")) states.add(dirname(dirname(dirname(settingsFile))));
-  const rules: Rule[] = [
+  const rules: DenyRule[] = [
     ...CREDENTIAL_PATHS.map(path => ({ kind: "read" as const, path })),
     ...PROTECTED_WRITES.map(path => ({ kind: "edit" as const, path })),
   ];

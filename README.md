@@ -85,7 +85,7 @@ flowchart LR
 
 Klyro talks to two providers. The tracker is where tracks and tickets live. The code host is where branches, changes, checks and reviews live.
 
-GitHub Issues is the only tracker and GitHub the only code host. They are the only implementations, and the only ones supported. [SPEC.md "Providers"](SPEC.md#providers) describes the boundary.
+GitHub Issues is the only tracker and GitHub the only code host. They are the only implementations, and the only ones supported. [SPEC.md "Providers"](SPEC.md#providers) describes the boundary. [docs/providers.md](docs/providers.md) says how to add one.
 
 ## Features
 
@@ -206,7 +206,7 @@ The same server exposes a versioned JSON API (`/api/v1`) with an OpenAPI documen
 
 ### Connect an MCP client
 
-Your own Claude Code, or another MCP client you start, can use Klyro through an MCP server over stdio. Run `klyro mcp --install`: it prints the `claude mcp add` command to run, and changes nothing itself. Five tools read your tracks and their switches, a track's tickets, one ticket with its brief, the decision inbox, and one decision. Two write only local records, as you: a finding and a friction entry. Klyro's own sessions cannot start it; they use the CLI.
+Your own Claude Code, or another MCP client you start, can use Klyro through an MCP server over stdio. Run `klyro mcp --install`: it prints one `mcp add` command to run per configured AI runtime that is an MCP client (with the default config, one `claude mcp add` line), and changes nothing itself. Five tools read your tracks and their switches, a track's tickets, one ticket with its brief, the decision inbox, and one decision. Two write only local records, as you: a finding and a friction entry. Klyro's own sessions cannot start it; they use the CLI.
 
 ## Your phone, over Tailscale
 
@@ -292,7 +292,7 @@ There are no npm scripts. To try the CLI from a checkout, run `./zuke compile` f
 Before you open a pull request:
 
 - Read [AGENTS.md](AGENTS.md) for the architecture, the code map and the rules every change follows, and [SPEC.md](SPEC.md) for what v1 is. A change beyond the spec updates it first.
-- Add a changelog entry under [`changes/`](changes/README.md). CI fails a pull request without one.
+- Add a changelog entry under [`changes/`](changes/README.md). CI fails a pull request without one, except Dependabot's.
 - Keep `./zuke` green. Tests never call the real GitHub API, and never sleep for real.
 
 ## Documentation
@@ -315,7 +315,7 @@ Klyro is released under the [MIT License](LICENSE).
 
 ### Codex CLI preview
 
-See the [Codex setup guide](docs/runtimes/codex.md) for verification, hook review, troubleshooting and rollback.
+See the [Codex setup guide](docs/runtimes/codex.md) for verification, troubleshooting and rollback.
 
 Claude Code remains the default. To try the existing one-shot blind pick with a signed-in Codex CLI, merge these keys into your configuration and run `klyro doctor`.
 
@@ -326,4 +326,4 @@ Claude Code remains the default. To try the existing one-shot blind pick with a 
 }
 ```
 
-Doctor checks the CLI, sign-in, trusted session commands and native file isolation using disposable files. The Codex profile denies protected reads and disables direct command network access. The preview guard checks shell commands and all file paths in a Codex patch. Unrecognized tools are refused. Interactive manager, worker, triage and helper sessions remain unavailable pending full policy enforcement and the shared runtime suite. No hook or folder trust is granted automatically. Codex does not load Claude plugins or accept Claude permission modes. Keep the existing independent review and security gates.
+Doctor checks the CLI, sign-in and native file isolation using disposable files. The Codex profile denies protected reads and disables direct command network access. The preview guard checks shell commands and all file paths in a Codex patch. Unrecognized tools are refused. Interactive manager, worker, triage and helper sessions remain unavailable pending full policy enforcement and the shared runtime suite. No hook or folder trust is granted automatically. Codex does not load Claude plugins or accept Claude permission modes. Keep the existing independent review and security gates.

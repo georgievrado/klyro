@@ -184,6 +184,15 @@ const W = SessionService.nameFor("worker", ticket);
 const M1 = SessionService.nameFor("manager", parseTicketRef("o/r#1"));
 
 describe("SessionService", () => {
+  it("refuses Codex restore even with sandbox settings disabled", async () => {
+    const { svc } = await service({
+      runtimes: { cx: { kind: "codex" } }, sessions: { worker: { runtime: "cx" }, sandbox: { enabled: false } },
+    });
+    await expect(svc.launchCurrent({
+      name: W, role: "worker", ref: "Octo/App#12", cwd: "/wt/App/12", startedAt: new Date(0).toISOString(),
+    })).rejects.toThrow("cannot run on runtime cx");
+  });
+
   it("refuses Codex worker launch before creating a worktree without full policy enforcement", async () => {
     const { svc, workspaces } = await service({
       runtimes: { cx: { kind: "codex" } }, sessions: { worker: { runtime: "cx" } },

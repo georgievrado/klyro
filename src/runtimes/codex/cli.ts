@@ -2,11 +2,11 @@ import { probeSandbox, profileArgs, sessionProfile } from "./sandbox.js";
 import { join } from "node:path";
 import { readFileSync } from "node:fs";
 import type { Runner } from "../../exec.js";
-import type { LaunchInput } from "../types.js";
+import type { LaunchInput, ProbeRun, RuntimeProbe } from "../types.js";
 import type { SandboxSupport } from "../../sessions/sandbox.js";
 
 // Same probe shape as #263. Keep CLI output, including any account details, private.
-export async function codexProbe(command: string, run: Runner) {
+export async function codexProbe(command: string, run: ProbeRun): Promise<RuntimeProbe> {
   const version = await run(command, ["--version"], { timeoutMs: 15000 });
   const parsed = /^codex(?:-cli)?\s+(\d+\.\d+\.\d+)$/i.exec(version.stdout.trim())?.[1] ?? null;
   const installed = version.code === 0;
@@ -20,8 +20,6 @@ export async function codexReadiness(run: Runner, command = "codex"): Promise<Sa
   const status = await codexProbe(command, run);
   if (!status.installed) return { ok: false, detail: "Install the Codex CLI on PATH" };
   if (status.signedIn !== true) return { ok: false, detail: status.signedIn === false ? "Sign in with codex login" : "Cannot verify Codex sign-in" };
-  const hooks = await run(command, [...profileArgs(sessionProfile()), "--ask-for-approval", "on-request", "features", "list"], { timeoutMs: 15000 });
-  if (hooks.code !== 0 || !/^hooks\s+\S+\s+true\s*$/m.test(hooks.stdout)) return { ok: false, detail: "Codex needs hooks enabled" };
   const probe = await probeSandbox(command, run);
   return probe.ok ? { ok: true, detail: (status.version ?? "Codex") + " signed in. " + probe.detail } : probe;
 }
