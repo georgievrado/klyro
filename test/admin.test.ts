@@ -484,6 +484,10 @@ describe("All settings", () => {
     expect(looser({ gates: { acceptResults: "ask" } })).toEqual([]);
     expect(looser({ gates: { sensitiveExcept: ["build.ts"] } })).toEqual([["gates.sensitiveExcept", true]]);
     expect(looser({ gates: { sensitiveExcept: [] } })).toEqual([]);
+    for (const name of ["messagePeople", "breakingChanges"]) {
+      expect(looser({ gates: { [name]: "decide" } })).toEqual([[`gates.${name}`, true]]);
+      expect(looser({ gates: { [name]: "ask" } })).toEqual([]);
+    }
     expect(looser({})).toEqual([]);
     expect(looser({ gates: { autoMerge: false, requireSignature: true } })).toEqual([]);
   });
@@ -642,6 +646,8 @@ describe("All settings", () => {
       "gates.requireSignature",
       "gates.acceptResults",
       "gates.sensitiveExcept",
+      "gates.messagePeople",
+      "gates.breakingChanges",
       // A parent holds signed keys: setting it whole would replace them.
       "sessions",
       "sessions.sandbox",
@@ -818,6 +824,8 @@ describe("All settings", () => {
   it.each([
     ["gates.autoMerge", "true", { autoMerge: true }],
     ["gates.acceptResults", "auto", { acceptResults: "auto" }],
+    ["gates.messagePeople", "decide", { messagePeople: "decide" }],
+    ["gates.breakingChanges", "decide", { breakingChanges: "decide" }],
   ])("changes %s only with a registered passkey's signature over that exact change", async (name, value, saved) => {
     const s = await serve();
     const change = { key: name, value };

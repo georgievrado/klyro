@@ -27,7 +27,7 @@ import { scenarioDigest, scenarioGap } from "../quality/scenario.js";
 import { watchTrust } from "./trust.js";
 import { fileNames, isExcepted, MAX_PULL_FILES, sensitiveFiles } from "./sensitive-paths.js";
 import { type TrackFacts, type WatchdogDeps, watchStalls } from "./watchdog.js";
-import type { GlobalGateName, KlyroConfig } from "../config.js";
+import type { KlyroConfig } from "../config.js";
 import { Acceptance } from "./acceptance.js";
 import { HeldFindings } from "./held-findings.js";
 import { type LoginResumeDeps, resumeSignedIn } from "./login-resume.js";
@@ -224,8 +224,8 @@ export interface ClerkDeps {
   readonly checksApp?: number | null;
   /** The owner's own sensitive-path globs (config `sensitivePaths`), added to the built-in list in src/pipeline/sensitive-paths.ts. */
   readonly sensitivePaths?: readonly string[];
-  /** The config's gates with no track switch, as this run read them; missing means their defaults. */
-  readonly gates?: Pick<KlyroConfig["gates"], GlobalGateName>;
+  /** The config's gates with no track switch that the clerk uses, as this run read them; missing means their defaults. */
+  readonly gates?: Pick<KlyroConfig["gates"], "acceptResults" | "sensitiveExcept">;
   /** `github.budgetGuardPercent`: below this share of the owner's GitHub budget, a run reads only tickets with an open PR. */
   readonly budgetGuardPercent: number;
 }
