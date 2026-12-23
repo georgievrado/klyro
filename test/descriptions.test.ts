@@ -19,7 +19,7 @@ import { runtimeDisplayNames } from "./runtime-names.js";
 const TAGLINE = "An AI coding factory on your own machine, with the AI, the tracker and the code host as pluggable providers.";
 const INTRO = `Klyro is ${TAGLINE.replace(/^An/, "an")} Today it runs Claude Code sessions and takes GitHub issues from a brief to a merged pull request.`;
 const DESCRIPTION = `${TAGLINE} It takes tickets from a brief to a merged change.`;
-const PLANNED = "Codex, Gemini CLI and local models are planned in [klyro-sh/klyro#272](https://github.com/klyro-sh/klyro/issues/272) and not supported yet.";
+const PLANNED = "Gemini CLI and local models are planned in [klyro-sh/klyro#272](https://github.com/klyro-sh/klyro/issues/272) and not supported yet.";
 
 const read = (path: string) => readFileSync(join(import.meta.dirname, "..", path), "utf8");
 const readme = read("README.md");
@@ -101,7 +101,7 @@ const oldWordingProblems = (text: string, wordings: readonly string[]) => wordin
 const README_OLD = ["Claude Code under tmux", "your Claude Code sign-in"];
 const SPEC_OLD = ["One Claude Code session"];
 
-const ONLY_RUNTIME = "Claude Code is the only AI runtime implementation";
+const ONLY_RUNTIME = "Claude Code is the only AI runtime that runs sessions";
 const onlyRuntimeProblems = (text: string) => (section(text, "What Klyro is").includes(ONLY_RUNTIME) ? [] : [ONLY_RUNTIME]);
 
 describe("the tagline", () => {
@@ -146,7 +146,7 @@ describe('the README\'s "Providers"', () => {
   it.each([
     ["columns", "| Ships today |", "| Today |"],
     ["rows", "| Tracker |", "| Tracker | x |\n| Other |"],
-    ["AI runtime: docs/runtimes/claude-code.md", "| [Claude Code](docs/runtimes/claude-code.md) |", "| Claude Code |"],
+    ["AI runtime: docs/runtimes/claude-code.md", "| [Claude Code](docs/runtimes/claude-code.md); ", "| Claude Code; "],
     ["AI runtime: docs/runtimes.md", "| [docs/runtimes.md](docs/runtimes.md) |\n| Tracker", "| docs/runtimes.md |\n| Tracker"],
     ["Tracker: docs/providers.md", "| GitHub Issues | [docs/providers.md](docs/providers.md) |", "| GitHub Issues | docs/providers.md |"],
     ["Code host: docs/providers.md", "| GitHub | [docs/providers.md](docs/providers.md) |", "| GitHub | docs/providers.md |"],
@@ -168,9 +168,9 @@ describe('the README\'s "Providers"', () => {
   });
 
   it("fails on a runtime it does not name, or names only as planned", () => {
-    expect(unnamedRuntimes(readme, [...DISPLAY_NAMES, "Made Up", "Codex"])).toEqual(["Made Up", "Codex"]);
+    expect(unnamedRuntimes(readme, [...DISPLAY_NAMES, "Made Up", "Gemini CLI"])).toEqual(["Made Up", "Gemini CLI"]);
     expect(unnamedRuntimes(change(readme, "Claude Code", "It"), DISPLAY_NAMES)).toContain("Claude Code");
-    expect(plannedButShipped([...DISPLAY_NAMES, "Codex"])).toEqual(["Codex"]);
+    expect(plannedButShipped([...DISPLAY_NAMES, "Gemini CLI"])).toEqual(["Gemini CLI"]);
   });
 });
 
@@ -188,7 +188,7 @@ describe("what ships today", () => {
     expect(oldWordingProblems(change(spec, "One AI session", "One Claude Code session"), SPEC_OLD)).toEqual(SPEC_OLD);
   });
 
-  it('says in AGENTS.md\'s "What Klyro is" that Claude Code is the only AI runtime', () => {
+  it('says in AGENTS.md\'s "What Klyro is" that Claude Code is the only AI runtime that runs sessions', () => {
     expect(onlyRuntimeProblems(agents)).toEqual([]);
     expect(onlyRuntimeProblems(change(agents, ONLY_RUNTIME, "Claude Code is an AI runtime"))).toHaveLength(1);
   });

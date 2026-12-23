@@ -91,7 +91,7 @@ Klyro works through three providers. Claude Code, GitHub Issues and GitHub are t
 | Tracker | Holds the tracks and their tickets. | GitHub Issues | [docs/providers.md](docs/providers.md) |
 | Code host | Holds the branches, changes, checks and reviews. | GitHub | [docs/providers.md](docs/providers.md) |
 
-A role can run on its own runtime: set `sessions.<role>.runtime`. Today every role needs Claude Code. Sessions on Codex, Gemini CLI and local models are planned in [klyro-sh/klyro#272](https://github.com/klyro-sh/klyro/issues/272) and not supported yet.
+A role can run on its own runtime: set `sessions.<role>.runtime`. Today every role needs Claude Code. Gemini CLI and local models are planned in [klyro-sh/klyro#272](https://github.com/klyro-sh/klyro/issues/272) and not supported yet.
 
 ### Codex CLI preview
 

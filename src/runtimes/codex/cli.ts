@@ -4,7 +4,7 @@ import type { LaunchInput, ProbeRun, RuntimeProbe } from "../types.js";
 import { profileArgs, sessionProfile } from "./sandbox.js";
 
 /**
- * The oldest Codex CLI that has every flag, config key and feature name
+ * The oldest Codex CLI whose source was checked for every flag, config key and feature name
  * `ask` and the isolation check pass; Codex refuses or ignores the ones it
  * does not know. docs/runtimes/codex.md lists them.
  */

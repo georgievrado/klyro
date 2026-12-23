@@ -40,7 +40,7 @@ It runs once per pick, in an empty temporary folder, with a read-only profile. I
 ## When it does not work
 
 - **Not installed or signed out:** check `command` and the sign-in under the account that runs Klyro.
-- **Too old:** update Codex CLI. Version `0.137.0` is the oldest known to have every option Klyro passes: `--ignore-user-config`, `codex sandbox`, a permission profile that extends a built-in one, and the names of the features Klyro turns off.
+- **Too old:** update Codex CLI. Version `0.137.0` is the oldest whose source was checked for every option Klyro passes: `--ignore-user-config`, `codex sandbox`, a permission profile that extends a built-in one, and the names of the features Klyro turns off.
 - **Isolation failed:** go back to the earlier runtime until the check passes.
 - **No pick on a decision:** Klyro drops an unfinished answer, one that used a tool, and one that names no offered option. Check that your account can use the model.
 
