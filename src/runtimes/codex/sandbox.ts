@@ -1,9 +1,9 @@
-import { realpathSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
+import { isAbsolute, join, normalize } from "node:path";
 import type { Runner } from "../../exec.js";
 import { type Env, type KlyroPaths, resolvePaths } from "../../paths.js";
+import { bothNames, credentialFiles, PATTERN_CHARACTERS } from "../../sessions/credential-files.js";
 import { CREDENTIAL_PATHS, klyroSecretPaths } from "../../sessions/protected-paths.js";
 import type { SandboxSupport } from "../../sessions/sandbox.js";
 import { ISOLATED, REFUSED_WRITES } from "./isolation-check.js";
@@ -12,27 +12,14 @@ import { ISOLATED, REFUSED_WRITES } from "./isolation-check.js";
 const homeOf = (env: Env) => env.HOME ?? homedir();
 
 function supported(path: string) {
-  if (!isAbsolute(path) || path === "/" || normalize(path) !== path || /[\x00-\x1f*?\[\]]/.test(path))
+  if (!isAbsolute(path) || path === "/" || normalize(path) !== path || PATTERN_CHARACTERS.test(path))
     throw new Error("Unsupported Codex policy path");
   return path;
 }
 
-// Keep both spellings of a protected path, including a symlinked parent
-// whose protected child does not exist yet.
-function aliases(path: string) {
-  let parent = path;
-  for (;;) {
-    try { return new Set([path, join(realpathSync(parent), relative(parent, path))]); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === "/") throw error;
-      parent = dirname(parent);
-    }
-  }
-}
-
 /** A read-only permission profile that denies `paths`, each by its configured and its resolved name. */
 export function readOnlyProfile(paths: readonly string[]): Readonly<Record<string, "deny">> {
-  return Object.fromEntries(paths.flatMap((path) => [...aliases(supported(path))]).map((path) => [path, "deny"]));
+  return Object.fromEntries(paths.flatMap((path) => bothNames(supported(path))).map((path) => [path, "deny"]));
 }
 
 /** The options that run Codex under `filesystem`, with command network access off. */
@@ -44,21 +31,18 @@ export function profileArgs(filesystem: ReturnType<typeof readOnlyProfile>): str
 
 /** The one-shot ask's profile: the credentials and Klyro's own secrets are denied, everything else is read-only. */
 export function askProfile(env: Env, { configDir, stateDir }: KlyroPaths = resolvePaths(env, homeOf(env))) {
+  const problem = codexHomeProblem(env);
+  if (problem !== undefined) throw new Error(problem);
   // Each credential path is `~/` and a path.
-  return readOnlyProfile([...CREDENTIAL_PATHS.map((path) => join(homeOf(env), path.slice(2))), ...klyroSecretPaths(stateDir, configDir).map((secret) => secret.path)]);
+  return readOnlyProfile([...CREDENTIAL_PATHS.map((path) => join(homeOf(env), path.slice(2))), ...credentialFiles(stateDir, env), ...klyroSecretPaths(stateDir, configDir).map((secret) => secret.path)]);
 }
 
-/**
- * Whether CODEX_HOME names another folder than `~/.codex`, by their real
- * paths. The deny rules cannot follow it: scheduled jobs and sessions run
- * without `CODEX_*`, and so does the `klyro check report` a session starts.
- */
-export async function codexHomeElsewhere(env: Env): Promise<boolean> {
+/** What is wrong with `CODEX_HOME`, when no deny rule can name the sign-in file in it. */
+export function codexHomeProblem(env: Env): string | undefined {
   const folder = env.CODEX_HOME;
-  if (folder === undefined || folder === "") return false;
-  if (!isAbsolute(folder)) return true;
-  const real = (path: string) => realpath(path).catch(() => normalize(path).replace(/\/$/, ""));
-  return (await real(folder)) !== (await real(join(homeOf(env), ".codex")));
+  if (folder === undefined || folder === "") return undefined;
+  if (!isAbsolute(folder)) return "CODEX_HOME is a relative path";
+  return PATTERN_CHARACTERS.test(folder) ? "CODEX_HOME holds a character that deny rules read as a pattern" : undefined;
 }
 
 /** Whether this Codex enforces such a profile: it must read an ordinary file, and refuse a protected read and every write, in a disposable folder. */

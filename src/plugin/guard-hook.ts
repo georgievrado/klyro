@@ -3,6 +3,7 @@ import { appendBudget } from "../github/budget.js";
 import { configFileIn, type Env } from "../paths.js";
 import { insideRoot, proveInWorktree, type ProveInWorktree } from "../quality/journal.js";
 import { CLAUDE_CODE_HOOKS } from "../runtimes/claude-code/hooks.js";
+import { credentialFiles } from "../sessions/credential-files.js";
 import type { Realpath } from "./helper-guard.js";
 import { type GuardContext, ghCallCounts, ghReadCount, guardBash, guardFile } from "./hooks.js";
 
@@ -52,7 +53,7 @@ export async function runGuardHook(
   if (hook === "guard-helper") return helperReply(env, stdin, stateDir, configDir, realpath);
   const event = CLAUDE_CODE_HOOKS.event(hook, stdin);
   if (event?.kind !== "tool-call") return "";
-  const context = guardContext(env, event.cwd, stateDir, configDir);
+  const context = guardContext(env, event.cwd, stateDir, configDir, recordedFiles(stateDir));
   let reason: string | undefined;
   if (event.tool === "shell") {
     const { command } = event;
@@ -86,7 +87,7 @@ async function helperReply(env: Env, stdin: string, stateDir: string, configDir:
   try {
     const event = CLAUDE_CODE_HOOKS.event(hook, stdin);
     const { helperReadReason } = await import("./helper-guard.js");
-    reason = await helperReadReason(event, guardContext(env, env.KLYRO_ROOT, stateDir, configDir), realpath);
+    reason = await helperReadReason(event, guardContext(env, env.KLYRO_ROOT, stateDir, configDir, credentialFiles(stateDir)), realpath);
   } catch (error) {
     reason = `this read could not be checked (${error instanceof Error ? error.message : String(error)}), so it is refused.`;
   }
@@ -180,13 +181,23 @@ export function proveLockReason(
   }
 }
 
+/** The recorded credential files; none when the record cannot be read, so the guard's other rules still run. */
+function recordedFiles(stateDir: string): readonly string[] {
+  try {
+    return credentialFiles(stateDir);
+  } catch {
+    return [];
+  }
+}
+
 /** Paths the guard resolves against: the session's folder (KLYRO_ROOT), its current folder, home, state and config. */
-function guardContext(env: Env, cwd: string | undefined, stateDir: string, configDir: string): GuardContext {
+function guardContext(env: Env, cwd: string | undefined, stateDir: string, configDir: string, files: readonly string[]): GuardContext {
   const root = env.KLYRO_ROOT;
   return {
     ...(env.HOME !== undefined ? { home: env.HOME } : {}),
     stateDir,
     configDir,
+    credentialFiles: files,
     ...(root !== undefined && root !== "" ? { root } : {}),
     ...(cwd !== undefined ? { cwd } : {}),
   };

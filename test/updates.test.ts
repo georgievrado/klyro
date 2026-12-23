@@ -314,6 +314,7 @@ describe("helpers", () => {
       "--setenv=PATH=/usr/bin",
       "--setenv=HOME=/h",
       "--setenv=KLYRO_STATE_DIR=/s",
+      "--setenv=CODEX_HOME=/c",
       "--",
       "/n",
       "bin.js",

@@ -5,10 +5,11 @@ import { z } from "zod";
 import type { Runner } from "../../exec.js";
 import type { Env, KlyroPaths } from "../../paths.js";
 import { DEFAULT_SCREEN_READER } from "../default-screen.js";
+import { unrecordedCredentialFiles } from "../../sessions/credential-files.js";
 import type { AgentRuntime, AskInput, AskIsolation, AskResult, RuntimeCapability } from "../types.js";
 import { codexProbe } from "./cli.js";
 import { CODEX_CREDENTIAL_PATHS } from "./credentials.js";
-import { askProfile, codexHomeElsewhere, probeSandbox, profileArgs } from "./sandbox.js";
+import { askProfile, codexHomeProblem, probeSandbox, profileArgs } from "./sandbox.js";
 
 export const CODEX_CATALOG = { models: [], acceptsOtherModels: true, effortLevels: [] };
 /** None: Codex answers one-shot prompts only, so no session role runs on it. */
@@ -64,15 +65,16 @@ export function codexRuntime(id: string, { command }: CodexSettings): CodexRunti
   };
 }
 
-/** The isolation check, and a warning when Codex's sign-in is where no deny rule covers it. */
+/** The isolation check, and whether Klyro's deny rules cover the sign-in file in the folder `CODEX_HOME` names. */
 async function codexIsolation(command: string, run: Runner, env: Env, paths: KlyroPaths): Promise<AskIsolation> {
+  const problem = codexHomeProblem(env);
+  if (problem !== undefined) {
+    return { status: "fail", detail: `${problem}, so Klyro cannot deny its sessions the Codex sign-in file there. Set it to a plain absolute path, or unset it, then run \`klyro install\`` };
+  }
   const { ok, detail } = await probeSandbox(command, run, env, paths);
   if (!ok) return { status: "fail", detail };
-  if (!(await codexHomeElsewhere(env))) return { status: "ok", detail };
-  return {
-    status: "warn",
-    detail: `${detail}, but CODEX_HOME names another folder than ~/.codex: Klyro denies its sessions the Codex sign-in file only in ~/.codex, and its scheduled jobs look for it there. Unset CODEX_HOME and sign in again`,
-  };
+  if (unrecordedCredentialFiles(paths.stateDir, env).length === 0) return { status: "ok", detail };
+  return { status: "warn", detail: `${detail}, but Klyro does not know the folder CODEX_HOME names yet. Run \`klyro install\` in this shell, so its jobs get the variable and its sessions are denied the Codex sign-in file there` };
 }
 
 /**

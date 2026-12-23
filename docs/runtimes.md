@@ -55,7 +55,7 @@ The compiler reports a kind missing from these maps:
 
 - `RUNTIMES` and `INHERITED_ENV_BY_KIND` in `src/runtimes/index.ts`: the kind's constructor, and the variable-name prefixes a session must not inherit.
 - `RUNTIME_CATALOGS` and `RUNTIME_CAPABILITY_SETS` in `src/runtimes/catalog.ts`: its models and effort levels, and its capabilities.
-- `CREDENTIALS_BY_KIND` in `src/runtimes/credentials.ts`: its credential files.
+- `CREDENTIALS_BY_KIND` and `ENV_CREDENTIALS_BY_KIND` in `src/runtimes/credentials.ts`: its credential files under the home folder, and those in a folder that a variable names, such as `$CODEX_HOME/auth.json`.
 
 Change these by hand too:
 
@@ -63,7 +63,7 @@ Change these by hand too:
 - `KnownRuntime` in `src/runtimes/index.ts`: add the kind's runtime type to the union.
 - `runtimeEntry`, `RuntimeEntry` and `runtimeEntries` in `src/config.ts`: the kind's settings in the config file, their resolved type and their defaults.
 - `CREDENTIAL_SEGMENT` in `src/plugin/hooks.ts`: the guard's own credential pattern. Add the kind's credential files.
-- `PASSED_ENV` in `src/platform/index.ts`: only for a CLI whose config folder a variable names, as `CLAUDE_CONFIG_DIR` does for Claude Code. Codex's `CODEX_HOME` is left out on purpose: the deny rules cover its sign-in file only in `~/.codex`.
+- `PASSED_ENV` in `src/platform/index.ts`: only for a CLI whose config folder a variable names, as `CLAUDE_CONFIG_DIR` does for Claude Code and `CODEX_HOME` for Codex. Add the variable to `PASSED_ON` in `src/install.ts` too, so the scheduled jobs get it, and name the credential files in that folder in `ENV_CREDENTIALS_BY_KIND`.
 - The `runtimes` help in `src/web/shared-settings-help.ts`: it names the kinds and their settings.
 
 No compile error catches a missing entry in `CREDENTIAL_SEGMENT`. Check it yourself and name it in the PR.

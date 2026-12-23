@@ -1,9 +1,10 @@
-import { lstat, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { expect, it, vi } from "vitest";
 import type { Runner } from "../src/exec.js";
 import { resolvePaths } from "../src/paths.js";
-import { codexHomeElsewhere, probeSandbox } from "../src/runtimes/codex/sandbox.js";
+import { askProfile, codexHomeProblem, probeSandbox } from "../src/runtimes/codex/sandbox.js";
+import { recordCredentialFiles } from "../src/sessions/credential-files.js";
 import { tempDir } from "./helpers.js";
 
 const isolated = { code: 0, stdout: "KLYRO_READ_ONLY_OK", stderr: "" };
@@ -66,13 +67,29 @@ it("rejects a run that changed the ordinary file", async () => {
   })).toBe(false);
 });
 
-it("knows a CODEX_HOME that is not ~/.codex, by the real folder", async () => {
-  const home = await tempDir();
-  const own = join(home, ".codex");
-  await mkdir(own);
-  await mkdir(join(home, "other"));
-  await symlink(own, join(home, "link"), "dir");
-  const elsewhere = (folder: string | undefined) => codexHomeElsewhere({ HOME: home, CODEX_HOME: folder });
-  for (const same of [undefined, "", own, `${own}/`, join(home, "link")]) expect(await elsewhere(same), String(same)).toBe(false);
-  for (const other of [join(home, "other"), join(home, "missing"), ".codex"]) expect(await elsewhere(other), other).toBe(true);
+it.each(["codex", "./codex", "/klyro-test/[a]", "/klyro-test/*"])("runs nothing with CODEX_HOME %s, which no deny rule can name", async (folder) => {
+  expect(codexHomeProblem({ CODEX_HOME: folder })).toMatch(/^CODEX_HOME /);
+  expect(() => askProfile({ HOME: "/klyro-test/home", CODEX_HOME: folder })).toThrow(/^CODEX_HOME /);
+  const run = vi.fn<Runner>();
+  expect((await probeSandbox("codex", run, { CODEX_HOME: folder }, resolvePaths({}))).ok).toBe(false);
+  expect(run).not.toHaveBeenCalled();
+});
+
+it("denies the ask the sign-in file its own CODEX_HOME names, and each one recorded before", async () => {
+  const base = await tempDir();
+  const stateDir = join(base, "state");
+  const real = join(base, "real");
+  await mkdir(real);
+  await symlink(real, join(base, "link"), "dir");
+  await recordCredentialFiles(stateDir, { CODEX_HOME: "/klyro-test/before" });
+  const env = { HOME: join(base, "home"), KLYRO_STATE_DIR: stateDir };
+  for (const folder of [undefined, ""]) {
+    expect(codexHomeProblem({ CODEX_HOME: folder })).toBeUndefined();
+    expect(Object.keys(askProfile({ ...env, CODEX_HOME: folder })).filter((path) => path.endsWith("auth.json") && !path.includes("/home/"))).toEqual(["/klyro-test/before/auth.json"]);
+  }
+  expect(askProfile({ ...env, CODEX_HOME: join(base, "link") })).toMatchObject({
+    [join(base, "link", "auth.json")]: "deny",
+    [join(await realpath(real), "auth.json")]: "deny",
+    "/klyro-test/before/auth.json": "deny",
+  });
 });

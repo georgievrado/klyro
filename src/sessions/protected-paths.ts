@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { Refusal } from "../refusal.js";
 import { RUNTIME_CREDENTIAL_PATHS } from "../runtimes/credentials.js";
 import { safeText } from "../text.js";
+import { credentialFiles } from "./credential-files.js";
 import { codeOf, nodeSafeFileSystem, readVerified, type SafeFileHandle, type SafeFileSystem } from "./safe-read.js";
 
 /**
@@ -88,6 +89,8 @@ export interface ProtectedPathsInput {
   readonly configDir: string;
   /** The home folder the deny rules' `~/` means. */
   readonly home: string;
+  /** The credential files a variable named (src/sessions/credential-files.ts), each by its given and its real path. */
+  readonly credentialFiles?: readonly string[];
   /** `stateDir` and `configDir` mapped to their real paths, where a symlink makes them differ. */
   readonly realPaths?: Readonly<Record<string, string>>;
   /** Resolves a path's symlinks; `node:fs/promises` by default. A path that does not resolve is left out. */
@@ -121,7 +124,7 @@ export async function protectedReadPaths(input: ProtectedPathsInput): Promise<st
       if (resolved !== undefined) credentials.push(trimEnd(resolved));
     }
   }
-  return unique([...credentials, ...klyroSecretPaths(input.stateDir, input.configDir, input.realPaths).map((s) => s.path)]);
+  return unique([...credentials, ...(input.credentialFiles ?? []), ...klyroSecretPaths(input.stateDir, input.configDir, input.realPaths).map((s) => s.path)]);
 }
 
 /**
@@ -150,8 +153,9 @@ export const nodeCheckFileSystem: CheckFileSystem = nodeSafeFileSystem;
 
 /**
  * The read-protected list for a command that runs outside the sandbox:
- * Klyro's state and config folders by both names, and the home folder the
- * deny rules' `~/` means (`os.homedir()` unless given).
+ * Klyro's state and config folders by both names, the home folder the
+ * deny rules' `~/` means (`os.homedir()` unless given), and the recorded
+ * credential files, never one the caller's environment names.
  */
 export async function protectedReadPathsFor(input: { readonly stateDir: string; readonly configDir: string; readonly home?: string }): Promise<string[]> {
   const realOf = async (path: string) => realpath(path).catch(() => path);
@@ -160,6 +164,7 @@ export async function protectedReadPathsFor(input: { readonly stateDir: string; 
     stateDir,
     configDir,
     home: input.home ?? homedir(),
+    credentialFiles: credentialFiles(stateDir),
     realPaths: { [stateDir]: await realOf(stateDir), [configDir]: await realOf(configDir) },
   });
 }

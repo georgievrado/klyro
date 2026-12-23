@@ -95,10 +95,6 @@ A role can run on its own runtime: set `sessions.<role>.runtime`. Today every ro
 
 [SPEC.md "Providers"](SPEC.md#providers) describes what each provider does and where it is chosen.
 
-### Codex CLI preview
-
-Codex CLI can give the second opinion on a decision, the blind pick. [The Codex page](docs/runtimes/codex.md) says how to set it up, what Codex receives and how to go back.
-
 ## Features
 
 - **Briefs that are checked before work starts.** A ticket moves to ready only after a read-only helper checks the brief's claims about the code and a second one reviews it. A worker refuses a brief that changed after that review.

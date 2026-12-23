@@ -99,7 +99,7 @@ describe("claude-code ask", () => {
 });
 
 describe("INHERITED_ENV_PREFIXES", () => {
-  it("collects prefixes from both runtime kinds", () => {
+  it("collects every runtime kind's prefixes", () => {
     expect(INHERITED_ENV_PREFIXES).toEqual(["CLAUDE", "CODEX_"]);
   });
 });
