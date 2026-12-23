@@ -3,10 +3,9 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseConfig } from "../src/config.js";
 import { codexProbe, MIN_CODEX_VERSION } from "../src/runtimes/codex/cli.js";
-import { resolvePaths } from "../src/paths.js";
 import { probeSandbox, profileArgs, readOnlyProfile } from "../src/runtimes/codex/sandbox.js";
 import { resolveRuntime } from "../src/runtimes/index.js";
-import { tempDir } from "./helpers.js";
+import { tempDir, tempPaths } from "./helpers.js";
 
 it("keeps Claude as the default and rejects unknown runtime values", () => {
   expect(parseConfig({}).defaultRuntime).toBe("claude-code");
@@ -69,7 +68,7 @@ it("uses a separate read-only one-shot process and rejects any tool activity", a
     if (variant === "missing") events.splice(1, 1);
     if (variant === "multiple") events.push({ type: "turn.completed" });
     return { code: 0, stdout: events.map(e => JSON.stringify(e)).join("\n"), stderr: "" };
-  }, { prompt: "question", model: null, env: { KLYRO_STATE_DIR: "/custom-klyro-state" }, timeoutMs: 2000 });
+  }, { prompt: "question", model: null, env: { HOME: "/klyro-test/home", KLYRO_STATE_DIR: "/custom-klyro-state" }, timeoutMs: 2000 });
   expect(await ask(false)).toEqual({ ok: true, reply: "answer" });
   expect(await ask(true)).toMatchObject({ ok: false });
   for (const variant of ["missing", "multiple", "empty", "invalid"]) expect(await ask(false, variant)).toMatchObject({ ok: false });
@@ -83,7 +82,7 @@ describe("the one-shot answer", () => {
   const ask = (events: readonly object[], result: { code?: number; stderr?: string } = {}) => {
     const runtime = resolveRuntime(parseConfig({ runtimes: { cx: { kind: "codex" } } }), "cx");
     const stdout = events.map((event) => JSON.stringify(event) + "\n").join("");
-    return runtime.ask(async () => ({ code: 0, stderr: "", ...result, stdout }), { prompt: "question", model: null, env: {}, timeoutMs: 2000 });
+    return runtime.ask(async () => ({ code: 0, stderr: "", ...result, stdout }), { prompt: "question", model: null, env: { HOME: "/klyro-test/home" }, timeoutMs: 2000 });
   };
   const refused = { ok: false, error: "Incomplete Codex reply or unexpected tool activity" };
 
@@ -150,7 +149,7 @@ it("never marks the native probe ready for a fake success marker without file ev
     await writeFile(join(options!.cwd!, "output"), "written");
     return { code: 0, stdout: "KLYRO_READ_ONLY_OK", stderr: "" };
   };
-  expect((await probeSandbox("codex", claims, {}, resolvePaths({}))).ok).toBe(false);
+  expect((await probeSandbox("codex", claims, {}, await tempPaths())).ok).toBe(false);
 });
 
 it("reports parsed readiness without returning account details or inferring sign-in from exit alone", async () => {

@@ -5,7 +5,7 @@ import type { Runner } from "../src/exec.js";
 import { resolvePaths } from "../src/paths.js";
 import { askProfile, codexHomeProblem, probeSandbox } from "../src/runtimes/codex/sandbox.js";
 import { recordCredentialFiles } from "../src/sessions/credential-files.js";
-import { tempDir } from "./helpers.js";
+import { tempDir, tempPaths } from "./helpers.js";
 
 const isolated = { code: 0, stdout: "KLYRO_READ_ONLY_OK", stderr: "" };
 
@@ -15,7 +15,7 @@ async function probe(run: Runner) {
   const status = await probeSandbox("codex", async (command, args, options) => {
     root = dirname(options!.cwd!);
     return run(command, args, options);
-  }, { PATH: "/klyro-test/bin" }, resolvePaths({}));
+  }, { PATH: "/klyro-test/bin" }, await tempPaths());
   await expect(lstat(root)).rejects.toMatchObject({ code: "ENOENT" });
   return status.ok;
 }
@@ -71,7 +71,7 @@ it.each(["codex", "./codex", "/klyro-test/[a]", "/klyro-test/*"])("runs nothing 
   expect(codexHomeProblem({ CODEX_HOME: folder })).toMatch(/^CODEX_HOME /);
   expect(() => askProfile({ HOME: "/klyro-test/home", CODEX_HOME: folder })).toThrow(/^CODEX_HOME /);
   const run = vi.fn<Runner>();
-  expect((await probeSandbox("codex", run, { CODEX_HOME: folder }, resolvePaths({}))).ok).toBe(false);
+  expect((await probeSandbox("codex", run, { CODEX_HOME: folder }, await tempPaths())).ok).toBe(false);
   expect(run).not.toHaveBeenCalled();
 });
 

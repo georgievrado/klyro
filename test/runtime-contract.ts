@@ -443,6 +443,7 @@ export const RUNTIME_CASES: readonly RuntimeCase[] = [
     async run({ runtime }) {
       const { askIsolation } = runtime;
       if (askIsolation === undefined) return;
+      // `isolate` gave this case a fresh folder as its home.
       const paths = resolvePaths({ HOME: homedir() });
       const failing: Runner = async () => ({ code: 1, stdout: "", stderr: "" });
       const throwing: Runner = async () => {
