@@ -1,5 +1,6 @@
 import { chmod, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { inspect } from "node:util";
 import { tempDir } from "./helpers.js";
 import { linearKey, loadLinear } from "../src/linear/config.js";
 import { describe, expect, it } from "vitest";
@@ -10,6 +11,7 @@ import { LinearAttachments, linearQuery } from "../src/linear/attachments.js";
 import { linearRef } from "../src/linear/refs.js";
 import { GitHubCodeHost, type GitHubClient } from "../src/github/codehost.js";
 
+const FAKE_KEY = "lin_api_not-a-real-key";
 const mapping = { workspace: "example", prefix: "APP", team: "11111111-1111-4111-8111-111111111111", repo: "owner/app" };
 const ticket = linearRef(mapping, "APP-42");
 const identity = { identifier: "APP-42", team: { id: mapping.team } };
@@ -55,6 +57,8 @@ function world(pulls: Record<number, Record<string, unknown>> = { 81: {} }, opti
     if (query.includes("rateLimit")) return { viewer: { login: "Owner" }, rateLimit: { remaining: 5000, limit: 5000, resetAt: "" } };
     expect(variables).toMatchObject({ owner: "owner", repo: "app" });
     const number = Number(variables.number);
+    if (pulls[number]?.thrown !== undefined) throw pulls[number].thrown;
+    if (pulls[number]?.missing === true) return { repository: { pullRequest: null } };
     const own = { number, url: pull(number), title: "Add y", body: "Adds y.\n\nFixes APP-42\n", isCrossRepository: false, ...listed, ...details, ...pulls[number] };
     return { repository: { pullRequest: own } };
   };
@@ -62,6 +66,8 @@ function world(pulls: Record<number, Record<string, unknown>> = { 81: {} }, opti
   const host = new GitHubCodeHost({ graphql } as unknown as GitHubClient, new LinearAttachments(mapping, "fixture", api.request));
   return { host, github, linear: api.queries, closing: () => host.changesClosing(ticket, { checksApp: 7 }) };
 }
+/** GitHub's answer when it cannot give a pull request. */
+const gone = (type: string, ...path: string[]) => ({ thrown: Object.assign(new Error("Could not resolve"), { errors: [{ type, path }] }) });
 const numbers = (changes: ReadonlyArray<{ ref: { key: string } }>) => changes.map(c => c.ref.key);
 
 describe("a Linear ticket's pull requests", () => {
@@ -92,7 +98,7 @@ describe("a Linear ticket's pull requests", () => {
     expect(found.map(p => [p.ref.key, p.state])).toEqual([["owner/app#81", "open"], ["owner/app#80", "closed"]]);
   });
 
-  it("refuses an ambiguous open or merged one of the owner's, with the pull request, the reason and what to do", async () => {
+  it("refuses an ambiguous open one of the owner's, with the pull request, the reason and what to do", async () => {
     const other = { ...identity, identifier: "APP-43" };
     const cases: Array<[Record<string, unknown>, unknown[] | undefined, string]> = [
       [{ closingIssuesReferences: { totalCount: 1 } }, undefined, "also a GitHub issue"],
@@ -102,13 +108,22 @@ describe("a Linear ticket's pull requests", () => {
       [{}, [other], "Linear does not link it to APP-42 alone"],
       [{ repository: { nameWithOwner: "owner/other", defaultBranchRef: null } }, undefined, "check providers.linear.repo"],
     ];
-    for (const state of ["OPEN", "MERGED"]) {
-      for (const [overrides, issues, reason] of cases) {
-        const error = await world({ 81: { ...overrides, state } }, issues === undefined ? {} : { issues: { 81: issues } }).closing().then(() => undefined, (e: unknown) => e);
-        expect(error, reason).toBeInstanceOf(ChangeRefusedError);
-        expect((error as Error).message).toContain(reason);
-        expect((error as Error).message).toMatch(/^owner\/\w+#81 /);
-      }
+    for (const [overrides, issues, reason] of cases) {
+      const only = issues === undefined ? {} : { issues: { 81: issues } };
+      const error = await world({ 81: overrides }, only).closing().then(() => undefined, (e: unknown) => e);
+      expect(error, reason).toBeInstanceOf(ChangeRefusedError);
+      expect((error as Error).message).toContain(reason);
+      expect((error as Error).message).toMatch(/^owner\/\w+#81 /);
+      // Once merged it counts for each ticket it closes and blocks nothing, but one from another repo is left out.
+      const merged = await world({ 80: { ...overrides, state: "MERGED" }, 81: {} }, { issues: { 80: issues ?? [identity] } }).closing();
+      expect(merged.map(p => [p.ref.key, p.state]), reason).toEqual([["owner/app#81", "open"], ...(overrides.repository === undefined ? [["owner/app#80", "merged"]] : [])]);
+    }
+  });
+
+  it("skips a pull request GitHub says does not exist, and no other failure", async () => {
+    for (const missing of [gone("NOT_FOUND", "repository", "pullRequest"), { missing: true }]) expect(numbers(await world({ 80: missing, 81: {} }).closing())).toEqual(["owner/app#81"]);
+    for (const failure of [gone("NOT_FOUND", "repository"), gone("FORBIDDEN", "repository", "pullRequest"), { thrown: new Error("Could not resolve") }]) {
+      await expect(world({ 80: failure, 81: {} }).closing()).rejects.toThrow("Could not resolve");
     }
   });
 
@@ -170,6 +185,15 @@ describe("linearQuery", () => {
   it("keeps the status of any other failure", async () => {
     await expect(ask(() => new Response("no", { status: 401 }))).rejects.toThrow(/^Linear HTTP 401$/);
   });
+
+  it("never lets a failed request's error carry the key", async () => {
+    // The real fetch refuses this header before it sends anything, and quotes it.
+    const error = await linearQuery(`${FAKE_KEY}\nsecond`, "query {}", {}, z.object({})).then(() => undefined, (e: unknown) => e);
+    expect((error as Error).message).toBe("Could not reach Linear");
+    expect(inspect(error, { depth: 5, showHidden: true })).not.toContain(FAKE_KEY);
+    await expect(ask(() => { throw new TypeError("fetch failed", { cause: { code: "ENOTFOUND" } }); })).rejects.toThrow(/^Could not reach Linear \(ENOTFOUND\)$/);
+    await expect(ask(() => { throw new DOMException("late", "TimeoutError"); })).rejects.toThrow("did not answer in 20 seconds");
+  });
 });
 
 it("reads provider settings and refuses shared or symlinked API keys", async () => {
@@ -182,6 +206,12 @@ it("reads provider settings and refuses shared or symlinked API keys", async () 
   expect(linearKey(dir)).toBeUndefined();
   await writeFile(key, "fixture", { mode: 0o600 });
   expect(linearKey(dir)).toBe("fixture");
+  await writeFile(key, `${FAKE_KEY}\r\n`);
+  expect(linearKey(dir)).toBe(FAKE_KEY);
+  for (const bad of [`${FAKE_KEY}\nsecond`, `${FAKE_KEY}\n\n`, `${FAKE_KEY}\u0000`, `${FAKE_KEY}\u00e9`, `\ufeff${FAKE_KEY}`]) {
+    await writeFile(key, bad);
+    expect(() => linearKey(dir)).toThrow(`${key} must hold only the Linear API key, on one line of plain characters. Write the key to it again`);
+  }
   await chmod(key, 0o640);
   expect(() => linearKey(dir)).toThrow("owner-only");
   await chmod(key, 0o600);

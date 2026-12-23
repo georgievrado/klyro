@@ -4,7 +4,8 @@
  * attachment is a closing link or only a mention, so Klyro reads the pull
  * request's own title and body. It reads only the documented form, a closing
  * word followed by an issue or a list of issues: a reference it does not
- * recognise closes nothing.
+ * recognise closes nothing. "Linear issue APP-42" is read as a mention. Like
+ * GitHub, it does not read negation: "does not fix APP-42" closes APP-42.
  */
 import { visibleLines } from "../github/closing.js";
 import type { TicketRef } from "../refs.js";
@@ -15,7 +16,21 @@ const KEYWORD = /(?<![\p{L}\p{N}_-])(?:close[sd]?|closing|fix(?:e[sd]|ing)?|reso
 /** One issue: its id or its linear.app link, bare or as a Markdown link. The whole number is read, so APP-42 is never APP-4. */
 const ISSUE = /\[?(?:https:\/\/linear\.app\/([a-z0-9-]+)\/issue\/)?([A-Z][A-Z0-9]{0,19}-[1-9]\d{0,15})(?![\p{L}\p{N}_-])(?:\/[\w-]*)?(?:\]\([^\s()]*\))?/iuy;
 /** What stands between two issues of one list. */
-const SEPARATOR = /[ \t]*(?:,[ \t]*(?:and[ \t]+)?|[ \t]and[ \t]+)/iy;
+const SEPARATOR = /[ \t]*(?:[,&][ \t]*(?:and[ \t]+)?|[ \t]and[ \t]+)/iy;
+/** An escaped backtick, a code span (as many backticks at its end as at its start) or a comment. */
+const HIDDEN = /\\[\\`]|(?<!`)(`+)(?!`)[^]*?(?<!`)\1(?!`)|<!--.*?(?:-->|$)/gm;
+/** A list item or a heading: like an empty line, it ends the paragraph before it, and no code span crosses it. */
+const NEW_BLOCK = /^$|^[ \t]*(?:[-*+]|\d{1,9}[.)]|#{1,6})[ \t]/;
+
+/** The paragraphs of `text` as Markdown shows them, without code and comments. */
+function paragraphs(text: string): string[] {
+  const found: string[][] = [[]];
+  for (const line of visibleLines(text, true)) {
+    if (NEW_BLOCK.test(line)) found.push([]);
+    found.at(-1)?.push(line);
+  }
+  return found.map((lines) => lines.join("\n").replace(HIDDEN, (hidden) => (hidden.startsWith("\\") ? hidden : hidden.startsWith("`") ? "`" : "\u0000")));
+}
 
 /**
  * Each issue of the ticket's own team, as `APP-42`, that a closing word in
@@ -26,18 +41,17 @@ export function linearClosings(text: string, ticket: TicketRef): string[] {
   const { workspace, id } = linearParts(ticket.key);
   const team = id.slice(0, id.lastIndexOf("-") + 1);
   const found = new Set<string>();
-  for (const shown of visibleLines(text)) {
-    const line = shown.replace(/`[^`]*`/g, "`").replace(/<!--.*?(?:-->|$)/g, "\u0000");
-    for (const keyword of line.matchAll(KEYWORD)) {
+  for (const shown of paragraphs(text)) {
+    for (const keyword of shown.matchAll(KEYWORD)) {
       let at = keyword.index + keyword[0].length;
       for (;;) {
         ISSUE.lastIndex = at;
-        const issue = ISSUE.exec(line);
+        const issue = ISSUE.exec(shown);
         if (issue === null) break;
         const named = (issue[2] ?? "").toUpperCase();
         if (named.startsWith(team) && (issue[1] === undefined || issue[1].toLowerCase() === workspace)) found.add(named);
         SEPARATOR.lastIndex = ISSUE.lastIndex;
-        if (SEPARATOR.exec(line) === null) break;
+        if (SEPARATOR.exec(shown) === null) break;
         at = SEPARATOR.lastIndex;
       }
     }

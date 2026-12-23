@@ -24,12 +24,19 @@ function rateLimited(status: number, body: unknown): boolean {
   return read.success && read.data.errors.some((e) => e.extensions.code === "RATELIMITED");
 }
 
+/** A failed request's error with a fixed text: fetch can quote a header, and so the key, in its own. */
+function unreachable(error: unknown): Error {
+  const { name, cause } = error as { name?: unknown; cause?: { code?: unknown } };
+  const code = typeof cause?.code === "string" && /^[A-Z][A-Z0-9_]*$/.test(cause.code) ? ` (${cause.code})` : "";
+  return new Error(name === "TimeoutError" ? "Linear did not answer in 20 seconds" : `Could not reach Linear${code}`);
+}
+
 export async function linearQuery<T>(key: string, query: string, variables: Record<string, unknown>, schema: z.ZodType<T>, request = fetch): Promise<T> {
   const response = await request("https://api.linear.app/graphql", {
     method: "POST", redirect: "error", signal: AbortSignal.timeout(20000),
     headers: { Authorization: key, "Content-Type": "application/json" },
     body: JSON.stringify({ query, variables }),
-  });
+  }).catch((error: unknown) => { throw unreachable(error); });
   const body: unknown = await response.json().catch((error: unknown) => { if (response.ok) throw error; });
   if (rateLimited(response.status, body)) {
     const seconds = Number(response.headers.get("retry-after") ?? "");

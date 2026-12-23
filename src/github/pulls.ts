@@ -272,33 +272,42 @@ export interface LinearLinks {
   onlyTicket(ticket: TicketRef, url: string): Promise<boolean>;
 }
 
+/** Whether GitHub says only that the pull request does not exist: it was deleted, or its author's account is gone. */
+function pullIsMissing(error: unknown): boolean {
+  const { errors } = error as { errors?: Array<{ type?: string; path?: unknown[] }> };
+  return Array.isArray(errors) && errors.length > 0 && errors.every((e) => e.type === "NOT_FOUND" && e.path?.join(".") === "repository.pullRequest");
+}
+
 /**
  * The owner's pull requests that close a Linear ticket, open ones first,
  * without their checks and reviews. Linear says which pull requests are
  * attached; the title and body say whether one closes the ticket. One by
  * another author, from a fork, or that only mentions the ticket is left out.
- * One closed without merging is listed but not checked further, so it never
- * blocks. An open or merged one that may close more than this ticket throws a
- * ChangeRefusedError.
+ * An open one that may close more than this ticket throws a ChangeRefusedError.
+ * A closed or merged one is not checked further, so an old one never blocks.
  */
 export async function fetchAssociatedChanges(client: GitHubClient, ticket: TicketRef, owner: string, links: LinearLinks): Promise<ListedChange[]> {
   const at = parseRepo(ticketRepo(ticket));
   const id = ticketShortId(ticket);
   const changes: ListedChange[] = [];
   for (const { number, url } of await links.attached(ticket)) {
-    const data = await client.graphql<unknown>(ASSOCIATED_PULL_QUERY, { ...at, number });
-    const read = z.object({ repository: z.object({ pullRequest: associatedPull }) }).safeParse(data);
+    const data = await client.graphql<unknown>(ASSOCIATED_PULL_QUERY, { ...at, number }).catch((error: unknown) => {
+      if (pullIsMissing(error)) return { repository: { pullRequest: null } };
+      throw error;
+    });
+    const read = z.object({ repository: z.object({ pullRequest: associatedPull.nullable() }) }).safeParse(data);
     if (!read.success) throw new Error(`GitHub did not give pull request ${ticketRepo(ticket)}#${number} in full; it is read again next time`);
     const pull = read.data.repository.pullRequest;
-    if (pull.isCrossRepository || pull.author?.login.toLowerCase() !== owner.toLowerCase()) continue;
+    if (pull === null || pull.isCrossRepository || pull.author?.login.toLowerCase() !== owner.toLowerCase()) continue;
     const closes = new Set([...linearClosings(pull.title, ticket), ...linearClosings(pull.body, ticket)]);
     if (!closes.has(id)) continue;
     const change = toListed(pull);
-    if (change.state !== "closed") {
+    const mapped = pull.number === number && pull.repository.nameWithOwner.toLowerCase() === ticketRepo(ticket).toLowerCase();
+    if (change.state !== "open") {
+      if (!mapped) continue;
+    } else {
       const refuse = (reason: string) => new ChangeRefusedError(change.ref, change.headSha, reason);
-      if (pull.number !== number || pull.repository.nameWithOwner.toLowerCase() !== ticketRepo(ticket).toLowerCase()) {
-        throw refuse(`is not in ${ticketRepo(ticket)}, the repo mapped for ${id}; check providers.linear.repo`);
-      }
+      if (!mapped) throw refuse(`is not in ${ticketRepo(ticket)}, the repo mapped for ${id}; check providers.linear.repo`);
       if (pull.closingIssuesReferences.totalCount > 0) throw refuse(`closes ${id} and also a GitHub issue; a PR closes only its own ticket, so take the GitHub closing line out of its body`);
       const other = [...closes].find((c) => c !== id);
       if (other !== undefined) throw refuse(`closes ${id} and also ${other}; a PR closes only its own ticket, so reword its title and body to close one`);

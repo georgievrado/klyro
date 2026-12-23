@@ -1991,7 +1991,14 @@ export class TrackRun {
       delete this.state.scenarioTold[pr.toLowerCase()];
     }
     this.finished.add(t);
-    this.emit(`merged:${pr.toLowerCase()}`, { type: "merged", ticket: t, pr, detail: `${pr} merged; ${t} is done` });
+    let key = `merged:${pr.toLowerCase()}`;
+    if (!marksFor(ticket.ref.provider).keepsLastStatus) {
+      // Such a ticket is read once more after it closed. When a crash lost the state that says its event was sent, the event log still has it.
+      if ((await this.deps.events.read(this.track)).some((e) => e.type === "merged" && e.ticket === t && e.pr === pr)) return;
+      // A pull request merged by hand can close several of them, and each gets its event.
+      key += `:${t.toLowerCase()}`;
+    }
+    this.emit(key, { type: "merged", ticket: t, pr, detail: `${pr} merged; ${t} is done` });
   }
 
   private workerSeen(t: string): void {

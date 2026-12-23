@@ -519,7 +519,7 @@ const PROVIDER_CHECKS: Readonly<Record<ProviderId | "linear", (deps: DoctorDeps)
     if (!mapping) return { status: "fail", detail: "Configure providers.linear" };
     let key;
     try { key = linearKey(deps.paths.configDir); }
-    catch { return { status: "fail", detail: "Use a regular linear.key file owned by you with mode 0600" }; }
+    catch { return { status: "fail", detail: "Use a regular linear.key file owned by you with mode 0600 that holds only the key, on one line" }; }
     if (!key) return { status: "fail", detail: "Create a nonempty owner-only linear.key file" };
     try {
       await linearQuery(key, "query KlyroLinearDoctor($id:String!) { viewer { organization { urlKey } } team(id:$id) { id key } }",

@@ -64,8 +64,17 @@ async function world() {
     clock,
     budgetGuardPercent: 0,
   } as unknown as ClerkDeps;
+  /** The clerk dies after it wrote its events and before it saved its state. */
+  const crash = async () => {
+    const append = events.append.bind(events);
+    const write = deps.state.write.bind(deps.state);
+    events.append = async (...args) => { const sent = await append(...args); deps.state.write = async () => { throw new Error("killed"); }; return sent; };
+    await expect(new Clerk(deps).run()).rejects.toThrow("killed");
+    events.append = append;
+    deps.state.write = write;
+  };
   const log = async () => (await events.read(parseTicketRef(TRACK))).filter((e) => e.type === "merged" || e.type === "merge-blocked");
-  return { ...{ board, log, dir }, world, run: () => new Clerk(deps).run(), state: () => deps.state.read() };
+  return { ...{ board, log, dir, crash }, world, run: () => new Clerk(deps).run(), state: () => deps.state.read() };
 }
 
 describe("a Linear ticket merged by hand", () => {
@@ -87,6 +96,32 @@ describe("a Linear ticket merged by hand", () => {
     await w.run();
     expect(await w.log()).toHaveLength(1);
     expect(w.world.reads).toBe(reads);
+  });
+
+  it("gets its event once when the clerk dies before it saves its state", async () => {
+    const w = await world();
+    w.board.set(TICKET, "review");
+    w.world.pulls = [pullOf("open")];
+    await w.run();
+    w.world.pulls = [pullOf("merged")];
+    await w.crash();
+    expect(await w.log()).toHaveLength(1);
+    await w.run();
+    await w.run();
+    expect(await w.log()).toHaveLength(1);
+    expect((await w.state()).tickets[TICKET.toLowerCase()]).toMatchObject({ status: "done", closed: true });
+  });
+
+  it("gets its own event when one pull request closed two tickets", async () => {
+    const w = await world();
+    const other = "linear:example:owner/app:APP-43";
+    for (const key of [TICKET, other]) w.board.set(key, "review");
+    await w.run();
+    for (const key of [TICKET, other]) w.board.set(key, "done");
+    w.world.pulls = [pullOf("merged")];
+    await w.run();
+    await w.run();
+    expect((await w.log()).map((e) => [e.type, e.ticket])).toEqual([["merged", TICKET], ["merged", other]]);
   });
 
   it("counts from any open status the clerk last read", async () => {

@@ -55,6 +55,9 @@ export function hasClosingLine(body: string, ticket: TicketRef): boolean {
   return false;
 }
 
+/** What stands before the text of a line in a list or a quote: the marks and the indent. */
+const NESTING = /^[ \t]*(?:(?:>|(?:[-*+]|\d{1,9}[.)])(?=[ \t]))[ \t]*)*/;
+
 /**
  * The lines of `body` GitHub shows as text: not in a code fence, an indented
  * code block or an HTML comment.
@@ -66,11 +69,18 @@ export function hasClosingLine(body: string, ticket: TicketRef): boolean {
  * telling them apart needs a whole Markdown parser, and accepting a line
  * GitHub ignores leaves a pull request linked to no ticket. So any open mark
  * hides the line, and the caller's refusal says so.
+ *
+ * An empty line stands where a blank line or a fence ends a paragraph. An
+ * indented line after a paragraph's text gives only its backticks, since a code
+ * span may end there. With `nested`, a fence inside a list or a quote hides
+ * its lines too.
  */
-export function* visibleLines(body: string): Generator<string> {
+export function* visibleLines(body: string, nested = false): Generator<string> {
   const fences = new Fences();
   let block = false;
   let inline = false;
+  let text = false;
+  let inner = false;
   const leavesOpen = (line: string) => line.lastIndexOf("<!--") > line.lastIndexOf("-->");
   for (const line of body.split(/\r\n|\r|\n/)) {
     if (!block && !fences.open && /^ {0,3}<!--/.test(line)) block = true;
@@ -81,8 +91,17 @@ export function* visibleLines(body: string): Generator<string> {
       }
       continue;
     }
-    if (fences.step(line)) continue;
-    if (!inline && /^ {0,3}\S/.test(line)) yield line;
+    if (!fences.open) inner = nested && !/^ {0,3}(?:`{3}|~{3})/.test(line);
+    // The end of a fence in a list has the item's indent, not its mark.
+    if (fences.step(inner ? line.replace(fences.open ? /^[ \t>]*/ : NESTING, "") : line) || line.trim() === "") {
+      text = false;
+      yield "";
+      continue;
+    }
+    if (/^ {0,3}\S/.test(line)) {
+      text = true;
+      if (!inline) yield line;
+    } else if (text && !inline) yield line.replace(/[^`]/g, " ");
     if (line.includes("<!--") || line.includes("-->")) inline = leavesOpen(line);
   }
 }
