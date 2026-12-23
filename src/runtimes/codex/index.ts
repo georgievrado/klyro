@@ -104,11 +104,18 @@ const NO_ENVIRONMENT = { CODEX_EXEC_SERVER_URL: "none" };
 
 /** One fresh Codex run with nothing to read or run and no saved session, in an empty folder, answering one prompt. */
 async function codexAsk(command: string, run: Runner, input: AskInput): Promise<AskResult> {
+  let profile: string[];
+  try {
+    profile = profileArgs(askProfile(input.env));
+  } catch (error) {
+    // Without the profile that denies the credentials, Codex is not started.
+    return { ok: false, error: `${command} was not started: ${error instanceof Error ? error.message : String(error)}`.slice(0, 500) };
+  }
   const cwd = await mkdtemp(join(tmpdir(), "klyro-codex-"));
   try {
     const args = [
       "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check", "--json",
-      ...profileArgs(askProfile(input.env)),
+      ...profile,
       ...OFF_FEATURES.flatMap((feature) => ["--disable", feature]),
       ...OFF_SETTINGS.flatMap((setting) => ["-c", setting]),
       ...(input.model ? ["--model", input.model] : []),
