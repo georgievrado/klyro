@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
 import { mappingSchema } from "../src/linear/config.js";
 import { linearRef } from "../src/linear/refs.js";
-import { commentId, LinearTracker, queries } from "../src/linear/tracker.js";
+import { operations } from "../src/linear/operations.js";
+import { commentId, LinearTracker } from "../src/linear/tracker.js";
 import { parseTicketRef, sameTicket, ticketShortId, type TicketRef } from "../src/refs.js";
 import { marksFor } from "../src/tracker/marks.js";
 import { trackerContract, type SeedTicket, type TrackerWorld } from "./tracker-contract.js";
@@ -62,18 +63,18 @@ async function world() {
     const ok = (data: unknown) => Response.json({ data });
     const row = issues.get(id)!;
     switch (query) {
-      case queries.viewer.query: return ok({ viewer: { id: owner } });
-      case queries.detail.query: return ok({ issue: row ?? null });
-      case queries.children.query: return ok({ issue: { children: page([...issues.values()].filter(i => i.parent?.identifier === id)) } });
-      case queries.labels.query: return ok({ team: { labels: page([named(marks.track)]) } });
-      case queries.states.query: return ok({ team: { states: { nodes: ["Backlog", "Todo", "In Progress", "In Review", "Done"].map(named) } } });
-      case queries.create.query: {
+      case operations.viewer.query: return ok({ viewer: { id: owner } });
+      case operations.detail.query: return ok({ issue: row ?? null });
+      case operations.children.query: return ok({ issue: { children: page([...issues.values()].filter(i => i.parent?.identifier === id)) } });
+      case operations.labels.query: return ok({ team: { labels: page([named(marks.track)]) } });
+      case operations.states.query: return ok({ team: { states: { nodes: ["Backlog", "Todo", "In Progress", "In Review", "Done"].map(named) } } });
+      case operations.createIssue.query: {
         const ref = seed("Zed/App#" + (issues.size + 1), { title: input.title, body: input.description });
         const created = issues.get(ticketShortId(ref))!;
         if (input.parentId) created.parent = { identifier: input.parentId };
         return ok({ issueCreate: { success: true, issue: created } });
       }
-      case queries.update.query:
+      case operations.updateIssue.query:
         if (input.stateId) row.state = named(input.stateId);
         if (input.parentId) row.parent = { identifier: input.parentId };
         if (input.addedLabelIds) row.labels.nodes.push(...input.addedLabelIds.map(named));
@@ -84,10 +85,10 @@ async function world() {
           row.history.nodes.unshift({ descriptionUpdatedBy: [{ id: owner }] });
         }
         return ok({ issueUpdate: { success: true, issue: row } });
-      case queries.open.query:
+      case operations.issuesSince.query:
         return ok({ issues: page([...issues.values()].filter(i => i.creator.id === filter.creator.id.eq && i.createdAt >= filter.createdAt.gte)) });
-      case queries.comment.query: return ok({ commentCreate: { success: true, comment: addComment(input.issueId, owner, input.body) } });
-      case queries.comments.query: return ok({ issue: { comments: page(comments.filter(c => c.issueId === id)) } });
+      case operations.createComment.query: return ok({ commentCreate: { success: true, comment: addComment(input.issueId, owner, input.body) } });
+      case operations.comments.query: return ok({ issue: { comments: page(comments.filter(c => c.issueId === id)) } });
       default: throw new Error("Unexpected operation");
     }
   };

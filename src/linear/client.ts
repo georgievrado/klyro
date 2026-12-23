@@ -2,9 +2,11 @@
 import { z } from "zod";
 import { RateLimitedError } from "../tracker/tracker.js";
 
-/** A GraphQL operation with the shape of its answer's data. */
-export interface LinearOperation<T> {
+/** A GraphQL operation that takes the variables `V`, with the shape of its answer's data. */
+export interface LinearOperation<T, V = Readonly<Record<string, unknown>>> {
   readonly query: string;
+  /** Never set: it only ties the operation to the type of its variables. */
+  readonly variables?: V;
   readonly schema: z.ZodType<T>;
 }
 
@@ -50,7 +52,7 @@ function unreachable(error: unknown): Error {
   return new Error(name === "TimeoutError" ? "Linear did not answer in 20 seconds" : `Could not reach Linear${code}`);
 }
 
-export async function linearQuery<T>(key: string, { query, schema }: LinearOperation<T>, variables: Record<string, unknown>, request = fetch): Promise<T> {
+export async function linearQuery<T, V>(key: string, { query, schema }: LinearOperation<T, V>, variables: V, request = fetch): Promise<T> {
   const response = await request("https://api.linear.app/graphql", {
     method: "POST", redirect: "error", signal: AbortSignal.timeout(20000),
     headers: { Authorization: key, "Content-Type": "application/json" },
