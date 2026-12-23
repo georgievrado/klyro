@@ -1,6 +1,5 @@
-import type { RefCodec, TicketRef } from "../refs.js";
 import { githubRefs, parseRepoName, TicketRefError } from "../github/refs.js";
-
+import type { RefCodec, TicketRef } from "../refs.js";
 
 // Persist the workspace and repository with the issue. Ref parsing is pure,
 // including in processes that have no Linear credentials or configuration.
@@ -26,17 +25,17 @@ export const linearRefs: RefCodec = {
     return `linear:${workspace}:${repo}:${id}`;
   },
   parseChange: noChange,
-  identity: key => key.toLowerCase(),
-  repo: key => linearParts(key).repo,
-  repoKey: key => linearParts(key).repo,
-  shortId: key => linearParts(key).id,
+  identity: (key) => key.toLowerCase(),
+  repo: (key) => linearParts(key).repo,
+  repoKey: (key) => linearParts(key).repo,
+  shortId: (key) => linearParts(key).id,
   compare: (a, b) => linearParts(a).number - linearParts(b).number || a.localeCompare(b),
   pathSegments(key) {
     const { repo, workspace, id } = linearParts(key);
     return [...repo.split("/"), workspace, id];
   },
   fromPathSegments(segments) {
-    if (segments.length !== 4 || segments.some(s => s.includes("/") || s.includes(":"))) return undefined;
+    if (segments.length !== 4 || segments.some((s) => s.includes("/") || s.includes(":"))) return undefined;
     const [owner, repo, workspace, id] = segments;
     try {
       const key = linearRefs.parseTicket(`linear:${workspace}:${owner}/${repo}:${id}`);
@@ -44,7 +43,7 @@ export const linearRefs: RefCodec = {
       return linearRefs.pathSegments(key).every((name, i) => name === segments[i]) ? key : undefined;
     } catch { return undefined; }
   },
-  closingLine: key => `Fixes ${linearParts(key).id}`,
+  closingLine: (key) => `Fixes ${linearParts(key).id}`,
   ticketUrl(key) {
     const { workspace, id } = linearParts(key);
     return `https://linear.app/${workspace}/issue/${id}`;

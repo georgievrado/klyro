@@ -1,22 +1,22 @@
-import { linearQuery, type LinearOperation, pageOf, readPages } from "./client.js";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { z } from "zod";
 import { ensurePrivateDir, isNotFound, writeFileAtomic } from "../fsutil.js";
-import { join } from "node:path";
-import { ticketShortId, ticketUrl, type TicketRef } from "../refs.js";
+import { type TicketRef, ticketShortId, ticketUrl } from "../refs.js";
+import { RESULT_MARKER } from "../tickets/brief.js";
 import type { Ticket, Track } from "../tickets/model.js";
 import { STATUSES, type TicketStatus } from "../tickets/status.js";
 import { marksFor } from "../tracker/marks.js";
-import { StatusConflictError, TicketNotFoundError, type Tracker, type SetStatusOptions } from "../tracker/tracker.js";
-import { createHash } from "node:crypto";
-import { RESULT_MARKER } from "../tickets/brief.js";
+import { type SetStatusOptions, StatusConflictError, TicketNotFoundError, type Tracker } from "../tracker/tracker.js";
+import { type LinearOperation, linearQuery, pageOf, readPages } from "./client.js";
 import type { LinearSetup, Mapping } from "./config.js";
 import { linearRef } from "./refs.js";
 
 const marks = marksFor("linear");
 /** The status each workflow state means. Klyro writes the ones src/tracker/marks.ts names; held is a label there, and Linear can also end an issue as Canceled or Duplicate. */
 const states: Record<string, TicketStatus> = {
-  ...Object.fromEntries(STATUSES.filter(status => status !== "held").map(status => [marks.status(status), status])),
+  ...Object.fromEntries(STATUSES.filter((status) => status !== "held").map((status) => [marks.status(status), status])),
   Canceled: "done", Duplicate: "done",
 };
 
@@ -40,51 +40,51 @@ const comment = user.extend({ url: z.url(), body: z.string(), createdAt: z.iso.d
 type Detail = z.infer<typeof detail>;
 const fields = "id identifier title updatedAt state { name } parent { identifier } team { id }";
 const page = "pageInfo { hasNextPage endCursor }";
-const details = fields + ' labels(first: 50) { nodes { id name } ' + page + ' } inverseRelations(first: 25) { nodes { type issue { identifier state { type } } } ' + page + ' }';
-const full = details + " description creator { id } documentContent { id updatedAt } history(first:50) { nodes { descriptionUpdatedBy { id } } " + page + " }";
+const details = `${fields} labels(first: 50) { nodes { id name } ${page} } inverseRelations(first: 25) { nodes { type issue { identifier state { type } } } ${page} }`;
+const full = `${details} description creator { id } documentContent { id updatedAt } history(first:50) { nodes { descriptionUpdatedBy { id } } ${page} }`;
 export const queries = {
   viewer: {
-    query: 'query Owner { viewer { id } }',
+    query: "query Owner { viewer { id } }",
     schema: z.object({ viewer: user }),
   },
   children: {
-    query: 'query Children($id:String!, $after:String) { issue(id:$id) { children(first:25, after:$after) { nodes { ' + details + ' subIssueSortOrder } ' + page + ' } } }',
+    query: `query Children($id:String!, $after:String) { issue(id:$id) { children(first:25, after:$after) { nodes { ${details} subIssueSortOrder } ${page} } } }`,
     schema: z.object({ issue: z.object({ children: pageOf(child.extend({ subIssueSortOrder: z.number() })) }) }),
   },
   labels: {
-    query: 'query Labels($id:String!) { team(id:$id) { labels(first:250) { nodes { id name } ' + page + ' } } }',
+    query: `query Labels($id:String!) { team(id:$id) { labels(first:250) { nodes { id name } ${page} } } }`,
     schema: z.object({ team: z.object({ labels: pageOf(named) }) }),
   },
   label: {
-    query: 'mutation Label($input:IssueLabelCreateInput!) { issueLabelCreate(input:$input) { success issueLabel { id } } }',
+    query: "mutation Label($input:IssueLabelCreateInput!) { issueLabelCreate(input:$input) { success issueLabel { id } } }",
     schema: z.object({ issueLabelCreate: z.object({ success: z.literal(true), issueLabel: user }) }),
   },
   create: {
-    query: 'mutation Create($input:IssueCreateInput!) { issueCreate(input:$input) { success issue { ' + fields + ' } } }',
+    query: `mutation Create($input:IssueCreateInput!) { issueCreate(input:$input) { success issue { ${fields} } } }`,
     schema: z.object({ issueCreate: z.object({ success: z.literal(true), issue: node }) }),
   },
   comment: {
-    query: 'mutation Comment($input:CommentCreateInput!) { commentCreate(input:$input) { success comment { id url } } }',
+    query: "mutation Comment($input:CommentCreateInput!) { commentCreate(input:$input) { success comment { id url } } }",
     schema: z.object({ commentCreate: z.object({ success: z.literal(true), comment: user.extend({ url: z.url() }) }) }),
   },
   comments: {
-    query: 'query Results($id:String!, $after:String) { issue(id:$id) { comments(first:50, after:$after) { nodes { id url body createdAt editedAt user { id } } ' + page + ' } } }',
+    query: `query Results($id:String!, $after:String) { issue(id:$id) { comments(first:50, after:$after) { nodes { id url body createdAt editedAt user { id } } ${page} } } }`,
     schema: z.object({ issue: z.object({ comments: pageOf(comment) }) }),
   },
   open: {
-    query: 'query Open($filter:IssueFilter!, $after:String) { issues(first:100, filter:$filter, after:$after) { nodes { ' + fields + ' createdAt description } ' + page + ' } }',
+    query: `query Open($filter:IssueFilter!, $after:String) { issues(first:100, filter:$filter, after:$after) { nodes { ${fields} createdAt description } ${page} } }`,
     schema: z.object({ issues: pageOf(node.extend({ createdAt: z.iso.datetime(), description: z.string().nullable() })) }),
   },
   detail: {
-    query: 'query Detail($id:String!) { issue(id:$id) { ' + full + ' } }',
+    query: `query Detail($id:String!) { issue(id:$id) { ${full} } }`,
     schema: z.object({ issue: detail.nullable() }),
   },
   states: {
-    query: 'query States($id: String!) { team(id: $id) { states(first: 50) { nodes { id name } } } }',
+    query: "query States($id: String!) { team(id: $id) { states(first: 50) { nodes { id name } } } }",
     schema: z.object({ team: z.object({ states: z.object({ nodes: z.array(named) }) }) }),
   },
   update: {
-    query: 'mutation Update($id:String!, $input:IssueUpdateInput!) { issueUpdate(id:$id, input:$input) { success issue { ' + full + ' } } }',
+    query: `mutation Update($id:String!, $input:IssueUpdateInput!) { issueUpdate(id:$id, input:$input) { success issue { ${full} } } }`,
     schema: z.object({ issueUpdate: z.object({ success: z.literal(true), issue: detail }) }),
   },
 };
@@ -119,9 +119,9 @@ export class LinearTracker implements Tracker {
     const state = detail.state.name;
     const known = Object.hasOwn(states, state);
     let status = known ? states[state]! : "held";
-    const labels = detail.labels.nodes.map(l => l.name);
+    const labels = detail.labels.nodes.map((l) => l.name);
     if (labels.includes(marks.status("held")) && status !== "done") status = "held";
-    const other = labels.find(l => l !== marks.status("held") && l !== state && Object.hasOwn(states, l));
+    const other = labels.find((l) => l !== marks.status("held") && l !== state && Object.hasOwn(states, l));
     const statusProblem = !known ? `Klyro does not use the Linear state "${state}"; move the issue to one of ${Object.keys(states).join(", ")}`
       : other !== undefined ? `the label "${other}" names another state than "${state}"; remove it`
       : detail.labels.pageInfo.hasNextPage ? "the issue has more than 50 labels, too many to read its status; remove some" : undefined;
@@ -158,13 +158,13 @@ export class LinearTracker implements Tracker {
 
   async readTrack(ref: TicketRef, now: () => number): Promise<Track> {
     const parent = await this.detail(ref);
-    const children = await readPages(async after => (await this.api(queries.children, { id: parent.id, after })).issue.children);
-    const tickets = children.sort((a,b) => a.subIssueSortOrder - b.subIssueSortOrder).map(child => {
+    const children = await readPages(async (after) => (await this.api(queries.children, { id: parent.id, after })).issue.children);
+    const tickets = children.sort((a, b) => a.subIssueSortOrder - b.subIssueSortOrder).map((child) => {
       if (child.parent?.identifier !== ticketShortId(ref)) throw new Error(`${child.identifier} moved to another parent while the track was read; read it again`);
       return this.ticket(child);
     });
     return { ref, url: ticketUrl(ref), title: parent.title, closed: this.ticket(parent).closed,
-      labelled: parent.labels.nodes.some(l => l.name === marks.track), tickets, ticketsTruncated: false, fetchedAt: new Date(now()).toISOString() };
+      labelled: parent.labels.nodes.some((l) => l.name === marks.track), tickets, ticketsTruncated: false, fetchedAt: new Date(now()).toISOString() };
   }
 
   async readText(ref: TicketRef) {
@@ -196,7 +196,7 @@ export class LinearTracker implements Tracker {
   private async label(name: string) {
     const teamId = this.mapping.team;
     const { team } = await this.api(queries.labels, { id: teamId });
-    const found = team.labels.nodes.find(l => l.name === name);
+    const found = team.labels.nodes.find((l) => l.name === name);
     if (found) return found.id;
     if (team.labels.pageInfo.hasNextPage) throw new Error(`The Linear team has more than 250 labels and ${name} is not among those read; add it to the issue in Linear`);
     const { issueLabelCreate: result } = await this.api(queries.label, { input: { teamId, name, color: "#5865F2" } });
@@ -210,7 +210,7 @@ export class LinearTracker implements Tracker {
 
   async unmarkTrack(ref: TicketRef) {
     const d = await this.detail(ref);
-    const label = d.labels.nodes.find(l => l.name === marks.track);
+    const label = d.labels.nodes.find((l) => l.name === marks.track);
     if (label) await this.update(d, { removedLabelIds: [label.id] });
   }
 
@@ -223,8 +223,8 @@ export class LinearTracker implements Tracker {
     if (current.statusProblem || (options.from && !options.from.includes(current.status))) throw new StatusConflictError(current.statusProblem ?? `Linear issue is ${current.status}, not ${options.from?.join(", ")}`);
     if (current.status === status) return;
     if (current.closed || (options.from && status === "working" && current.status === "ready" &&
-        (current.blockersUnread || current.blockedBy.some(b => !b.closed)))) throw new StatusConflictError("Linear issue is closed or blocked");
-    const held = d.labels.nodes.find(l => l.name === marks.status("held"));
+        (current.blockersUnread || current.blockedBy.some((b) => !b.closed)))) throw new StatusConflictError("Linear issue is closed or blocked");
+    const held = d.labels.nodes.find((l) => l.name === marks.status("held"));
     if (held) input.removedLabelIds = [held.id];
     const updated = await this.update(d, input);
     if (this.ticket(updated).status !== status) throw new Error(`Linear did not move ${updated.identifier} to ${marks.status(status)}; check its state there and try again`);
@@ -232,12 +232,14 @@ export class LinearTracker implements Tracker {
 
   private async stateId(name: string) {
     const data = await this.api(queries.states, { id: this.mapping.team });
-    const matches = data.team.states.nodes.filter(s => s.name === name);
+    const matches = data.team.states.nodes.filter((s) => s.name === name);
     if (matches.length !== 1) throw new Error(`The Linear team needs exactly one workflow state named "${name}"; it has ${matches.length}`);
     return matches[0]!.id;
   }
 
-  closeTicket(ref: TicketRef) { return this.setStatus(ref, "done"); }
+  closeTicket(ref: TicketRef) {
+    return this.setStatus(ref, "done");
+  }
 
   // Linear does not expose a single reliable last editor. Trust only an exact
   // body acknowledged by the API for this local owner and immutable issue ID.
@@ -263,14 +265,14 @@ export class LinearTracker implements Tracker {
     const viewer = await this.owner();
     const d = await this.detail(ref);
     const known = await readFile(this.receipt(d, viewer), "utf8").then(
-      digest => {
+      (digest) => {
         if (!z.string().regex(/^[a-f0-9]{64}$/).safeParse(digest).success) throw new Error("Invalid Linear review receipt. Review and save the brief again.");
         return digest;
       },
       (error: unknown) => { if (!isNotFound(error)) throw error; return undefined; },
     );
     const { closed, status } = this.ticket(d);
-    const edit = d.history.nodes.find(h => h.descriptionUpdatedBy?.length)?.descriptionUpdatedBy;
+    const edit = d.history.nodes.find((h) => h.descriptionUpdatedBy?.length)?.descriptionUpdatedBy;
     const last = edit ? (edit.length === 1 ? edit[0]?.id : undefined) : d.history.pageInfo.hasNextPage ? undefined : d.creator?.id;
     const editor = known === this.revision(d) ? viewer : last === viewer ? undefined : last;
     return { body: d.description ?? "", closed, status: { status }, viewer, ...(editor ? { editor } : {}), ...(d.creator ? { author: d.creator.id } : {}) };
@@ -290,10 +292,10 @@ export class LinearTracker implements Tracker {
   async readResult(ref: TicketRef) {
     const viewer = await this.owner();
     const id = (await this.detail(ref)).id;
-    const comments = await readPages(async after =>
+    const comments = await readPages(async (after) =>
       (await this.api(queries.comments, { id, after })).issue.comments);
-    const latest = comments.filter(c => c.user?.id === viewer && c.body.split("\n")[0] === RESULT_MARKER)
-      .sort((a,b) => b.createdAt.localeCompare(a.createdAt))[0];
+    const latest = comments.filter((c) => c.user?.id === viewer && c.body.split("\n")[0] === RESULT_MARKER)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
     if (!latest || latest.editedAt) return undefined;
     return { id: commentId(latest.id), url: latest.url, body: latest.body };
   }
@@ -328,9 +330,9 @@ export class LinearTracker implements Tracker {
   async listOpenBy(repo: { owner: string; repo: string }, creator: string, since: string) {
     this.checkRepo(repo);
     const filter = { team: { id: { eq: this.mapping.team } }, creator: { id: { eq: creator } }, createdAt: { gte: since } };
-    const issues = await readPages(async after =>
+    const issues = await readPages(async (after) =>
       (await this.api(queries.open, { filter, after })).issues);
-    return issues.filter(n => states[n.state.name] !== "done").map(n => {
+    return issues.filter((n) => states[n.state.name] !== "done").map((n) => {
       const ref = this.ref(n);
       return { ref, url: ticketUrl(ref), body: n.description ?? "", createdAt: n.createdAt };
     });

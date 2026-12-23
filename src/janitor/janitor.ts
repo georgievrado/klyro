@@ -963,7 +963,6 @@ function branchTicket(branch: string, owner: string, repo: string, clerk: Pick<C
   const numbered = ticketFromPathSegments("github", [owner, repo, id]);
   if (numbered !== undefined) return numbered;
   const named = Object.keys(clerk.tickets)
-    .filter((key) => key.startsWith("linear:"))
     .map(parseTicketRef)
     .filter((ref) => ticketRepoKey(ref) === `${owner}/${repo}` && ticketShortId(ref) === id);
   return named.length === 1 ? named[0] : undefined;

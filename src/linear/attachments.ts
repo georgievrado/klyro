@@ -1,10 +1,10 @@
-import { attachedPullNumber } from "../github/refs.js";
 import { z } from "zod";
 import { ChangeRefusedError } from "../codehost/codehost.js";
-import { parseChangeRef, sameChange, ticketShortId, ticketUrl, ticketRepo, type TicketRef } from "../refs.js";
 import type { PullLink, TicketLinks } from "../github/codehost.js";
-import { linearClosings } from "./closing.js";
+import { attachedPullNumber } from "../github/refs.js";
+import { parseChangeRef, sameChange, type TicketRef, ticketRepo, ticketShortId, ticketUrl } from "../refs.js";
 import { linearQuery, pageOf, readPages } from "./client.js";
+import { linearClosings } from "./closing.js";
 import type { Mapping } from "./config.js";
 
 const identity = z.object({ identifier: z.string(), team: z.object({ id: z.string() }) });

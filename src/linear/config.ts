@@ -1,10 +1,10 @@
-import { readFileSync, openSync, fstatSync, closeSync, constants } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { isNotFound } from "../fsutil.js";
 import { z } from "zod";
 import type { KlyroConfig } from "../config.js";
-import type { KlyroPaths } from "../paths.js";
+import { isNotFound } from "../fsutil.js";
 import { parseRepoName } from "../github/refs.js";
+import type { KlyroPaths } from "../paths.js";
 
 /** What providers.linear holds, for messages. */
 export const MAPPING_FIELDS = "providers.linear with workspace, prefix, team (its UUID) and repo (owner/repo)";
@@ -13,7 +13,7 @@ export const mappingSchema = z.strictObject({
   workspace: z.string().regex(/^[a-z0-9-]+$/),
   prefix: z.string().regex(/^[A-Z][A-Z0-9]*$/),
   team: z.uuid(),
-  repo: z.string().toLowerCase().refine(value => {
+  repo: z.string().toLowerCase().refine((value) => {
     try { return value === parseRepoName(value); } catch { return false; }
   }, "Use a lowercase GitHub owner/repo"),
 });

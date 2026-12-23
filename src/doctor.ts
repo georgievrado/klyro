@@ -1,6 +1,3 @@
-import { linearSetup, mappedRepo } from "./linear/config.js";
-import { checkLinear } from "./linear/doctor.js";
-import { marksFor } from "./tracker/marks.js";
 import { randomBytes } from "node:crypto";
 import { lstat, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -12,6 +9,7 @@ import { ensurePrivateDir, writeFileAtomic } from "./fsutil.js";
 import { repoAccess } from "./codehost/access.js";
 import { type BranchProtection, SignInTimeoutError } from "./codehost/codehost.js";
 import { createCodeHosts } from "./codehost/registry.js";
+import { marksFor } from "./tracker/marks.js";
 import { createReadCache } from "./tracker/registry.js";
 import type { SandboxSupport } from "./sessions/sandbox.js";
 import type { TrackJson } from "./github/ref-json.js";
@@ -22,6 +20,8 @@ import { APP_KEY_FILE, appKeyProblem, type InstallationState, isAppCallError, re
 import { type BudgetView, budgetTarget, GITHUB_BUDGET_CHECK, pruneBudget, readBudget } from "./github/budget.js";
 import { GitHubCodeHost, type GitHubConnection, obtainCredentials, type TokenAccess } from "./github/codehost.js";
 import { rateLimitedUntil } from "./github/tracker.js";
+import { linearSetup, mappedRepo } from "./linear/config.js";
+import { checkLinear } from "./linear/doctor.js";
 import type { Env, KlyroPaths } from "./paths.js";
 import { JOBS } from "./install.js";
 import { detectPlatform } from "./platform/index.js";
