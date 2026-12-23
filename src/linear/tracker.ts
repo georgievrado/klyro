@@ -1,4 +1,4 @@
-import { linearQuery } from "./attachments.js";
+import { linearQuery, type LinearOperation, pageOf, readPages } from "./client.js";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import { ensurePrivateDir, isNotFound, writeFileAtomic } from "../fsutil.js";
@@ -10,7 +10,8 @@ import { marksFor } from "../tracker/marks.js";
 import { StatusConflictError, TicketNotFoundError, type Tracker, type SetStatusOptions } from "../tracker/tracker.js";
 import { createHash } from "node:crypto";
 import { RESULT_MARKER } from "../tickets/brief.js";
-import { type Mapping, linearRef } from "./refs.js";
+import type { Mapping } from "./config.js";
+import { linearRef } from "./refs.js";
 
 const marks = marksFor("linear");
 /** The status each workflow state means. Klyro writes the ones src/tracker/marks.ts names; held is a label there, and Linear can also end an issue as Canceled or Duplicate. */
@@ -22,9 +23,6 @@ const states: Record<string, TicketStatus> = {
 const id = z.string().min(1);
 const user = z.object({ id });
 const named = user.extend({ name: id });
-const pageOf = <T extends z.ZodType>(type: T) => z.object({
-  nodes: z.array(type), pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullable() }),
-});
 const node = user.extend({
   identifier: id, title: z.string(), state: z.object({ name: id }), team: user,
   parent: z.object({ identifier: id }).nullable(), updatedAt: z.iso.datetime(),
@@ -40,38 +38,56 @@ const detail = child.extend({
 });
 const comment = user.extend({ url: z.url(), body: z.string(), createdAt: z.iso.datetime(), editedAt: z.iso.datetime().nullable(), user: user.nullable() });
 type Detail = z.infer<typeof detail>;
-type Page<T> = { nodes: T[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } };
 const fields = "id identifier title updatedAt state { name } parent { identifier } team { id }";
 const page = "pageInfo { hasNextPage endCursor }";
 const details = fields + ' labels(first: 50) { nodes { id name } ' + page + ' } inverseRelations(first: 25) { nodes { type issue { identifier state { type } } } ' + page + ' }';
 const full = details + " description creator { id } documentContent { id updatedAt } history(first:50) { nodes { descriptionUpdatedBy { id } } " + page + " }";
 export const queries = {
-  viewer: 'query Owner { viewer { id } }',
-  children: 'query Children($id:String!, $after:String) { issue(id:$id) { children(first:25, after:$after) { nodes { ' + details + ' subIssueSortOrder } ' + page + ' } } }',
-  labels: 'query Labels($id:String!) { team(id:$id) { labels(first:250) { nodes { id name } ' + page + ' } } }',
-  label: 'mutation Label($input:IssueLabelCreateInput!) { issueLabelCreate(input:$input) { success issueLabel { id } } }',
-  create: 'mutation Create($input:IssueCreateInput!) { issueCreate(input:$input) { success issue { ' + fields + ' } } }',
-  comment: 'mutation Comment($input:CommentCreateInput!) { commentCreate(input:$input) { success comment { id url } } }',
-  comments: 'query Results($id:String!, $after:String) { issue(id:$id) { comments(first:50, after:$after) { nodes { id url body createdAt editedAt user { id } } ' + page + ' } } }',
-  open: 'query Open($filter:IssueFilter!, $after:String) { issues(first:100, filter:$filter, after:$after) { nodes { ' + fields + ' createdAt description } ' + page + ' } }',
-  detail: 'query Detail($id:String!) { issue(id:$id) { ' + full + ' } }',
-  states: 'query States($id: String!) { team(id: $id) { states(first: 50) { nodes { id name } } } }',
-  update: 'mutation Update($id:String!, $input:IssueUpdateInput!) { issueUpdate(id:$id, input:$input) { success issue { ' + full + ' } } }',
+  viewer: {
+    query: 'query Owner { viewer { id } }',
+    schema: z.object({ viewer: user }),
+  },
+  children: {
+    query: 'query Children($id:String!, $after:String) { issue(id:$id) { children(first:25, after:$after) { nodes { ' + details + ' subIssueSortOrder } ' + page + ' } } }',
+    schema: z.object({ issue: z.object({ children: pageOf(child.extend({ subIssueSortOrder: z.number() })) }) }),
+  },
+  labels: {
+    query: 'query Labels($id:String!) { team(id:$id) { labels(first:250) { nodes { id name } ' + page + ' } } }',
+    schema: z.object({ team: z.object({ labels: pageOf(named) }) }),
+  },
+  label: {
+    query: 'mutation Label($input:IssueLabelCreateInput!) { issueLabelCreate(input:$input) { success issueLabel { id } } }',
+    schema: z.object({ issueLabelCreate: z.object({ success: z.literal(true), issueLabel: user }) }),
+  },
+  create: {
+    query: 'mutation Create($input:IssueCreateInput!) { issueCreate(input:$input) { success issue { ' + fields + ' } } }',
+    schema: z.object({ issueCreate: z.object({ success: z.literal(true), issue: node }) }),
+  },
+  comment: {
+    query: 'mutation Comment($input:CommentCreateInput!) { commentCreate(input:$input) { success comment { id url } } }',
+    schema: z.object({ commentCreate: z.object({ success: z.literal(true), comment: user.extend({ url: z.url() }) }) }),
+  },
+  comments: {
+    query: 'query Results($id:String!, $after:String) { issue(id:$id) { comments(first:50, after:$after) { nodes { id url body createdAt editedAt user { id } } ' + page + ' } } }',
+    schema: z.object({ issue: z.object({ comments: pageOf(comment) }) }),
+  },
+  open: {
+    query: 'query Open($filter:IssueFilter!, $after:String) { issues(first:100, filter:$filter, after:$after) { nodes { ' + fields + ' createdAt description } ' + page + ' } }',
+    schema: z.object({ issues: pageOf(node.extend({ createdAt: z.iso.datetime(), description: z.string().nullable() })) }),
+  },
+  detail: {
+    query: 'query Detail($id:String!) { issue(id:$id) { ' + full + ' } }',
+    schema: z.object({ issue: detail.nullable() }),
+  },
+  states: {
+    query: 'query States($id: String!) { team(id: $id) { states(first: 50) { nodes { id name } } } }',
+    schema: z.object({ team: z.object({ states: z.object({ nodes: z.array(named) }) }) }),
+  },
+  update: {
+    query: 'mutation Update($id:String!, $input:IssueUpdateInput!) { issueUpdate(id:$id, input:$input) { success issue { ' + full + ' } } }',
+    schema: z.object({ issueUpdate: z.object({ success: z.literal(true), issue: detail }) }),
+  },
 };
-
-const responses = new Map<string, z.ZodType>([
-  [queries.viewer, z.object({ viewer: user })],
-  [queries.detail, z.object({ issue: detail.nullable() })],
-  [queries.children, z.object({ issue: z.object({ children: pageOf(child.extend({ subIssueSortOrder: z.number() })) }) })],
-  [queries.labels, z.object({ team: z.object({ labels: pageOf(named) }) })],
-  [queries.states, z.object({ team: z.object({ states: z.object({ nodes: z.array(named) }) }) })],
-  [queries.label, z.object({ issueLabelCreate: z.object({ success: z.literal(true), issueLabel: user }) })],
-  [queries.create, z.object({ issueCreate: z.object({ success: z.literal(true), issue: node }) })],
-  [queries.update, z.object({ issueUpdate: z.object({ success: z.literal(true), issue: detail }) })],
-  [queries.comment, z.object({ commentCreate: z.object({ success: z.literal(true), comment: user.extend({ url: z.url() }) }) })],
-  [queries.comments, z.object({ issue: z.object({ comments: pageOf(comment) }) })],
-  [queries.open, z.object({ issues: pageOf(node.extend({ createdAt: z.iso.datetime(), description: z.string().nullable() })) })],
-]);
 
 // ResultComment uses a numeric id. Keep the original UUID in the canonical URL.
 export function commentId(uuid: string) {
@@ -80,43 +96,45 @@ export function commentId(uuid: string) {
 
 export class LinearTracker implements Tracker {
   readonly provider = "linear";
-  constructor(private readonly mapping: Mapping, private readonly cache: string, private readonly key?: string, private readonly request = fetch) {}
+  constructor(private readonly mapping: Mapping, private readonly cache: string, private readonly key: string, private readonly request = fetch) {}
 
   private ref(n: z.infer<typeof node>) {
-    if (n.team.id !== this.mapping.team) throw new Error("Issue outside the configured team");
+    if (n.team.id !== this.mapping.team) throw new Error(`${n.identifier} is not in the team of providers.linear`);
     return linearRef(this.mapping, n.identifier);
   }
 
   private ticket(detail: z.infer<typeof child>): Ticket {
     const ref = this.ref(detail);
-    const r = { status: detail.state.name, title: detail.title };
-    let status = Object.hasOwn(states, r.status) ? states[r.status]! : "held";
+    const state = detail.state.name;
+    const known = Object.hasOwn(states, state);
+    let status = known ? states[state]! : "held";
     const labels = detail.labels.nodes.map(l => l.name);
     if (labels.includes(marks.status("held")) && status !== "done") status = "held";
+    const other = labels.find(l => l !== marks.status("held") && l !== state && Object.hasOwn(states, l));
+    const statusProblem = !known ? `Klyro does not use the Linear state "${state}"; move the issue to one of ${Object.keys(states).join(", ")}`
+      : other !== undefined ? `the label "${other}" names another state than "${state}"; remove it`
+      : detail.labels.pageInfo.hasNextPage ? "the issue has more than 50 labels, too many to read its status; remove some" : undefined;
     const blockedBy = [];
     let blockersUnread = detail.inverseRelations.pageInfo.hasNextPage ? 1 : 0;
     for (const relation of detail.inverseRelations.nodes) {
       if (relation.type !== "blocks") continue;
-      const { identifier, state } = relation.issue;
+      const { identifier, state: { type } } = relation.issue;
       if (!identifier.startsWith(this.mapping.prefix + "-")) { blockersUnread++; continue; }
-      blockedBy.push({ ref: linearRef(this.mapping, identifier), closed: ["completed", "canceled", "duplicate"].includes(state.type) });
+      blockedBy.push({ ref: linearRef(this.mapping, identifier), closed: ["completed", "canceled", "duplicate"].includes(type) });
     }
-    return { ref, url: ticketUrl(ref), title: r.title, labels, blockedBy, blockersUnread,
+    return { ref, url: ticketUrl(ref), title: detail.title, labels, blockedBy, blockersUnread,
       status, closed: status === "done", askBeforeMerge: labels.includes(marks.askBeforeMerge),
-      ...(labels.some(l => l !== marks.status("held") && Object.hasOwn(states, l) && l !== r.status) || !Object.hasOwn(states, r.status) || detail.labels.pageInfo.hasNextPage === true ? { statusProblem: "Incomplete or unknown Linear status" } : {}),
+      ...(statusProblem === undefined ? {} : { statusProblem }),
     };
   }
 
-  private async api<T>(query: string, variables: Record<string, unknown>): Promise<T> {
-    if (!this.key) throw new Error("Configure linear.key for Linear");
-    const schema = responses.get(query);
-    if (!schema) throw new Error("Missing Linear response schema");
-    return await linearQuery(this.key, query, variables, schema, this.request) as T;
+  private api<T>(operation: LinearOperation<T>, variables: Record<string, unknown>): Promise<T> {
+    return linearQuery(this.key, operation, variables, this.request);
   }
 
   private async detail(ref: TicketRef) {
     if (ref.provider !== "linear" || linearRef(this.mapping, ticketShortId(ref)).key !== ref.key) throw new TicketNotFoundError(ref);
-    const { issue } = await this.api<{ issue: Detail | null }>(queries.detail, { id: ticketShortId(ref) });
+    const { issue } = await this.api(queries.detail, { id: ticketShortId(ref) });
     if (!issue || this.ref(issue).key !== ref.key) throw new TicketNotFoundError(ref);
     return issue;
   }
@@ -129,12 +147,9 @@ export class LinearTracker implements Tracker {
 
   async readTrack(ref: TicketRef, now: () => number): Promise<Track> {
     const parent = await this.detail(ref);
-    const children = await this.pages<z.infer<typeof child> & { subIssueSortOrder: number }>(async after => {
-      const data = await this.api<{ issue: { children: Page<z.infer<typeof child> & { subIssueSortOrder: number }> } }>(queries.children, { id: parent.id, after });
-      return data.issue.children;
-    });
+    const children = await readPages(async after => (await this.api(queries.children, { id: parent.id, after })).issue.children);
     const tickets = children.sort((a,b) => a.subIssueSortOrder - b.subIssueSortOrder).map(child => {
-      if (child.parent?.identifier !== ticketShortId(ref)) throw new Error("Linear parent changed during read");
+      if (child.parent?.identifier !== ticketShortId(ref)) throw new Error(`${child.identifier} moved to another parent while the track was read; read it again`);
       return this.ticket(child);
     });
     return { ref, url: ticketUrl(ref), title: parent.title, closed: this.ticket(parent).closed,
@@ -147,40 +162,24 @@ export class LinearTracker implements Tracker {
     return { title, closed, body: d.description ?? "", status: { status, ...(statusProblem ? { problem: statusProblem } : {}) } };
   }
 
-  private async pages<T>(read: (after: string | null) => Promise<Page<T>>) {
-    const results: T[] = [];
-    const visited = new Set<string>();
-    let cursor: string | null = null;
-    for (;;) {
-      const p: Page<T> = await read(cursor);
-      results.push(...p.nodes);
-      if (!p.pageInfo.hasNextPage) return results;
-      cursor = p.pageInfo.endCursor;
-      if (!cursor || visited.has(cursor)) throw new Error("Invalid Linear page cursor");
-      visited.add(cursor);
-    }
-  }
-
   async owner() {
-    return (await this.api<{ viewer: { id: string } }>(queries.viewer, {})).viewer.id;
+    return (await this.api(queries.viewer, {})).viewer.id;
   }
 
   private async update(d: Detail, input: Record<string, unknown>) {
-    const { issueUpdate } = await this.api<{ issueUpdate: { success: boolean; issue: Detail } }>(queries.update, { id: d.id, input });
-    if (!issueUpdate.success || issueUpdate.issue?.id !== d.id || ticketShortId(this.ref(issueUpdate.issue)) !== d.identifier)
+    const { issueUpdate } = await this.api(queries.update, { id: d.id, input });
+    if (issueUpdate.issue.id !== d.id || ticketShortId(this.ref(issueUpdate.issue)) !== d.identifier)
       throw new Error("Linear update unconfirmed. Check Linear before retrying");
     return issueUpdate.issue;
   }
 
   private async label(name: string) {
     const teamId = this.mapping.team;
-    const { team } = await this.api<{ team: { labels: Detail["labels"] } }>(queries.labels, { id: teamId });
+    const { team } = await this.api(queries.labels, { id: teamId });
     const found = team.labels.nodes.find(l => l.name === name);
     if (found) return found.id;
-    if (team.labels.pageInfo.hasNextPage) throw new Error("Incomplete Linear label list");
-    const { issueLabelCreate: result } = await this.api<{ issueLabelCreate: { success: boolean; issueLabel: { id: string } } }>(
-      queries.label, { input: { teamId, name, color: "#5865F2" } });
-    if (!result.success) throw new Error("Could not create " + name);
+    if (team.labels.pageInfo.hasNextPage) throw new Error(`The Linear team has more than 250 labels and ${name} is not among those read; add it to the issue in Linear`);
+    const { issueLabelCreate: result } = await this.api(queries.label, { input: { teamId, name, color: "#5865F2" } });
     return result.issueLabel.id;
   }
 
@@ -208,13 +207,13 @@ export class LinearTracker implements Tracker {
     const held = d.labels.nodes.find(l => l.name === marks.status("held"));
     if (held) input.removedLabelIds = [held.id];
     const updated = await this.update(d, input);
-    if (this.ticket(updated).status !== status) throw new Error("Linear status did not persist");
+    if (this.ticket(updated).status !== status) throw new Error(`Linear did not move ${updated.identifier} to ${marks.status(status)}; check its state there and try again`);
   }
 
   private async stateId(name: string) {
-    const data = await this.api<{ team: { states: { nodes: { id: string; name: string }[] } } }>(queries.states, { id: this.mapping.team });
+    const data = await this.api(queries.states, { id: this.mapping.team });
     const matches = data.team.states.nodes.filter(s => s.name === name);
-    if (matches.length !== 1) throw new Error("Missing or ambiguous Linear workflow state " + name);
+    if (matches.length !== 1) throw new Error(`The Linear team needs exactly one workflow state named "${name}"; it has ${matches.length}`);
     return matches[0]!.id;
   }
 
@@ -264,18 +263,15 @@ export class LinearTracker implements Tracker {
 
   async comment(ref: TicketRef, body: string) {
     const issueId = (await this.detail(ref)).id;
-    const { commentCreate } = await this.api<{ commentCreate: { success: boolean; comment: { id: string; url: string } } }>(
-      queries.comment, { input: { issueId, body } });
-    if (!commentCreate.success) throw new Error("Linear comment failed");
+    const { commentCreate } = await this.api(queries.comment, { input: { issueId, body } });
     return { id: commentId(commentCreate.comment.id), url: commentCreate.comment.url };
   }
 
   async readResult(ref: TicketRef) {
-    type Comment = z.infer<typeof comment>;
     const viewer = await this.owner();
     const id = (await this.detail(ref)).id;
-    const comments = await this.pages<Comment>(async after =>
-      (await this.api<{ issue: { comments: Page<Comment> } }>(queries.comments, { id, after })).issue.comments);
+    const comments = await readPages(async after =>
+      (await this.api(queries.comments, { id, after })).issue.comments);
     const latest = comments.filter(c => c.user?.id === viewer && c.body.split("\n")[0] === RESULT_MARKER)
       .sort((a,b) => b.createdAt.localeCompare(a.createdAt))[0];
     if (!latest || latest.editedAt) return undefined;
@@ -283,14 +279,13 @@ export class LinearTracker implements Tracker {
   }
 
   private checkRepo(repo: { owner: string; repo: string }) {
-    if ((repo.owner + "/" + repo.repo).toLowerCase() !== this.mapping.repo) throw new Error("Repository outside Linear mapping");
+    if ((repo.owner + "/" + repo.repo).toLowerCase() !== this.mapping.repo) throw new Error(`Linear tickets here belong to ${this.mapping.repo} (providers.linear.repo), not ${repo.owner}/${repo.repo}`);
   }
 
   private async create(repo: { owner: string; repo: string }, title: string, description: string, parentId?: string) {
     this.checkRepo(repo);
     const input = { teamId: this.mapping.team, stateId: await this.stateId(marks.status("new")), title, description, parentId };
-    const { issueCreate } = await this.api<{ issueCreate: { success: boolean; issue: z.infer<typeof node> } }>(queries.create, { input });
-    if (!issueCreate.success) throw new Error("Linear creation failed");
+    const { issueCreate } = await this.api(queries.create, { input });
     return this.ref(issueCreate.issue);
   }
 
@@ -306,16 +301,15 @@ export class LinearTracker implements Tracker {
   async linkTicket(track: TicketRef, ticket: TicketRef) {
     const parentId = (await this.detail(track)).id;
     const child = await this.detail(ticket);
-    if (child.parent && child.parent.identifier !== ticketShortId(track)) throw new Error("Already linked to another parent");
+    if (child.parent && child.parent.identifier !== ticketShortId(track)) throw new Error(`${child.identifier} already has the parent ${child.parent.identifier}; remove it in Linear first`);
     if (!child.parent) await this.update(child, { parentId });
   }
 
   async listOpenBy(repo: { owner: string; repo: string }, creator: string, since: string) {
     this.checkRepo(repo);
-    type Item = z.infer<typeof node> & { createdAt: string; description: string | null };
     const filter = { team: { id: { eq: this.mapping.team } }, creator: { id: { eq: creator } }, createdAt: { gte: since } };
-    const issues = await this.pages<Item>(async after =>
-      (await this.api<{ issues: Page<Item> }>(queries.open, { filter, after })).issues);
+    const issues = await readPages(async after =>
+      (await this.api(queries.open, { filter, after })).issues);
     return issues.filter(n => states[n.state.name] !== "done").map(n => {
       const ref = this.ref(n);
       return { ref, url: ticketUrl(ref), body: n.description ?? "", createdAt: n.createdAt };

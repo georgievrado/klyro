@@ -5,7 +5,9 @@ import { z } from "zod";
 import type { KlyroConfig } from "../config.js";
 import type { KlyroPaths } from "../paths.js";
 import { parseRepoName } from "../github/refs.js";
-import type { Mapping } from "./refs.js";
+
+/** For a Linear ticket that reaches a tracker or code host made without a LinearSetup. */
+export const NO_SETUP = "This part of Klyro was started for GitHub tickets only. That is a fault in Klyro, not in your settings";
 
 /** What providers.linear holds, for messages. */
 export const MAPPING_FIELDS = "providers.linear with workspace, prefix, team (its UUID) and repo (owner/repo)";
@@ -18,6 +20,9 @@ export const mappingSchema = z.strictObject({
     try { return value === parseRepoName(value); } catch { return false; }
   }, "Use a lowercase GitHub owner/repo"),
 });
+
+/** The Linear team, its workspace and the GitHub repo its tickets are worked on in. */
+export type Mapping = z.infer<typeof mappingSchema>;
 
 /** What the registries need for Linear tickets. `mapping` and `key` are asked for at the first Linear ticket, so a bad one stops no GitHub ticket. */
 export interface LinearSetup {
@@ -48,15 +53,20 @@ export function linearSetup(paths: Pick<KlyroPaths, "configDir" | "configFile" |
 /** The API key, or undefined without a key file. A bad character in it would make fetch quote the whole key in its error. */
 export function linearKey(dir: string) {
   const file = join(dir, "linear.key");
+  const access = `${file} must be a regular file only you can read: chmod 600 it`;
   try {
     const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.mode & 0o077) throw new Error("linear.key must be owner-only");
+      if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.mode & 0o077) throw new Error(access);
       const line = readFileSync(fd, "utf8").replace(/\r?\n$/, "");
       if (!/^[\x20-\x7e]*$/.test(line)) throw new Error(`${file} must hold only the Linear API key, on one line of plain characters. Write the key to it again`);
       return line.trim();
     } finally { closeSync(fd); }
-  } catch (error) { if (!isNotFound(error)) throw error; }
+  } catch (error) {
+    // A symlink, or a file of someone else's.
+    if (["ELOOP", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw new Error(access);
+    if (!isNotFound(error)) throw error;
+  }
   return undefined;
 }

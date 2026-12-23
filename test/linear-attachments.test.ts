@@ -11,7 +11,8 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { ChangeRefusedError } from "../src/codehost/codehost.js";
 import { RateLimitedError } from "../src/tracker/tracker.js";
-import { LinearAttachments, linearQuery } from "../src/linear/attachments.js";
+import { LinearAttachments } from "../src/linear/attachments.js";
+import { LinearHttpError, linearQuery } from "../src/linear/client.js";
 import { linearRef } from "../src/linear/refs.js";
 import { GitHubCodeHost, type GitHubClient } from "../src/github/codehost.js";
 
@@ -139,7 +140,7 @@ describe("a Linear ticket's pull requests", () => {
     }
     const cut = { nodes: [], pageInfo: { hasNextPage: true } };
     for (const overrides of [{ reviewThreads: cut }, { latestOpinionatedReviews: cut }]) await expect(world({ 81: overrides }).closing()).rejects.toThrow("more than 100");
-    await expect(world({ 81: {} }, { workspace: "another" }).closing()).rejects.toThrow("identity changed");
+    await expect(world({ 81: {} }, { workspace: "another" }).closing()).rejects.toThrow("another workspace, team or issue");
     await expect(world({ 81: {} }, { answer: () => Response.json({ errors: [{}], data: {} }) }).closing()).rejects.toThrow("partial data");
   });
 
@@ -175,7 +176,8 @@ describe("a Linear ticket's pull requests", () => {
 });
 
 describe("linearQuery", () => {
-  const ask = (answer: () => Response) => linearQuery("fixture", "query {}", {}, z.object({}), linear({ answer }).request);
+  const EMPTY = { query: "query {}", schema: z.object({}) };
+  const ask = (answer: () => Response) => linearQuery("fixture", EMPTY, {}, linear({ answer }).request);
 
   it("says Linear is rate limited on HTTP 429, or on its RATELIMITED code whatever the status", async () => {
     const limited = { errors: [{ message: "Rate limit exceeded", extensions: { code: "RATELIMITED" } }] };
@@ -186,13 +188,20 @@ describe("linearQuery", () => {
     await expect(ask(() => new Response("", { status: 429, headers: { "Retry-After": "30" } }))).rejects.toThrow("try again in 30 seconds");
   });
 
-  it("keeps the status of any other failure", async () => {
-    await expect(ask(() => new Response("no", { status: 401 }))).rejects.toThrow(/^Linear HTTP 401$/);
+  it("keeps the status of any other failure, and quotes no body", async () => {
+    for (const status of [401, 500]) {
+      const error = await ask(() => new Response("a body", { status })).then(() => undefined, (e: unknown) => e);
+      expect(error).toBeInstanceOf(LinearHttpError);
+      expect(error).toMatchObject({ status, message: expect.not.stringContaining("a body") });
+    }
+    for (const answer of [() => new Response("<html>"), () => Response.json({ data: "a body" })]) {
+      await expect(ask(answer)).rejects.toThrow(/^Linear rejected the request or returned partial data \([^)<]*\)\. Check Linear/);
+    }
   });
 
   it("never lets a failed request's error carry the key", async () => {
     // The real fetch refuses this header before it sends anything, and quotes it.
-    const error = await linearQuery(`${FAKE_KEY}\nsecond`, "query {}", {}, z.object({})).then(() => undefined, (e: unknown) => e);
+    const error = await linearQuery(`${FAKE_KEY}\nsecond`, EMPTY, {}).then(() => undefined, (e: unknown) => e);
     expect((error as Error).message).toBe("Could not reach Linear");
     expect(inspect(error, { depth: 5, showHidden: true })).not.toContain(FAKE_KEY);
     await expect(ask(() => { throw new TypeError("fetch failed", { cause: { code: "ENOTFOUND" } }); })).rejects.toThrow(/^Could not reach Linear \(ENOTFOUND\)$/);
@@ -234,9 +243,9 @@ it("refuses shared or symlinked API keys", async () => {
     expect(() => linearKey(dir)).toThrow(`${key} must hold only the Linear API key, on one line of plain characters. Write the key to it again`);
   }
   await chmod(key, 0o640);
-  expect(() => linearKey(dir)).toThrow("owner-only");
+  expect(() => linearKey(dir)).toThrow("only you can read: chmod 600");
   await chmod(key, 0o600);
   const other = await tempDir();
   await symlink(key, join(other, "linear.key"));
-  expect(() => linearKey(other)).toThrow();
+  expect(() => linearKey(other)).toThrow("must be a regular file");
 });

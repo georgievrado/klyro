@@ -1,5 +1,5 @@
-import { linearKey } from "./linear/config.js";
-import { linearQuery } from "./linear/attachments.js";
+import { linearSetup } from "./linear/config.js";
+import { LinearHttpError, linearQuery } from "./linear/client.js";
 import { RateLimitedError } from "./tracker/tracker.js";
 import { randomBytes } from "node:crypto";
 import { lstat, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
@@ -188,7 +188,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
     guard("identity", () => checkIdentity(deps)),
     guard("key exchange", () => checkKeyExchange(deps, remote)),
     guard("providers", async () => checkProviders(config, inUse)),
-    ...inUse.map((id) => PROVIDER_CHECKS[id](deps, config)),
+    ...inUse.map((id) => PROVIDER_CHECKS[id](deps, runtimeConfig)),
     guard(GITHUB_BUDGET_CHECK, () => checkGitHubBudget(deps)),
     guard("branch protection", () => checkBranchProtection(deps)),
     guard("checks app", () => checkChecksApp(deps)),
@@ -447,7 +447,7 @@ async function checkTriage(deps: DoctorDeps): Promise<Omit<CheckResult, "name">>
   return { status: "ok", detail: runs.length === 0 ? "no runs yet" : `${runs.length} run${runs.length === 1 ? "" : "s"} recorded` };
 }
 
-async function checkGitHub(deps: DoctorDeps, config: KlyroConfig | undefined): Promise<CheckResult> {
+async function checkGitHub(deps: DoctorDeps, config: KlyroConfig): Promise<CheckResult> {
   let credentials;
   try {
     credentials = await obtainCredentials(deps.env, deps.run, { ...deps.github, maxRetryAfterSeconds: 0, onWarn: () => {}, budget: budgetTarget(deps.paths.stateDir, deps.env, doctorClock(deps)) });
@@ -472,7 +472,7 @@ async function checkGitHub(deps: DoctorDeps, config: KlyroConfig | undefined): P
     // The configured Linear repo is independent of the registry, which has its own check.
     if (low) return { status: "warn", detail: signedIn };
     let repos = await trackRepos(deps).catch((): string[] => []);
-    const mapped = config?.providers.tracker === "linear" ? config.providers.linear?.repo : undefined;
+    const mapped = config.providers.tracker === "linear" ? config.providers.linear?.repo : undefined;
     if (mapped !== undefined) repos = [mapped, ...repos.filter((repo) => repo !== mapped)];
     const lines: string[] = [];
     for (const repo of repos.slice(0, TOKEN_REPOS_MAX)) {
@@ -509,30 +509,28 @@ async function tokenLine(deps: DoctorDeps, host: GitHubCodeHost, repo: string): 
 }
 
 /** Each provider's own reachable and signed-in check, one per `TrackerId`, so a new provider cannot compile without one. */
-const PROVIDER_CHECKS: Readonly<Record<TrackerId, (deps: DoctorDeps, config: KlyroConfig | undefined) => Promise<CheckResult>>> = {
+const PROVIDER_CHECKS: Readonly<Record<TrackerId, (deps: DoctorDeps, config: KlyroConfig) => Promise<CheckResult>>> = {
   github: checkGitHub,
   linear: (deps, config) => guard("linear", async () => {
-    const mapping = config?.providers.linear;
-    if (!mapping) return { status: "fail", detail: "Configure providers.linear" };
-    let key;
-    try { key = linearKey(deps.paths.configDir); }
-    catch { return { status: "fail", detail: "Use a regular linear.key file owned by you with mode 0600 that holds only the key, on one line" }; }
-    if (!key) return { status: "fail", detail: "Create a nonempty owner-only linear.key file" };
+    // A setting or key Klyro cannot use throws what to fix, and guard reports it.
+    const setup = linearSetup(deps.paths, config.providers);
+    const { workspace, team: teamId, prefix } = setup.mapping();
+    const key = setup.key();
     try {
-      await linearQuery(key, "query KlyroLinearDoctor($id:String!) { viewer { organization { urlKey } } team(id:$id) { id key } }",
-        { id: mapping.team }, z.object({
-          viewer: z.object({ organization: z.object({ urlKey: z.literal(mapping.workspace) }) }),
-          team: z.object({ id: z.literal(mapping.team), key: z.literal(mapping.prefix) }),
-        }), deps.linearFetch);
-      return { status: "ok", detail: "Signed in to the configured Linear workspace and team with an owner-only key" };
+      const { viewer, team } = await linearQuery(key, LINEAR_TEAM, { id: teamId }, deps.linearFetch);
+      if (viewer.organization.urlKey === workspace && team.id === teamId && team.key === prefix)
+        return { status: "ok", detail: "Signed in to the configured Linear workspace and team with an owner-only key" };
+      return { status: "fail", detail: `The key's workspace is ${viewer.organization.urlKey} and the team's prefix ${team.key}. Check workspace, team and prefix in providers.linear` };
     } catch (error) {
-      if (error instanceof z.ZodError) return { status: "fail", detail: "Check the configured Linear workspace, team UUID and prefix" };
       if (error instanceof RateLimitedError) return { status: "warn", detail: `not checked: ${error.message}` };
-      if (error instanceof Error && /^Linear HTTP (401|403)$/.test(error.message))
-        return { status: "fail", detail: "Linear denied access. Check the API key and team permissions" };
-      return { status: "fail", detail: "Could not read the Linear team. Check connectivity and team access" };
+      if (error instanceof LinearHttpError && (error.status === 401 || error.status === 403)) return { status: "fail", detail: error.message };
+      return { status: "fail", detail: `Could not read the Linear team: ${(error as Error).message}. Check the connection and the team UUID in providers.linear` };
     }
   }),
+};
+const LINEAR_TEAM = {
+  query: "query KlyroLinearDoctor($id:String!) { viewer { organization { urlKey } } team(id:$id) { id key } }",
+  schema: z.object({ viewer: z.object({ organization: z.object({ urlKey: z.string() }) }), team: z.object({ id: z.string(), key: z.string() }) }),
 };
 
 /** Names the tracker, the default code host and the providers in use; the defaults when the config cannot be read. */

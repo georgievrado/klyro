@@ -16,8 +16,9 @@ export const PROVIDER_IDS = ["github"] as const;
 /** A provider Klyro has, as config and refs name it. */
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 
-/** A provider that holds tickets. */
-export type TrackerId = ProviderId | "linear";
+/** The id of each provider that can hold tickets. */
+export const TRACKER_IDS = [...PROVIDER_IDS, "linear"] as const;
+export type TrackerId = (typeof TRACKER_IDS)[number];
 
 /** A ticket: an issue, for GitHub. */
 export interface TicketRef {

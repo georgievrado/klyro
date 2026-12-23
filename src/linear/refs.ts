@@ -1,7 +1,6 @@
 import type { RefCodec, TicketRef } from "../refs.js";
 import { githubRefs, parseRepoName, TicketRefError } from "../github/refs.js";
 
-export interface Mapping { workspace: string; prefix: string; team: string; repo: string }
 
 // Persist the workspace and repository with the issue. Ref parsing is pure,
 // including in processes that have no Linear credentials or configuration.
@@ -13,7 +12,7 @@ export function linearParts(key: string) {
   return { workspace: match[1]!.toLowerCase(), repo, id: match[3]!.toUpperCase(), number: Number(match[4]) };
 }
 
-export function linearRef(mapping: Mapping, id: string): TicketRef {
+export function linearRef(mapping: { workspace: string; prefix: string; repo: string }, id: string): TicketRef {
   if (!id.startsWith(mapping.prefix + "-")) throw new TicketRefError(id);
   const key = linearRefs.parseTicket(`linear:${mapping.workspace}:${mapping.repo}:${id}`);
   return { kind: "ticket", provider: "linear", key };

@@ -1,6 +1,6 @@
 import type { Clock } from "../clock.js";
 import { type GitHubClient, GitHubTracker, githubReadCache } from "../github/tracker.js";
-import type { LinearSetup } from "../linear/config.js";
+import { type LinearSetup, NO_SETUP } from "../linear/config.js";
 import { LinearTracker } from "../linear/tracker.js";
 import type { TicketRef } from "../refs.js";
 import type { ReadCache, Tracker } from "./tracker.js";
@@ -24,7 +24,7 @@ export function createTrackers(client: GitHubClient, linear?: LinearSetup): Trac
 /** The tracker that holds `ref`: the one way callers reach a tracker. */
 export function trackerFor(trackers: Trackers, ref: TicketRef): Tracker {
   const tracker = trackers[ref.provider];
-  if (!tracker) throw new Error("This part of Klyro was started for GitHub tickets only. That is a fault in Klyro, not in your settings");
+  if (!tracker) throw new Error(NO_SETUP);
   return tracker;
 }
 

@@ -13,7 +13,7 @@ GitHub's implementations are `src/github/tracker.ts`, `src/github/codehost.ts`, 
 
 ## Register it
 
-- Add the id to `PROVIDER_IDS` and its codec to `CODECS` in `src/refs.ts`.
+- Add the id to `PROVIDER_IDS`, or to `TRACKER_IDS` when it only holds tickets, and its codec to `CODECS` in `src/refs.ts`.
 - Add the tracker to `createTrackers` in `src/tracker/registry.ts`.
 - Add the code host to `createCodeHosts` in `src/codehost/registry.ts`.
 - Add the repo access to `repoAccess` in `src/codehost/access.ts`.

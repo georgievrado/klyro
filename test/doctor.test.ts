@@ -1491,20 +1491,20 @@ describe("the github check's token reads of track repos", () => {
     });
 
     it.each([
-      ["no key file", {}, "Create a nonempty"],
-      ["an empty key", { key: "\n" }, "Create a nonempty"],
-      ["a key others can read", { key: "fake", mode: 0o644 }, "mode 0600"],
+      ["no key file", {}, "Put the Linear API key in"],
+      ["an empty key", { key: "\n" }, "Put the Linear API key in"],
+      ["a key others can read", { key: "fake", mode: 0o644 }, "chmod 600"],
       ["a key of two lines", { key: "fake\nsecond" }, "on one line"],
     ])("fails on %s and asks Linear nothing", async (_, options, detail) => {
       expect(await linearCheck(options)).toMatchObject({ check: { status: "fail", detail: expect.stringContaining(detail) }, asked: 0 });
     });
 
     it.each([
-      ["another workspace", () => Response.json({ data: { ...signedIn, viewer: { organization: { urlKey: "another" } } } }), "fail", "workspace, team UUID and prefix"],
-      ["another team", () => Response.json({ data: { ...signedIn, team: { id: linear.team, key: "ENG" } } }), "fail", "workspace, team UUID and prefix"],
+      ["another workspace", () => Response.json({ data: { ...signedIn, viewer: { organization: { urlKey: "another" } } } }), "fail", "The key's workspace is another"],
+      ["another team", () => Response.json({ data: { ...signedIn, team: { id: linear.team, key: "ENG" } } }), "fail", "the team's prefix ENG"],
       ["a used up rate limit", () => new Response("", { status: 429 }), "warn", "not checked: Linear's rate limit is used up"],
-      ["HTTP 401", () => new Response("", { status: 401 }), "fail", "Linear denied access"],
-      ["HTTP 403", () => new Response("", { status: 403 }), "fail", "Linear denied access"],
+      ["HTTP 401", () => new Response("", { status: 401 }), "fail", "check the key in linear.key"],
+      ["HTTP 403", () => new Response("", { status: 403 }), "fail", "check the key in linear.key"],
       ["HTTP 500", () => new Response("", { status: 500 }), "fail", "Could not read the Linear team"],
     ])("reports %s", async (_, answer, status, detail) => {
       expect((await linearCheck({ key: "fake", answer })).check).toMatchObject({ status, detail: expect.stringContaining(detail) });

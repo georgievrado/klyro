@@ -1,5 +1,6 @@
 import type { BranchProtection, ChangeChecks, ChangeRead, CiRun, CodeHost, DefaultBranchCiRun, DraftChange, FindingThreadsRead, LinkedPull, ListedChange, OpenChange, ReviewSnapshot, StatusWrite } from "../codehost/codehost.js";
 import { readByProvider } from "../batch.js";
+import { NO_SETUP } from "../linear/config.js";
 import type { Runner } from "../exec.js";
 import type { Env } from "../paths.js";
 import type { PullFile } from "../pipeline/dependencies.js";
@@ -84,7 +85,7 @@ export class GitHubCodeHost implements CodeHost {
   }
 
   private async ofLinear<T>(read: (owner: string, links: LinearLinks) => Promise<T>): Promise<T> {
-    if (this.linear === undefined) throw new Error("This part of Klyro was started for GitHub tickets only. That is a fault in Klyro, not in your settings");
+    if (this.linear === undefined) throw new Error(NO_SETUP);
     this.login ??= this.owner().catch((error: unknown) => {
       this.login = undefined;
       throw error;

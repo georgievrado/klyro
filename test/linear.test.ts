@@ -62,18 +62,18 @@ async function world() {
     const ok = (data: unknown) => Response.json({ data });
     const row = issues.get(id)!;
     switch (query) {
-      case queries.viewer: return ok({ viewer: { id: owner } });
-      case queries.detail: return ok({ issue: row ?? null });
-      case queries.children: return ok({ issue: { children: page([...issues.values()].filter(i => i.parent?.identifier === id)) } });
-      case queries.labels: return ok({ team: { labels: page([named(marks.track)]) } });
-      case queries.states: return ok({ team: { states: { nodes: ["Backlog", "Todo", "In Progress", "In Review", "Done"].map(named) } } });
-      case queries.create: {
+      case queries.viewer.query: return ok({ viewer: { id: owner } });
+      case queries.detail.query: return ok({ issue: row ?? null });
+      case queries.children.query: return ok({ issue: { children: page([...issues.values()].filter(i => i.parent?.identifier === id)) } });
+      case queries.labels.query: return ok({ team: { labels: page([named(marks.track)]) } });
+      case queries.states.query: return ok({ team: { states: { nodes: ["Backlog", "Todo", "In Progress", "In Review", "Done"].map(named) } } });
+      case queries.create.query: {
         const ref = seed("Zed/App#" + (issues.size + 1), { title: input.title, body: input.description });
         const created = issues.get(ticketShortId(ref))!;
         if (input.parentId) created.parent = { identifier: input.parentId };
         return ok({ issueCreate: { success: true, issue: created } });
       }
-      case queries.update:
+      case queries.update.query:
         if (input.stateId) row.state = named(input.stateId);
         if (input.parentId) row.parent = { identifier: input.parentId };
         if (input.addedLabelIds) row.labels.nodes.push(...input.addedLabelIds.map(named));
@@ -84,10 +84,10 @@ async function world() {
           row.history.nodes.unshift({ descriptionUpdatedBy: [{ id: owner }] });
         }
         return ok({ issueUpdate: { success: true, issue: row } });
-      case queries.open:
+      case queries.open.query:
         return ok({ issues: page([...issues.values()].filter(i => i.creator.id === filter.creator.id.eq && i.createdAt >= filter.createdAt.gte)) });
-      case queries.comment: return ok({ commentCreate: { success: true, comment: addComment(input.issueId, owner, input.body) } });
-      case queries.comments: return ok({ issue: { comments: page(comments.filter(c => c.issueId === id)) } });
+      case queries.comment.query: return ok({ commentCreate: { success: true, comment: addComment(input.issueId, owner, input.body) } });
+      case queries.comments.query: return ok({ issue: { comments: page(comments.filter(c => c.issueId === id)) } });
       default: throw new Error("Unexpected operation");
     }
   };
@@ -129,4 +129,22 @@ it("binds owner review to the current document revision even when previous text 
   row.description = "replacement";
   row.documentContent.updatedAt = "2026-05-01T00:00:00Z";
   expect((await tracker.readBrief(ref)).editor).toBeUndefined();
+});
+
+it("says what to fix when a ticket's status cannot be read or a ticket does not fit", async () => {
+  const { tracker, seed, issues } = await world();
+  const ref = seed("Zed/App#100");
+  const row = issues.get("APP-100")!;
+  const problem = async () => (await tracker.readText(ref)).status.problem;
+  expect(await problem()).toBeUndefined();
+  row.labels.nodes = [named("Done")];
+  expect(await problem()).toContain('the label "Done" names another state');
+  row.labels = { nodes: [], pageInfo: { ...row.labels.pageInfo, hasNextPage: true } };
+  expect(await problem()).toContain("more than 50 labels");
+  row.state = named("Triage");
+  expect(await problem()).toContain('does not use the Linear state "Triage"; move the issue to one of Backlog, Todo');
+  await expect(tracker.setStatus(ref, "ready")).rejects.toThrow('"Triage"');
+  row.parent = { identifier: "APP-7" };
+  await expect(tracker.linkTicket(seed("Zed/App#101"), ref)).rejects.toThrow("APP-100 already has the parent APP-7");
+  await expect(tracker.createUnlinked({ owner: "zed", repo: "other" }, "t", "b")).rejects.toThrow("belong to zed/app");
 });

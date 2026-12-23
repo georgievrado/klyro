@@ -9,5 +9,5 @@ it("keeps the Linear GraphQL endpoint inside its transport", async () => {
     if (file.endsWith(".ts") && (await readFile(join(root, file), "utf8")).includes("api.linear.app"))
       clients.push(file);
   }
-  expect(clients).toEqual([join("linear", "attachments.ts")]);
+  expect(clients).toEqual([join("linear", "client.ts")]);
 });
