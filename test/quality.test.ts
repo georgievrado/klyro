@@ -1,10 +1,10 @@
-import { generateKeyPairSync, verify } from "node:crypto";
+import { generateKeyPairSync, randomBytes, verify } from "node:crypto";
 import { access, chmod, link, mkdir, readdir, readFile, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import { buildProgram } from "../src/cli.js";
-import { type Runner, type RunResult, runProcess } from "../src/exec.js";
+import { type Runner, type RunOptions, type RunResult, runProcess, tooMuchOutput } from "../src/exec.js";
 import {
   CHECK_KINDS,
   type CheckKind,
@@ -91,6 +91,24 @@ const SEMGREP_JSON = JSON.stringify({
   errors: [],
 });
 
+// Copied from semgrep 1.189.0's JSON, `--config p/default`, on large test files of this repo.
+const SEMGREP_PARTIAL = {
+  code: 3,
+  level: "warn",
+  type: ["PartialParsing", [{ path: "test/playbooks.test.ts", start: { line: 580, col: 44, offset: 0 }, end: { line: 580, col: 45, offset: 1 } }]],
+  message: "Syntax error at line test/playbooks.test.ts:580:\n `/` was unexpected",
+  path: "test/playbooks.test.ts",
+  spans: [{ file: "test/playbooks.test.ts", start: { line: 580, col: 44, offset: 0 }, end: { line: 580, col: 45, offset: 1 } }],
+};
+const SEMGREP_TIMEOUT = {
+  code: 2,
+  level: "warn",
+  type: "Timeout",
+  rule_id: "javascript.express.security.audit.express-ssrf.express-ssrf",
+  message: "Timeout when running javascript.express.security.audit.express-ssrf.express-ssrf on test/admin.test.ts:\n ",
+  path: "test/admin.test.ts",
+};
+
 const DIFF_U0 = [
   "diff --git a/src/a.ts b/src/a.ts",
   "--- a/src/a.ts",
@@ -142,7 +160,45 @@ describe("scanner output", () => {
     ]);
     expect(() => parseSemgrep("not json")).toThrow();
     const errors = JSON.stringify({ results: [], errors: [{ level: "warn", path: "src/b.ts", message: "Syntax error" }, { level: "error", message: "rules failed" }] });
-    expect(parseSemgrep(errors).failedOn).toEqual(["src/b.ts", "its rules"]);
+    expect(parseSemgrep(errors).failed.map((f) => f.target)).toEqual(["src/b.ts", "its rules"]);
+  });
+
+  it("makes a file semgrep read only in part one high finding, whatever number of places and errors it has", () => {
+    const place = (line: number) => ({ path: "test/playbooks.test.ts", start: { line, col: 1 }, end: { line, col: 2 } });
+    const partial = (...lines: number[]) => ({ ...SEMGREP_PARTIAL, type: ["PartialParsing", lines.map(place)] });
+    const parse = (...errors: unknown[]) => parseSemgrep(JSON.stringify({ results: [], errors }));
+    const finding = (at: string) => ({
+      tool: "semgrep",
+      rule: "partial-parse",
+      severity: "high",
+      file: "test/playbooks.test.ts",
+      message: `semgrep could not parse ${at}, and may have missed code anywhere in the file, not only there: read all the PR's changes to it for what the scan would have caught`,
+    });
+    expect(parse(SEMGREP_PARTIAL)).toEqual({ failed: [], findings: [finding("this file at line 580")] });
+    expect(parse(partial(9, 2), partial(9, 5))).toEqual({ failed: [], findings: [finding("this file at lines 2, 5, 9")] });
+    expect(parse(partial(1, 2, 3, 4, 5)).findings).toEqual([finding("this file at lines 1, 2, 3 and 2 more")]);
+    // Places it cannot read still leave the finding.
+    expect(parse({ ...SEMGREP_PARTIAL, type: ["PartialParsing", "?"] }).findings).toEqual([finding("a part of this file")]);
+    expect(parse(SEMGREP_PARTIAL, { ...SEMGREP_PARTIAL, path: "src/b.ts" }).findings.map((f) => f.file)).toEqual(["test/playbooks.test.ts", "src/b.ts"]);
+  });
+
+  it("fails on a partial parse at level error, or of a file semgrep does not name", () => {
+    const failedOn = (error: object) => {
+      const out = parseSemgrep(JSON.stringify({ results: [], errors: [error] }));
+      expect(out.findings).toEqual([]);
+      return out.failed.map((f) => f.target);
+    };
+    expect(failedOn({ ...SEMGREP_PARTIAL, level: "error" })).toEqual(["test/playbooks.test.ts"]);
+    expect(failedOn({ ...SEMGREP_PARTIAL, path: undefined })).toEqual(["a file it does not name"]);
+    expect(failedOn({ ...SEMGREP_PARTIAL, path: "" })).toEqual(["a file it does not name"]);
+  });
+
+  it("fails on a rule that ran out of time or memory, and says which rule", () => {
+    const oom = { ...SEMGREP_TIMEOUT, type: "OutOfMemory", path: "src/big.ts", message: "Out of memory" };
+    expect(parseSemgrep(JSON.stringify({ results: [], errors: [SEMGREP_TIMEOUT, oom] })).failed).toEqual([
+      { target: "test/admin.test.ts", kind: "Timeout", rule: SEMGREP_TIMEOUT.rule_id, message: `Timeout when running ${SEMGREP_TIMEOUT.rule_id} on test/admin.test.ts:` },
+      { target: "src/big.ts", kind: "OutOfMemory", rule: SEMGREP_TIMEOUT.rule_id, message: "Out of memory" },
+    ]);
   });
 
   it("needs a JSON document from every scanner: empty output is not a pass", () => {
@@ -159,9 +215,24 @@ describe("scanner output", () => {
     expect(diffPath("/dev/null")).toBeUndefined();
     // An added line that starts with "++" is content, not a header.
     expect([...changedLines("--- a/x.ts\n+++ b/x.ts\n@@ -1,0 +2,2 @@\n+++ not a header\n+y")]).toEqual([["x.ts", [[2, 3]]]]);
+    // Two hunks of one file, then another file: each keeps its own list, in order.
+    expect([...changedLines("--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n@@ -5,0 +6,2 @@\n--- a/y.ts\n+++ b/y.ts\n@@ -1 +1 @@")]).toEqual([
+      ["x.ts", [[1, 1], [6, 7]]],
+      ["y.ts", [[1, 1]]],
+    ]);
     expect(repoOfRemote("git@github.com:Octo/my.repo.git")).toBe("Octo/my.repo");
     expect(repoOfRemote("https://github.com/o/r")).toBe("o/r");
     expect(repoOfRemote("https://gitlab.com/o/r.git")).toBeUndefined();
+  });
+
+  it("finds the changed lines of a file with 200,000 hunks in under 2 seconds", () => {
+    const hunks = Array.from({ length: 200_000 }, (_, i) => `@@ -${2 * i + 1} +${2 * i + 1} @@\n-a\n+b`);
+    const diff = ["--- a/x.ts", "+++ b/x.ts", ...hunks].join("\n");
+    const start = performance.now();
+    const ranges = changedLines(diff).get("x.ts");
+    expect(performance.now() - start).toBeLessThan(2000);
+    expect(ranges?.length).toBe(200_000);
+    expect(ranges?.at(-1)).toEqual([399_999, 399_999]);
   });
 });
 
@@ -245,7 +316,7 @@ describe("klyro check scan", () => {
     expect(gitleaks?.args).toContain(`--log-opts=${MB}..${HEAD}`);
     expect(gitleaks?.args).toContain("--redact");
     const semgrep = calls.find((c) => c.program === "semgrep" && c.args[0] === "scan");
-    expect(semgrep?.args).toEqual(["scan", "--config", "p/default", "--json", "--quiet", "--metrics", "off", "--", "src/a.ts"]);
+    expect(semgrep?.args).toEqual(["scan", "--config", "p/default", "--json", "--quiet", "--metrics", "off", "--timeout", "180", "--timeout-threshold", "1", "--", "src/a.ts"]);
   });
 
   it("scans dependencies only when a lockfile changed, and records a scanner that fails as an error", async () => {
@@ -305,6 +376,60 @@ describe("klyro check scan", () => {
       status: "error",
       detail: expect.stringContaining("could not scan other.ts"),
     });
+  });
+
+  /** semgrep's part of a scan where it prints `errors` and no result, on a diff that changes the two files the errors name. */
+  async function semgrepOn(...errors: unknown[]) {
+    const stdout = JSON.stringify({ results: [], errors });
+    const { run } = scanRunner(["test/playbooks.test.ts", "test/admin.test.ts"], { semgrep: (args) => (args[0] === "--version" ? {} : { stdout }) });
+    return (await runScan({ run, worktree: fakeWorktree(run), checked: fakeChecked(run), semgrepConfig: "p/default", now: 0 })).tools.find((t) => t.tool === "semgrep");
+  }
+
+  it("runs with a high finding on a file semgrep read only in part, which needs a disposition", async () => {
+    // The diff changes no line of the file the error names: the finding stays all the same.
+    const partial = await semgrepOn(SEMGREP_PARTIAL);
+    expect(partial).toMatchObject({ status: "ran", detail: "1 finding", findings: [{ rule: "partial-parse", severity: "high", file: "test/playbooks.test.ts" }] });
+    if (partial === undefined) throw new Error("semgrep did not run");
+    const security = (...entries: unknown[]) => settle({ kind: "security", file: findings(entries), scan: scan([partial]), requiredScanners: ["semgrep"], history: [] });
+    expect(security()).toMatchObject({
+      state: "failure",
+      problems: ["high semgrep partial-parse at test/playbooks.test.ts is not settled; fix it and scan again, or record it with a disposition"],
+    });
+    const entry = { id: "S1", source: "scanner", tool: "semgrep", rule: "partial-parse", severity: "high", file: "test/playbooks.test.ts", title: "Read only in part" };
+    expect(security({ ...entry, disposition: { kind: "declined", reason: "Read every change to the file: only test assertions, nothing for the scan to catch." } }).state).toBe("success");
+    expect(security({ ...entry, file: "test/admin.test.ts", disposition: { kind: "declined", reason: "Read every change to the file: only test assertions." } }).state).toBe("failure");
+  });
+
+  it("fails on a partial parse of a file semgrep does not name", async () => {
+    expect(await semgrepOn({ ...SEMGREP_PARTIAL, path: undefined })).toMatchObject({
+      status: "error",
+      detail: expect.stringContaining("it could not scan a file it does not name (Syntax error at line test/playbooks.test.ts:580)"),
+      findings: [],
+    });
+  });
+
+  it("fails where a semgrep rule ran out of time, a partial parse beside it or not, and says what to do", async () => {
+    expect(await semgrepOn(SEMGREP_PARTIAL, SEMGREP_TIMEOUT)).toMatchObject({
+      status: "error",
+      detail:
+        "it could not scan test/admin.test.ts (rule express-ssrf ran out of time, over 180 s); a busy machine can cause running out of time or memory, so run `klyro check scan` again when fewer sessions run",
+    });
+  });
+
+  it("says what to do when the whole semgrep run timed out", async () => {
+    const { run } = scanRunner(["src/a.ts"], { semgrep: (args) => (args[0] === "--version" ? {} : { code: 124 }) });
+    const wholeRun = await runScan({ run, worktree: fakeWorktree(run), checked: fakeChecked(run), semgrepConfig: "p/default", now: 0 });
+    expect(wholeRun.tools.find((t) => t.tool === "semgrep")).toMatchObject({
+      status: "error",
+      detail: "timed out after 10 minutes; a busy machine can cause running out of time or memory, so run `klyro check scan` again when fewer sessions run",
+    });
+  });
+
+  it("fails on a file semgrep could not parse at all, and says how to see the whole error", async () => {
+    const syntax = { level: "error", type: "Syntax error", path: "test/admin.test.ts", message: "Syntax error at line 3\nmore" };
+    expect((await semgrepOn(syntax))?.detail).toBe(
+      "it could not scan test/admin.test.ts (Syntax error at line 3); run semgrep by hand on test/admin.test.ts, with the config qualityGate.semgrepConfig names, to see the whole error",
+    );
   });
 
   it("makes a diff that switches the scanners off for itself a high finding", () => {
@@ -917,7 +1042,7 @@ describe("klyro check report", () => {
   }
 
   describe("with the clerk's read of the last 2 minutes", () => {
-    const linkedReads = (gh: FakeGitHub) => gh.requests.filter((r) => r.operation === "KlyroLinkedPulls").length;
+    const linkedReads = (gh: FakeGitHub) => gh.requests.filter((r) => r.operation === "KlyroPullDetails").length;
     const pullReads = (gh: FakeGitHub) => gh.requests.filter((r) => r.path?.startsWith("/repos/") === true && r.path.includes("/pulls")).map((r) => `${r.method} ${r.path}`);
     const security = async (w: Awaited<ReturnType<typeof world>>) => {
       await saveScan(w.paths.stateDir, scan(ALL_RAN));
@@ -1753,6 +1878,23 @@ describe("openWorktree", () => {
     for (const call of c.calls) expect(call.slice(0, 3)).toEqual(["config", "--file", join(c.repoDir, ".git", "config")]);
   });
 
+  it("hands maxOutputBytes to the Runner, as openChecked's git does, and leaves it out when not given", async () => {
+    const c = await checkout();
+    const seen: Array<RunOptions | undefined> = [];
+    const run: Runner = (program, args, options) => {
+      if (gitCommand(args)[0] === "version") seen.push(options);
+      return c.run(program, args, options);
+    };
+    for (const git of [await opened(run, c.repoDir, c.wt), openChecked(run, join(c.root, "state"), new FakeClock(), "o", "r").git]) {
+      seen.length = 0;
+      await git(["version"]);
+      await git(["version"], 5_000);
+      await git(["version"], 5_000, 5 * 1024 * 1024);
+      expect(seen.map((options) => options !== undefined && "maxOutputBytes" in options)).toEqual([false, false, true]);
+      expect(seen[2]).toMatchObject({ timeoutMs: 5_000, maxOutputBytes: 5 * 1024 * 1024 });
+    }
+  });
+
   it("checks the clone again before every call, and refuses once its config names a program", async () => {
     const c = await checkout();
     const git = await opened(c.run, c.repoDir, c.wt);
@@ -1762,6 +1904,9 @@ describe("openWorktree", () => {
     expect(c.calls.some((call) => call.includes("status"))).toBe(false);
   });
 });
+
+/** gitleaks' inline suppression, in two parts so that a scan of this file does not report it. */
+const ALLOW = ["gitleaks", "allow"].join(":");
 
 describe("klyro check scan on a real repo", () => {
   /**
@@ -1840,6 +1985,80 @@ describe("klyro check scan on a real repo", () => {
     ]);
     expect(logs).toEqual([{ code: 0, stdout: expect.stringContaining("+recorded"), stderr: "" }]);
     expect(files.get("b.ts")).toBe("x // gitleaks:allow\n");
+  });
+
+  it("scans and records a diff over 16 MB, and still sees a suppression after the binary file", async () => {
+    const c = await checkout();
+    const state = join(c.root, "state");
+    // Random bytes count almost double once decoded as UTF-8.
+    await writeFile(join(c.wt, "m.png"), randomBytes(12 * 1024 * 1024));
+    await writeFile(join(c.wt, "b.ts"), `one\nx // ${ALLOW}\n`);
+    await writeFile(join(c.wt, "z.ts"), `one\ntwo\nx // ${ALLOW}\n`);
+    await c.git(c.wt, "add", "m.png", "b.ts", "z.ts");
+    await c.git(c.wt, "commit", "-qm", "images");
+    let diff = "";
+    const run: Runner = async (program, args, options) => {
+      const result = await c.run(program, args, options);
+      if (args.includes("--text")) diff = result.stdout;
+      return result;
+    };
+    const { record } = await scanOf(c.wt, state, run);
+    expect(Buffer.byteLength(diff)).toBeGreaterThan(16 * 1024 * 1024);
+    // z.ts comes after the binary file in the diff.
+    expect(diff.indexOf("+++ b/z.ts")).toBeGreaterThan(diff.indexOf("+++ b/m.png"));
+    expect(record.tools[0]?.findings).toEqual([
+      expect.objectContaining({ rule: "inline-suppression", file: "b.ts", line: 2 }),
+      expect.objectContaining({ rule: "inline-suppression", file: "z.ts", line: 3 }),
+    ]);
+    expect(await loadScan(state, "o/r", record.head)).toEqual(record);
+  });
+
+  it("sees a suppression in a source file that holds a NUL byte", async () => {
+    const c = await checkout();
+    await writeFile(join(c.wt, "b.ts"), `const a = '\0';\nx // ${ALLOW}\n`);
+    await c.git(c.wt, "add", "b.ts");
+    await c.git(c.wt, "commit", "-qm", "nul");
+    const { record } = await scanOf(c.wt, join(c.root, "state"), c.run);
+    expect(record.tools[0]?.findings).toEqual([expect.objectContaining({ rule: "inline-suppression", file: "b.ts", line: 2 })]);
+  });
+
+  it("refuses a diff over 128 MB without a record, and says so for no other failure", async () => {
+    const c = await checkout();
+    const state = join(c.root, "state");
+    const failing = (stderr: string): Runner => async (program, args, options) =>
+      args.includes("--text") ? { code: 1, stdout: "cut", stderr } : c.run(program, args, options);
+    const errorOf = (stderr: string) => scanOf(c.wt, state, failing(stderr)).then(() => "resolved", (error: Error) => error.message);
+    const tooLarge = await errorOf(tooMuchOutput("git", 128 * 1024 * 1024));
+    expect(tooLarge).toContain("128 MB");
+    expect(tooLarge).toContain("nothing was recorded");
+    expect(tooLarge).toContain("split the PR");
+    for (const stderr of ["fatal: bad object", tooMuchOutput("git", 16 * 1024 * 1024)]) {
+      const other = await errorOf(stderr);
+      expect(other).toMatch(/^git .*--text.* failed: /);
+      expect(other).toContain(stderr);
+      expect(other).not.toContain("split");
+    }
+    await expect(readdir(join(state, "checks"))).rejects.toThrow(/ENOENT/);
+  });
+
+  it("asks for more than the usual output only for the PR's diff", async () => {
+    const c = await checkout();
+    await writeFile(join(c.wt, "b.ts"), "x\n");
+    await c.git(c.wt, "add", "b.ts");
+    await c.git(c.wt, "commit", "-qm", "b");
+    const calls: Array<{ program: string; args: readonly string[]; options: RunOptions | undefined }> = [];
+    const run: Runner = async (program, args, options) => {
+      calls.push({ program, args, options });
+      if (program === "git") return c.run(program, toGitHub(args, c.repoDir), options);
+      return { code: 0, stdout: program === "gitleaks" ? "[]" : '{"results":[]}', stderr: "" };
+    };
+    const worktree = await openWorktree(run, c.repoDir, c.wt);
+    if ("problem" in worktree) throw new Error(worktree.problem);
+    const checked = (owner: string, repo: string) => openChecked(run, join(c.root, "state"), new FakeClock(), owner, repo);
+    await runScan({ run, worktree, checked, semgrepConfig: "p/default", now: 0 });
+    const raised = calls.filter((call) => call.options !== undefined && "maxOutputBytes" in call.options);
+    expect(raised.map((call) => [call.program, gitCommand(call.args)[0], call.args.includes("--text"), call.options?.maxOutputBytes])).toEqual([["git", "diff", true, 128 * 1024 * 1024]]);
+    expect(new Set(calls.map((call) => call.program))).toEqual(new Set(["git", "gitleaks", "osv-scanner", "semgrep"]));
   });
 
   it("runs every scanner on a fixed copy of the recorded commit, never the worktree, while the worktree changes under it", async () => {

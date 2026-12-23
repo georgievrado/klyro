@@ -1,12 +1,15 @@
+import { stoppedOnLogin, workGoesOn } from "../pipeline/login-resume.js";
+import { LOGIN_PROBLEM } from "../sessions/api-errors.js";
+import type { SessionRecord } from "../sessions/registry.js";
 import type { Clock } from "../clock.js";
 import { GITHUB_BUDGET_CHECK } from "../github/budget.js";
 import { getConfigValue, type KlyroConfig, parseConfig, runtimeEntries } from "../config.js";
 import { optionLabel, type Decision } from "../decisions/model.js";
 import type { DecisionStore } from "../decisions/store.js";
-import { CLERK_SESSION, errorReason, failedQuestionPull, isClerkMergeQuestion, reviewStuckPull } from "../pipeline/clerk.js";
+import { CLERK_SESSION, errorReason, failedQuestionPull, reviewStuckPull } from "../pipeline/clerk.js";
 import { FINDING_ACTION_FAILED, findingStuckPull } from "../pipeline/held-findings.js";
 import type { EventBus } from "../events/bus.js";
-import type { Escalation, StallEntry } from "../pipeline/state.js";
+import type { ClerkState, Escalation, MergeHolds, StallEntry } from "../pipeline/state.js";
 import { stallLine } from "../pipeline/watchdog.js";
 import type { RunnerWait } from "../pipeline/waits.js";
 import { loginOf, severityOf, shown, type ReviewDetail } from "../github/review-panel.js";
@@ -17,7 +20,7 @@ import type { SessionService } from "../sessions/service.js";
 import type { SettingsService } from "../settings.js";
 import { whyNotStartable, type Ticket } from "../tickets/model.js";
 import { changeUrl, formatChangeRef, formatTicketRef, parseChangeRef, parseTicketRef, ticketHostRunUrl, ticketUrl, type ChangeRef, type TicketRef } from "../refs.js";
-import { DEFAULT_SWITCHES, type TrackEntry, type TrackRegistry } from "../tracks/registry.js";
+import { DEFAULT_SWITCHES, looserGates, type TrackEntry, type TrackRegistry } from "../tracks/registry.js";
 import type { TrackService, TrackView } from "../tracks/service.js";
 import {
   activityText,
@@ -47,6 +50,9 @@ export const TRACK_TTL_MS = 60_000;
 export const HEALTH_TTL_MS = 5 * 60_000;
 const SHIPPED_DAYS = 7;
 
+/** What the clerk raised, and whether only the worker's manager can clear it. */
+export type RaisedItem = Escalation & { readonly forManager?: boolean };
+
 export interface WebViewDeps {
   readonly registry: Pick<TrackRegistry, "list">;
   /** Signs in to GitHub on first use; a failure shows on the page, not at start. */
@@ -61,14 +67,16 @@ export interface WebViewDeps {
   readonly config: () => Promise<KlyroConfig>;
   readonly settings: Pick<SettingsService, "recent">;
   readonly clock: Clock;
-  /** Stuck workers the clerk raised to the owner (clerk.json). */
-  readonly escalations?: () => Promise<readonly Escalation[]>;
+  /** What the clerk raised (clerk.json); a stuck worker only its manager can help is `forManager`. */
+  readonly escalations?: () => Promise<readonly RaisedItem[]>;
+  /** Each ticket as the clerk last read it (clerk.json), by lowercase ref. */
+  readonly tickets?: () => Promise<ClerkState["tickets"]>;
   /** Sessions the stall watchdog marked as a health issue (clerk.json watchdog entries with `health`). */
   readonly stalls?: () => Promise<readonly StallEntry[]>;
   /** Ready tickets the runner holds behind a stalled worker's ticket (runner-waits.json), only those whose stall still stands in clerk.json. */
   readonly waits?: () => Promise<readonly RunnerWait[]>;
-  /** Tickets the clerk holds for the owner's merge approval (clerk.json heldForMerge), lowercased ref to the PR it recorded, if any. */
-  readonly mergeHolds?: () => Promise<ReadonlyMap<string, string | undefined>>;
+  /** Tickets the clerk holds for the owner's merge approval (clerk.json heldForMerge), lowercased ref to the PR and the merge question it recorded, if any. */
+  readonly mergeHolds?: () => Promise<MergeHolds>;
   /** Each ticket's open PR as clerk.json last recorded it: lowercased ticket ref to PR ref. */
   readonly openPulls?: () => Promise<ReadonlyMap<string, string>>;
   /** Each ticket's failed CI run on its PR's current head (ci-runs.json matched against clerk.json): lowercased ticket ref to its GitHub Actions run URL. */
@@ -106,9 +114,11 @@ export class WebViews {
     ]);
     const holds = holdsRead.map;
     const open = decisions.filter((d) => d.status === "open");
-    const answered: Decision[] = [];
+    // The merge questions the clerk recorded that the owner answered and the clerk has yet to act on.
+    const recorded = new Set([...holds.values()].map((h) => h.question));
+    const answered = new Set<string>();
     for (const d of decisions) {
-      if (d.status === "answered" && d.acted === undefined && isClerkMergeQuestion(d) && (await this.deps.settled(d))) answered.push(d);
+      if (d.status === "answered" && d.acted === undefined && recorded.has(d.posted.id) && (await this.deps.settled(d))) answered.add(d.posted.id);
     }
     // Each manager check with the track it is about, so its Needs-you item links to that track.
     const managerChecks = await Promise.all(
@@ -126,7 +136,8 @@ export class WebViews {
     for (const board of boards) {
       for (const t of board.columns.held) {
         // The owner answered; the clerk has yet to act on it.
-        if (answered.some((d) => d.posted.ticket?.toLowerCase() === t.ref.toLowerCase())) continue;
+        const question = holds.get(t.ref.toLowerCase())?.question;
+        if (question !== undefined && answered.has(question)) continue;
         const wait = mergeWait(t, holds, decisions);
         if (wait !== undefined) waits.set(t.ref.toLowerCase(), wait);
       }
@@ -142,7 +153,25 @@ export class WebViews {
     // manager has an `overlap` event for each, and the stall clears or escalates by itself.
     // The stalled session's own item names them. None when the waits cannot be read.
     const runnerWaits = await (this.deps.waits?.() ?? Promise.resolve([])).catch((): readonly RunnerWait[] => []);
-    for (const item of await this.stillStuck(sessions.rows, pulls, runs, boards, options.refresh === true, runnerWaits)) needsYou.push(item);
+    // One sign-in clears every session that stopped on a login problem, so they share one item.
+    // Only those the clerk will tell to carry on: a paused track's or a closed ticket's session is told nothing.
+    const tickets = await (this.deps.tickets?.() ?? Promise.resolve({})).catch(() => ({}));
+    const activeTracks = new Set(entries.filter((e) => !e.switches.paused).map((e) => formatTicketRef(e.ref).toLowerCase()));
+    const resumable = new Set(sessions.signedOut.filter((record) => workGoesOn(record, tickets, activeTracks)).map((record) => record.name));
+    const onLoginItem = (row: SessionRow): boolean => resumable.has(row.name);
+    const signedOut = sessions.rows.filter(onLoginItem);
+    if (signedOut.length > 0) needsYou.push(loginItem(signedOut));
+    // Only a manager can help most stuck workers: they are no item here. A stuck manager's own item counts them.
+    const stuckManagers = new Set(
+      entries.filter((e) => !e.switches.paused && managerStuck(managerOf(e, sessions.rows))).map((e) => formatTicketRef(e.ref).toLowerCase()),
+    );
+    const raised = await (this.deps.escalations?.() ?? Promise.resolve([])).catch((): readonly RaisedItem[] => []);
+    const covered = (e: RaisedItem, row: SessionRow): boolean => onLoginItem(row) || e.forManager === true;
+    const held = raised.filter((e) => {
+      const row = stillStuckRow(e, sessions.rows);
+      return e.forManager === true && row !== undefined && !onLoginItem(row) && stuckManagers.has(e.track.toLowerCase());
+    });
+    for (const item of await this.raisedItems(raised, sessions.rows, pulls, runs, boards, options.refresh === true, runnerWaits, covered)) needsYou.push(item);
     // One short line per stalled session, with no screen text; it replaces the `stalls` check's item.
     // When the stalled sessions cannot be read, the check's own item stays, so the warning is not lost.
     const stalls = await (this.deps.stalls?.() ?? Promise.resolve([])).then(
@@ -151,12 +180,13 @@ export class WebViews {
     );
     for (const e of stalls ?? []) {
       const row = sessions.rows.find((r) => r.name === e.session);
-      if (row === undefined) continue;
+      // A worker with no known cause is its manager's to look at; the Health page's stalls check names it.
+      if (row === undefined || row.role === "worker") continue;
       needsYou.push({ kind: "session", text: `${stallLine(e, now)}${waitingOn(runnerWaits, e.session ?? "")}`, actions: sessionActions(row, ["peek", "open-terminal"]), related: sessionNeedRelated(row, sessions.rows, pulls) });
     }
     for (const s of sessions.rows) {
       // The triage waiting, quiet or stalled; a manager's shows through its health check below.
-      if (s.role !== "triage" || s.activity === undefined || !OWNER_NOW.has(s.activity.state)) continue;
+      if (s.role !== "triage" || s.activity === undefined || !OWNER_NOW.has(s.activity.state) || onLoginItem(s)) continue;
       needsYou.push({ kind: "session", text: `${s.name} is ${activityText(s.activity, now)}. ${s.activity.state === "stalled" ? STALLED_TEXT : "Answer it."}`, actions: sessionActions(s, ["open-terminal", "peek", "send"]), related: sessionNeedRelated(s, sessions.rows, pulls) });
     }
     if (holdsRead.error !== undefined) {
@@ -203,7 +233,11 @@ export class WebViews {
     }
     for (const { entry, check: h } of managerChecks) {
       if (h.status === "ok") continue;
-      needsYou.push({ kind: "health", text: `${h.name}: ${h.detail}`, ...(h.actions !== undefined ? { actions: h.actions } : {}), related: managerNeedRelated(entry, sessions.rows) });
+      const manager = managerOf(entry, sessions.rows);
+      if (manager !== undefined && onLoginItem(manager)) continue;
+      const stuck = held.filter((e) => e.track.toLowerCase() === formatTicketRef(entry.ref).toLowerCase()).length;
+      const waiting = stuck === 0 ? "" : `; ${stuck} stuck worker${stuck === 1 ? " waits" : "s wait"} on it`;
+      needsYou.push({ kind: "health", text: `${h.name}: ${h.detail}${waiting}`, ...(h.actions !== undefined ? { actions: h.actions } : {}), related: managerNeedRelated(entry, sessions.rows) });
     }
 
     return {
@@ -281,7 +315,7 @@ export class WebViews {
         triage,
         runtimes,
       },
-      tracks: entries.map((entry) => ({ ref: formatTicketRef(entry.ref), switches: entry.switches })),
+      tracks: entries.map((entry) => ({ ref: formatTicketRef(entry.ref), switches: entry.switches, looser: looserGates(entry) })),
       log,
       defaults: { config: configDefaults(), switches: DEFAULT_SWITCHES },
     };
@@ -311,13 +345,15 @@ export class WebViews {
         .then((entries) => this.relatedPulls(entries))
         .catch(() => new Map<string, string>()),
     ]);
-    return { ...listed, rows: withSessionRelated(listed.rows, pulls) };
+    return { rows: withSessionRelated(listed.rows, pulls), ...(listed.error !== undefined ? { error: listed.error } : {}) };
   }
 
-  private async listSessions(): Promise<{ rows: SessionRow[]; error?: string }> {
+  /** The sessions, and the records of the running ones whose turn ended on a login problem and that nothing resumed yet. */
+  private async listSessions(): Promise<{ rows: SessionRow[]; signedOut: readonly SessionRecord[]; error?: string }> {
     try {
       const views = await (await this.deps.sessions()).list();
       return {
+        signedOut: views.filter(stoppedOnLogin).map((v) => v.record),
         rows: views.map((v) => ({
           name: v.record.name,
           role: v.record.role,
@@ -330,7 +366,7 @@ export class WebViews {
         })),
       };
     } catch (error) {
-      return { rows: [], error: (error as Error).message };
+      return { rows: [], signedOut: [], error: (error as Error).message };
     }
   }
 
@@ -347,16 +383,18 @@ export class WebViews {
    * Each item names the ticket and PR by title; a review-stuck one also says
    * who holds the change request and what is open, read from GitHub now.
    */
-  private async stillStuck(
+  private async raisedItems(
+    raised: readonly RaisedItem[],
     rows: readonly SessionRow[],
     pulls: ReadonlyMap<string, string>,
     runs: ReadonlyMap<string, string>,
     boards: readonly TrackBoard[],
     refresh: boolean,
     waits: readonly RunnerWait[],
+    /** Whether another item already covers this worker. */
+    covered: (e: RaisedItem, row: SessionRow) => boolean,
   ): Promise<NeedItem[]> {
     const now = this.deps.clock.now();
-    const raised = await (this.deps.escalations?.() ?? Promise.resolve([])).catch((): readonly Escalation[] => []);
     const titles = new Map<string, string>();
     for (const board of boards) {
       for (const status of TICKET_STATUSES) for (const t of board.columns[status]) titles.set(t.ref.toLowerCase(), t.title);
@@ -396,15 +434,14 @@ export class WebViews {
         });
         continue;
       }
-      const row = rows.find((r) => r.name === e.session);
-      if (row?.activity === undefined || row.activity.state !== e.state || row.activity.since !== new Date(e.since).toISOString()) continue;
+      const row = stillStuckRow(e, rows);
+      if (row === undefined || covered(e, row)) continue;
       // The stall watchdog's fixed text already says what to do.
       if (e.kind === "stall") {
         items.push({ kind: "session", text: `${e.text}${waitingOn(waits, e.session)}`, actions: sessionActions(row, ["peek", "open-terminal"]), related: sessionNeedRelated(row, rows, pulls) });
         continue;
       }
-      const next = ESCALATION_ACTION[e.state] ?? ESCALATION_ACTION.quiet;
-      items.push({ kind: "session", text: `${e.text}. ${next?.text ?? ""}`, actions: sessionActions(row, next?.actions ?? ["open-terminal"]), related: sessionNeedRelated(row, rows, pulls) });
+      items.push({ kind: "session", text: `${e.text}. ${STALLED_TEXT}`, actions: sessionActions(row, ["open-terminal", "peek", "send"]), related: sessionNeedRelated(row, rows, pulls) });
     }
     return Promise.all(items);
   }
@@ -457,7 +494,7 @@ export class WebViews {
    * no hold, since an unverified merge item is worse than none; its error is
    * kept so the Now view can tell the owner.
    */
-  private async mergeHolds(): Promise<{ map: ReadonlyMap<string, string | undefined>; error?: string }> {
+  private async mergeHolds(): Promise<{ map: MergeHolds; error?: string }> {
     try {
       return { map: (await this.deps.mergeHolds?.()) ?? new Map() };
     } catch (error) {
@@ -507,7 +544,7 @@ export class WebViews {
   private async managerCheck(entry: TrackEntry, sessions: readonly SessionRow[]): Promise<HealthItem> {
     const ref = formatTicketRef(entry.ref);
     const name = `manager ${ref}`;
-    const manager = sessions.find((s) => s.role === "manager" && s.ref.toLowerCase() === ref.toLowerCase());
+    const manager = managerOf(entry, sessions);
     if (entry.switches.paused) return { name, status: "ok", detail: "the track is paused" };
     if (manager === undefined || manager.state === "exited" || manager.state === "gone") {
       return { name, status: "warn", detail: "no manager is running", actions: [{ id: "start-manager", label: "Start manager", issue: ref }] };
@@ -635,26 +672,45 @@ export class ReviewCache {
 /** Activity states of a manager or the triage that only the owner can clear. */
 const OWNER_NOW: ReadonlySet<string> = new Set(["waiting-permission", "waiting-input", "quiet", "stalled"]);
 
+/** The track's manager session, live or ended. */
+function managerOf(entry: TrackEntry, rows: readonly SessionRow[]): SessionRow | undefined {
+  const ref = formatTicketRef(entry.ref).toLowerCase();
+  return rows.find((s) => s.role === "manager" && s.ref.toLowerCase() === ref);
+}
+
+/** Whether the manager handles no events until the owner acts, as `managerCheck` warns. */
+function managerStuck(manager: SessionRow | undefined): boolean {
+  return manager === undefined || manager.state !== "running" || (manager.activity !== undefined && OWNER_NOW.has(manager.activity.state));
+}
+
+/** The session a raised item is about, while it is still in the same state since the same time. */
+function stillStuckRow(e: RaisedItem, rows: readonly SessionRow[]): SessionRow | undefined {
+  const row = rows.find((r) => r.name === e.session);
+  return row?.activity?.state === e.state && row.activity.since === new Date(e.since).toISOString() ? row : undefined;
+}
+
+/** The one item for every session that stopped on a login problem. */
+function loginItem(rows: readonly SessionRow[]): NeedItem {
+  const [first] = rows;
+  const one = rows.length === 1;
+  return {
+    kind: "session",
+    text:
+      `${rows.length} session${one ? "" : "s"} stopped on ${LOGIN_PROBLEM}. Sign in again in ${one ? "its terminal" : "the terminal of any one of them"}; ` +
+      `Klyro then tells ${one ? "it" : "each"} to carry on at its next clerk run, unless a line is typed in its prompt: send or clear that yourself.`,
+    actions: first === undefined ? [] : sessionActions(first, ["open-terminal", "peek"]),
+    related: rows.filter((row) => row.role !== "triage").map((row) => sessionLink(row.role === "worker" ? "worker-session" : "manager-session", row)),
+  };
+}
+
 /** What to do about a session that stalled on an API error. */
 const STALLED_TEXT = "Open its terminal, fix the login if it asks for one, and tell it to carry on.";
 
-/** What to do about each raised worker state, and the buttons that do it. */
-const ESCALATION_ACTION: Readonly<Record<string, { readonly text: string; readonly actions: readonly SessionActionId[] }>> = {
-  "waiting-permission": { text: "Pick an option, or tell the manager what to allow.", actions: ["peek", "choose", "open-terminal"] },
-  "waiting-input": { text: "Answer it.", actions: ["send", "peek", "open-terminal"] },
-  "waiting-manager": { text: "Answer it, or check the track's manager.", actions: ["send", "peek"] },
-  stalled: { text: STALLED_TEXT, actions: ["open-terminal", "peek", "send"] },
-  idle: { text: "Read its last lines and tell it what to do next.", actions: ["peek", "send"] },
-  quiet: { text: "Check the command it runs; stop it if it hangs.", actions: ["peek", "open-terminal", "stop"] },
-};
-
-type SessionActionId = "open-terminal" | "peek" | "send" | "choose" | "stop";
+type SessionActionId = "open-terminal" | "peek" | "send";
 const SESSION_LABELS: Readonly<Record<SessionActionId, string>> = {
   "open-terminal": "Open terminal",
   peek: "Peek",
   send: "Send message",
-  choose: "Choose option",
-  stop: "Stop",
 };
 
 /** Buttons for one session, in the order given. */
@@ -890,26 +946,20 @@ interface MergeWait {
 /**
  * Where a held ticket waits for the owner's merge approval, or undefined when
  * it does not. Only the clerk's own record (clerk.json heldForMerge) makes a
- * ticket wait: any session can post a decision that looks like the clerk's
- * merge question. Only a question about the PR the clerk recorded for this
- * hold can name the link; the newest one does, unless the owner answered it
- * "hold". With none open, the link is that PR. When the link opens a merge
- * question, `decision` names that question's id.
+ * ticket wait and says which decision is its merge question: any session can
+ * post one that looks like it, so no other decision is searched. The link
+ * opens that question while it is open or its answer is not acted on yet, and
+ * `decision` then names it; an answer other than "merge", acted on, ends the
+ * wait. Otherwise the link is the recorded PR, or the ticket.
  */
-function mergeWait(t: TicketCard, holds: ReadonlyMap<string, string | undefined>, decisions: readonly Decision[]): MergeWait | undefined {
-  const key = t.ref.toLowerCase();
-  if (!holds.has(key)) return undefined;
-  const pr = holds.get(key);
-  let newest: Decision | undefined;
-  for (const d of decisions) {
-    if (!isClerkMergeQuestion(d) || d.posted.ticket?.toLowerCase() !== key) continue;
-    // A look-alike about another PR, or a hold with no PR recorded, never names the link.
-    if (pr === undefined || d.posted.pr?.toLowerCase() !== pr.toLowerCase()) continue;
-    if (newest === undefined || d.postedAt > newest.postedAt || (d.postedAt === newest.postedAt && d.posted.id > newest.posted.id)) newest = d;
-  }
-  if (newest !== undefined) {
-    if (newest.status === "open" || (newest.status === "answered" && newest.acted === undefined)) return { link: decisionHref(newest.posted.id), decision: newest.posted.id };
-    if (newest.status === "answered" && newest.acted !== undefined && newest.acted.chosen !== "merge") return undefined;
+function mergeWait(t: TicketCard, holds: MergeHolds, decisions: readonly Decision[]): MergeWait | undefined {
+  const hold = holds.get(t.ref.toLowerCase());
+  if (hold === undefined) return undefined;
+  const { pr, question } = hold;
+  const asked = question !== undefined ? decisions.find((d) => d.posted.id === question) : undefined;
+  if (asked !== undefined) {
+    if (asked.status === "open" || (asked.status === "answered" && asked.acted === undefined)) return { link: decisionHref(asked.posted.id), decision: asked.posted.id };
+    if (asked.status === "answered" && asked.acted?.chosen !== "merge") return undefined;
   }
   if (pr === undefined) return { link: t.url };
   try {

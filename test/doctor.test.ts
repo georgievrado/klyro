@@ -15,7 +15,10 @@ import { createGitHubClient, fetchViewer } from "../src/github/client.js";
 import { NoTokenError, resolveToken } from "../src/github/token.js";
 import type { KeyExchange } from "../src/remote/key-exchange.js";
 import { FakeClock, fakeGraphQlFetch, fakeRunner, tempPaths } from "./helpers.js";
+import { type ClerkState, ClerkStateStore, emptyState } from "../src/pipeline/state.js";
 import { appendBudget } from "../src/github/budget.js";
+import { EventBus } from "../src/events/bus.js";
+import { decidedDetail, unsignedAnswerDetail } from "../src/gates.js";
 
 const viewerBody = {
   data: { viewer: { login: "octo" }, rateLimit: { remaining: 4900, limit: 5000, resetAt: "2026-12-10T13:00:00Z" } },
@@ -71,12 +74,100 @@ describe("runDoctor", () => {
     for (const job of ["runner", "clerk", "inbox", "daily", "autoupdate"]) await writeFile(join(home, "Library", "LaunchAgents", `dev.klyro.${job}.plist`), "");
     const results = await runDoctor({ ...d, home });
     expect(results.filter((r) => r.status !== "ok")).toEqual([]);
-    expect(results.map((r) => r.name)).toEqual(["node", "platform", "git", "gh", "tmux", "runtime claude-code", "config", "state dir", "jobs", "scanners", "snapshots", "auto update", "triage", "sandbox", "disk", "sessions", "stalls", "remote", "key exchange", "providers", "github", "github budget", "branch protection", "checks app"]);
+    expect(results.map((r) => r.name)).toEqual(["node", "platform", "git", "gh", "tmux", "runtime claude-code", "config", "gates", "state dir", "jobs", "scanners", "snapshots", "auto update", "triage", "sandbox", "disk", "sessions", "stalls", "remote", "identity", "key exchange", "providers", "github", "github budget", "branch protection", "checks app"]);
     expect(results.find((r) => r.name === "github")?.detail).toBe(
       "signed in as octo (token from GITHUB_TOKEN); 4900/5000 API points left",
     );
     expect(results.find((r) => r.name === "tmux")?.detail).toBe("tmux 3.5a");
     expect(results.find((r) => r.name === "providers")).toMatchObject({ status: "ok", detail: "tracker github, code host github; in use: github" });
+  });
+
+  describe("the gates check", () => {
+    const LOOSE = '{"gates":{"autoMerge":true}}';
+    const PENDING = "o/r#5: gate record comment not posted yet";
+    const record = (fields: Record<string, unknown> = {}) => ({ at: 0, track: "o/r#1", ticket: "o/r#2", pr: "o/r#5", head: "abc", gate: "autoMerge", line: "merged", confirmed: true, ...fields });
+
+    /** The check with these files; `config` and `tracks` are the files' text, `own` what track o/r#1 stores. */
+    async function gates(files: { config?: string; own?: Record<string, boolean>; tracks?: string; records?: Record<string, unknown> }) {
+      const d = await deps();
+      await mkdir(d.paths.configDir, { recursive: true });
+      await mkdir(d.paths.stateDir, { recursive: true });
+      if (files.config !== undefined) await writeFile(d.paths.configFile, files.config);
+      const tracks = files.tracks ?? (files.own && JSON.stringify({ version: 1, tracks: [{ ref: "o/r#1", addedAt: "2026-12-01T00:00:00.000Z", switches: files.own }] }));
+      if (tracks !== undefined) await writeFile(join(d.paths.configDir, "tracks.json"), tracks);
+      if (files.records !== undefined) await new ClerkStateStore(join(d.paths.stateDir, "clerk.json")).write({ ...emptyState(), gateRecords: files.records as NonNullable<ClerkState["gateRecords"]> }, 0);
+      return (await runDoctor(d)).find((r) => r.name === "gates");
+    }
+    const ok = (detail: string) => ({ name: "gates", status: "ok", detail });
+
+    it("names each looser gate where it is set, and each record that waits", async () => {
+      const own = { holdNewDependencies: false };
+      const listed = "looser than the default: gates.autoMerge is on; o/r#1: holdNewDependencies is off";
+      expect(await gates({})).toEqual(ok("every gate at its default"));
+      expect(await gates({ config: LOOSE, own })).toEqual(ok(listed));
+      expect(await gates({ config: LOOSE, own, records: { "o/r#5": record() } })).toEqual(ok(`${listed}; ${PENDING}`));
+      expect(await gates({ records: { "o/r#5": record() } })).toEqual(ok(`every gate at its default; ${PENDING}`));
+      expect(await gates({ records: { "o/r#5": record({ confirmed: false }) } })).toEqual(ok("every gate at its default"));
+      expect(await gates({ config: '{"gates":{"autoMerge":true,"requireSignature":false}}' })).toEqual(ok("looser than the default: gates.autoMerge is on; gates.requireSignature is off"));
+      expect(await gates({ config: '{"gates":{"acceptResults":"auto"}}' })).toEqual(ok("looser than the default: gates.acceptResults is auto"));
+      expect(await gates({ config: '{"gates":{"sensitiveExcept":["build.ts"]}}' })).toEqual(ok("looser than the default: gates.sensitiveExcept has 1 entry"));
+    });
+
+    describe("decisions made without asking", () => {
+      const NOW = Date.UTC(2026, 11, 20, 12);
+      const DAY = 24 * 60 * 60 * 1000;
+      const TRACKS = JSON.stringify({ version: 1, tracks: ["o/r#1", "o/r#3"].map((ref) => ({ ref, addedAt: "2026-12-01T00:00:00.000Z", switches: {} })) });
+      const TWO_GATES = '{"gates":{"acceptResults":"auto","messagePeople":"decide","breakingChanges":"decide"}}';
+      const LOOSER = "looser than the default: gates.acceptResults is auto; gates.messagePeople is decide; gates.breakingChanges is decide";
+
+      /** The check at NOW, with a decided event on each track of `ages` that many days before it. */
+      async function decided(files: { config?: string; ages?: ReadonlyArray<readonly [string, number]>; unreadable?: string; records?: Record<string, unknown> }) {
+        const d = { ...(await deps()), now: NOW };
+        await mkdir(d.paths.configDir, { recursive: true });
+        await mkdir(join(d.paths.stateDir, "events"), { recursive: true });
+        if (files.config !== undefined) await writeFile(d.paths.configFile, files.config);
+        await writeFile(join(d.paths.configDir, "tracks.json"), TRACKS);
+        for (const [track, days] of files.ages ?? []) {
+          const detail = decidedDetail({ session: "m1", askFirst: "message-people", question: "Tell them?", recommended: "yes", key: "k" });
+          // An answer taken unsigned is a skipped gate too, but nobody decided it without asking.
+          const other = unsignedAnswerDetail("d1", "gates");
+          await new EventBus({ dir: join(d.paths.stateDir, "events"), clock: new FakeClock(NOW - days * DAY) }).append(parseTicketRef(track), [{ type: "gate-skipped", detail }, { type: "gate-skipped", detail: other }]);
+        }
+        if (files.unreadable !== undefined) await mkdir(join(d.paths.stateDir, "events", files.unreadable));
+        if (files.records !== undefined) await new ClerkStateStore(join(d.paths.stateDir, "clerk.json")).write({ ...emptyState(), gateRecords: files.records as NonNullable<ClerkState["gateRecords"]> }, 0);
+        return (await runDoctor(d)).find((r) => r.name === "gates");
+      }
+      const uses = (n: number) => `${n} decided without asking in the last 7 days (klyro events)`;
+
+      it("names the gates alone while there are none", async () => {
+        expect(await decided({ config: TWO_GATES })).toEqual(ok(LOOSER));
+      });
+
+      it("counts the last 7 days over the registered tracks, after the gates and before the records that wait", async () => {
+        expect(await decided({ config: TWO_GATES, ages: [["o/r#1", 8], ["o/r#1", 6], ["o/r#3", 1], ["o/r#9", 1]] })).toEqual(ok(`${LOOSER}; ${uses(2)}`));
+        expect(await decided({ ages: [["o/r#1", 1]] })).toEqual(ok(`every gate at its default; ${uses(1)}`));
+        expect(await decided({ ages: [["o/r#1", 1]], records: { "o/r#5": record() } })).toEqual(ok(`every gate at its default; ${uses(1)}; ${PENDING}`));
+        expect(await decided({ config: "not json", ages: [["o/r#1", 1]] })).toEqual(ok(`global gates not checked: the config cannot be read; ${uses(1)}`));
+      });
+
+      it("names a track whose event log cannot be read", async () => {
+        const unread = "o/r#3: event log not readable, uses not counted";
+        expect(await decided({ unreadable: "o__r__3.jsonl", ages: [["o/r#1", 1]], records: { "o/r#5": record() } })).toEqual(ok(`every gate at its default; ${uses(1)}; ${unread}; ${PENDING}`));
+      });
+    });
+
+    it("still names a track's own gate when the config cannot be read", async () => {
+      expect(await gates({ config: "not json", own: { autoMerge: true } })).toEqual(ok("global gates not checked: the config cannot be read; o/r#1: autoMerge is on"));
+    });
+
+    it("fails when the tracks cannot be read", async () => {
+      expect(await gates({ tracks: "not json" })).toMatchObject({ status: "fail", detail: expect.stringContaining("tracks.json: not valid JSON") });
+    });
+
+    it("lets no control character through", async () => {
+      const check = await gates({ records: { "o/r#5": record({ pr: "o/r#5\u001b[31m" }) } });
+      expect(check).toEqual(ok("every gate at its default; o/r#5\\u001b[31m: gate record comment not posted yet"));
+    });
   });
 
   it("warns on a tmux older than 3.2, which the web terminal needs", async () => {
@@ -166,6 +257,24 @@ describe("runDoctor", () => {
     await writeFile(d.paths.configFile, JSON.stringify({ remote: { enabled: true, login: "o@x" } }));
     serve = { TCP: { "8443": { HTTPS: true } }, Web: { [`${host}:8443`]: { Handlers: { "/": { Proxy: "http://127.0.0.1:9000" } } } } };
     expect((await runDoctor(d)).find((r) => r.name === "remote")).toMatchObject({ status: "warn", detail: expect.stringContaining("points elsewhere") });
+  });
+
+  it("warns that remote access is a way around sign-in only while both are on", async () => {
+    const d = await deps();
+    await mkdir(d.paths.configDir, { recursive: true });
+    const check = async (config: string) => {
+      await writeFile(d.paths.configFile, config);
+      return (await runDoctor(d)).find((r) => r.name === "identity");
+    };
+    const both = (signIn: boolean, enabled: boolean) => check(JSON.stringify({ identity: { signIn }, remote: { enabled } }));
+    expect(await both(true, true)).toEqual({
+      name: "identity",
+      status: "warn",
+      detail:
+        "remote access is on: until #206, the Tailscale listener asks for no sign-in, and a process on this machine can reach it on loopback; sign-in does not hold against local processes while remote access is on.",
+    });
+    for (const [signIn, enabled] of [[true, false], [false, true], [false, false]] as const) expect((await both(signIn, enabled))?.status, `${signIn} ${enabled}`).toBe("ok");
+    expect(await check("{")).toEqual({ name: "identity", status: "ok", detail: "see the config check" });
   });
 
   it("reads the remote portal's TLS key exchange only while remote access is on", async () => {

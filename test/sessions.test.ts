@@ -1,12 +1,17 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir, userInfo } from "node:os";
-import { join } from "node:path";
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildProgram } from "../src/cli.js";
 import { parseConfig } from "../src/config.js";
 import { type Runner, runProcess } from "../src/exec.js";
 import { Workspaces } from "../src/sessions/git.js";
+import { writeHandoff } from "../src/sessions/handoff.js";
+import { sessionRuntimesFile } from "../src/session-runtimes.js";
 import { SessionRegistry } from "../src/sessions/registry.js";
+import { ASLEEP_AFTER_MS } from "../src/sessions/slots.js";
+import { activityFile } from "../src/sessions/activity.js";
 import { SessionService, type SessionServiceDeps, TRIAGE_SESSION, type TmuxHost, type WorkspaceHost } from "../src/sessions/service.js";
 import { workerFetch, workerPush } from "../src/commands/sessions.js";
 import { EXCLUDED_COMMANDS } from "../src/sessions/sandbox.js";
@@ -163,25 +168,61 @@ class FakeWorkspaces implements WorkspaceHost {
   }
 }
 
-async function service(config: Record<string, unknown> = {}, extra: Pick<SessionServiceDeps, "keepAwake" | "sandbox" | "ended" | "screens"> = {}) {
+async function service(config: Record<string, unknown> = {}, extra: Pick<SessionServiceDeps, "keepAwake" | "sandbox" | "ended" | "screens" | "warn"> = {}) {
   const stateDir = await tempDir();
   const tmux = new FakeTmux();
   const workspaces = new FakeWorkspaces();
+  const clock = new FakeClock();
   const svc = new SessionService({
     tmux,
     workspaces,
     registry: new SessionRegistry(join(stateDir, "sessions.json")),
     config: parseConfig(config),
     stateDir,
-    clock: new FakeClock(),
+    clock,
     ...extra,
   });
-  return { svc, tmux, workspaces, stateDir };
+  return { svc, tmux, workspaces, stateDir, clock };
 }
 
 const ticket = parseTicketRef("Octo/App#12");
 const W = SessionService.nameFor("worker", ticket);
 const M1 = SessionService.nameFor("manager", parseTicketRef("o/r#1"));
+
+describe("the runtime of each session start", () => {
+  it("is one owner-only line per start of a worker, a manager and the triage", async () => {
+    const { svc, stateDir } = await service({ runtimes: { second: { kind: "claude-code" } }, sessions: { worker: { runtime: "second" } } });
+    const at = new FakeClock().now();
+    const views = [await svc.startWorker(ticket), await svc.startManager(parseTicketRef("o/r#1")), await svc.startTriage("go")];
+    const file = sessionRuntimesFile(stateDir);
+    const lines = (await readFile(file, "utf8")).trimEnd().split("\n");
+    expect(lines.map((l) => JSON.parse(l) as unknown)).toEqual(views.map((v, i) => ({ at, cwd: v.record.cwd, runtime: i === 0 ? "second" : "claude-code" })));
+    expect((await stat(file)).mode & 0o777).toBe(0o600);
+  });
+
+  const target = async () => {
+    const file = join(await tempDir(), "target");
+    await writeFile(file, "kept\n");
+    return file;
+  };
+  it.each<[string, boolean, (file: string, target: string) => Promise<unknown>]>([
+    ["a folder", false, (file) => mkdir(file)],
+    ["a link to another file", true, (file, to) => symlink(to, file)],
+    ["a FIFO nobody reads", false, (file) => runProcess("mkfifo", [file])],
+  ])("never stops a start: with %s in the file's place it warns once and writes nothing", async (_what, leadsToFile, put) => {
+    const warned: string[] = [];
+    const { svc, tmux, stateDir } = await service({}, { warn: (message) => warned.push(message) });
+    const file = sessionRuntimesFile(stateDir);
+    const other = await target();
+    await put(file, other);
+    const { record } = await svc.startManager(parseTicketRef("o/r#1"));
+    expect(tmux.sessions.has(record.name)).toBe(true);
+    expect((await new SessionRegistry(join(stateDir, "sessions.json")).get(record.name))?.name).toBe(record.name);
+    expect(warned).toEqual([expect.stringContaining(file)]);
+    expect(await readFile(other, "utf8")).toBe("kept\n");
+    expect((await stat(file)).isFile()).toBe(leadsToFile);
+  });
+});
 
 describe("SessionService", () => {
   it("refuses Codex restore even with sandbox settings disabled", async () => {
@@ -190,14 +231,14 @@ describe("SessionService", () => {
     });
     await expect(svc.launchCurrent({
       name: W, role: "worker", ref: "Octo/App#12", cwd: "/wt/App/12", startedAt: new Date(0).toISOString(),
-    })).rejects.toThrow("cannot run on runtime cx");
+    })).rejects.toThrow("worker cannot run on runtime cx: it lacks pre-tool-hook");
   });
 
   it("refuses Codex worker launch before creating a worktree without full policy enforcement", async () => {
     const { svc, workspaces } = await service({
       runtimes: { cx: { kind: "codex" } }, sessions: { worker: { runtime: "cx" } },
     });
-    await expect(svc.startWorker(ticket)).rejects.toThrow("select Claude Code");
+    await expect(svc.startWorker(ticket)).rejects.toThrow("worker cannot run on runtime cx: it lacks file-deny-rules, pre-tool-hook, os-sandbox");
     expect(workspaces.ensured).toEqual([]);
   });
 
@@ -499,6 +540,20 @@ describe("SessionService", () => {
     await expect(svc.startWorker(parseTicketRef("o/r#2"))).rejects.toThrow(/maxWorkingSessions/);
   });
 
+  it("leaves a sleeping worker out of maxWorkingSessions", async () => {
+    const { svc, stateDir, clock } = await service({ maxWorkingSessions: 1 });
+    await svc.startWorker(ticket);
+    await mkdir(join(stateDir, "sessions", W), { recursive: true });
+    await writeFile(activityFile(stateDir, W), JSON.stringify({ event: "stop", at: new Date(clock.now()).toISOString() }));
+    const next = parseTicketRef("o/r#2");
+    // Its turn ended just now: an answer that comes at once still finds its slot.
+    await expect(svc.startWorker(next)).rejects.toThrow(/maxWorkingSessions/);
+    clock.advance(ASLEEP_AFTER_MS);
+    expect((await svc.list())[0]?.activity?.state).toBe("idle");
+    await svc.startWorker(next);
+    await expect(svc.startWorker(parseTicketRef("o/r#3"))).rejects.toThrow(/besides 1 asleep/);
+  });
+
   it("gives issues whose readable names match their own session names", async () => {
     expect(SessionService.nameFor("worker", parseTicketRef("a-b/c#1"))).not.toBe(SessionService.nameFor("worker", parseTicketRef("a/b-c#1")));
     expect(SessionService.nameFor("worker", parseTicketRef("o/my.repo#3"))).not.toBe(SessionService.nameFor("worker", parseTicketRef("o/my-repo#3")));
@@ -523,13 +578,25 @@ describe("SessionService", () => {
     await expect(svc.find("octo/app#12")).rejects.toThrow(/several sessions/);
   });
 
+  it("finishes a stop when the session's name has no handoff folder", async () => {
+    const ended = vi.fn(async () => undefined);
+    const { svc, stateDir } = await service({}, { ended });
+    await new SessionRegistry(join(stateDir, "sessions.json")).put({ name: "odd.name", role: "worker", ref: "octo/app#12", cwd: "/wt/App/12", startedAt: "2026-07-01T10:00:00.000Z" });
+    await svc.stop("odd.name");
+    expect(ended).toHaveBeenCalledOnce();
+    expect(await svc.list()).toEqual([]);
+  });
+
   it("stops a worker and removes its worktree, or keeps it on request", async () => {
-    const { svc, tmux, workspaces } = await service();
+    const { svc, tmux, workspaces, stateDir } = await service();
     await svc.startWorker(ticket);
     await svc.stop("octo/app#12", { keepWorktree: true });
     expect(workspaces.removed).toEqual([]);
     await svc.startWorker(ticket);
+    // The brief it saved for its helpers goes with it.
+    const handoff = await writeHandoff(stateDir, W, "brief-octo-app-12.md", "x\n");
     await svc.stop("octo/app#12");
+    expect(existsSync(dirname(handoff))).toBe(false);
     expect(workspaces.removed).toEqual([{ path: "/wt/App/12", force: false }]);
     expect(tmux.sessions.size).toBe(0);
     expect(await svc.list()).toEqual([]);
@@ -658,6 +725,14 @@ describe("klyro worker fetch against real git", () => {
     expect(await workerFetch({ env, run, paths })).toBe("Fetched https://github.com/o/r.git into origin/*.");
     const tip = async (dir: string, ref: string) => (await g(dir, "rev-parse", ref)).stdout.trim();
     expect(await tip(repoDir, "refs/remotes/origin/main")).toBe(await tip(origin, "HEAD"));
+
+    // A clone made shallow (a `git fetch --depth 1` run in a worktree) gets its history back, so merge-base works again.
+    await writeFile(join(repoDir, ".git", "shallow"), `${await tip(repoDir, "refs/remotes/origin/main")}\n`);
+    await g(origin, "commit", "-q", "--allow-empty", "-m", "b2");
+    expect((await g(wt, "merge-base", "origin/main", "HEAD")).code).not.toBe(0);
+    expect(await workerFetch({ env, run, paths })).toBe("Fetched https://github.com/o/r.git into origin/*, with the full history: the clone was shallow.");
+    expect((await g(repoDir, "rev-parse", "--is-shallow-repository")).stdout.trim()).toBe("false");
+    expect((await g(wt, "merge-base", "origin/main", "HEAD")).code).toBe(0);
 
     // The worker (which can write the shared .git's objects) adds an alternate object store and a command to list its refs.
     const marker = join(paths.stateDir, "pwned");

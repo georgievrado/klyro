@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildProgram } from "../src/cli.js";
 import { identityCodes, NO_SIGN_IN_CODE } from "../src/context.js";
-import { PasskeyStore, SignatureError, Signer } from "../src/decisions/passkey.js";
+import { PasskeyStore, type RegistrationChallenge, SignatureError, Signer } from "../src/decisions/passkey.js";
 import { EnrollmentError, EnrollmentStore } from "../src/decisions/remote-keys.js";
 import { IdentityStore, IdentityStoreError } from "../src/identity/store.js";
 import { guardBash, guardFile } from "../src/plugin/hooks.js";
@@ -55,16 +55,24 @@ describe("IdentityStore", () => {
     expect(await w.store.check(token, ORIGIN)).toBeUndefined();
   });
 
-  it("fails a session 7 days after it started, even checked every hour, and ends it at createdAt + 7 d near the end", async () => {
+  it("fails a session 7 days after it started, even checked every few hours, and ends it at createdAt + 7 d near the end", async () => {
     const w = await world();
     const started = w.clock.now();
     const { token } = await w.store.startSession(w.device.id, ORIGIN);
-    for (let hour = 1; hour < 7 * 24; hour++) {
-      w.clock.advance(HOUR);
+    // Any gap under the 12 h idle limit keeps the session in use. Each check takes the lock and rewrites the sessions
+    // file, so 44 checks (every 4 h, then hourly over the last 3 h) instead of 167 keep a loaded machine under 5 s.
+    const hours = [...Array.from({ length: 41 }, (_, i) => 4 * (i + 1)), 165, 166, 167];
+    // The hour whose expiry the loop checks must stay in the list.
+    expect(hours).toContain(6 * 24 + 20);
+    let at = 0;
+    for (const hour of hours) {
+      w.clock.advance((hour - at) * HOUR);
+      at = hour;
       const session = await w.store.check(token, ORIGIN);
       expect(session, `hour ${hour}`).toBeDefined();
       if (hour === 6 * 24 + 20) expect(session?.expiresAt).toBe(new Date(started + 7 * DAY).toISOString());
     }
+    expect(at).toBe(7 * 24 - 1);
     w.clock.advance(HOUR);
     expect(await w.store.check(token, ORIGIN)).toBeUndefined();
   });
@@ -251,12 +259,44 @@ describe("klyro identity", () => {
     }
   });
 
-  it("prints a code and the local page, and says nothing takes it yet", async () => {
+  it("changes identity settings only outside a session, and says when a change takes effect", async () => {
+    for (const env of [{ KLYRO_ROLE: "" }, { KLYRO_SESSION: "x" }]) {
+      const k = await cli({ env });
+      const before = await readFile(k.paths.configFile, "utf8");
+      await expect(k.run("config", "set", "identity.signIn", "false")).rejects.toBeInstanceOf(Refusal);
+      await expect(k.run("config", "set", "identity", '{"signIn":false}')).rejects.toBeInstanceOf(Refusal);
+      expect(await readFile(k.paths.configFile, "utf8")).toBe(before);
+      // Every other key still goes through.
+      await k.run("config", "set", "maxWorkingSessions", "3");
+    }
+    const k = await cli();
+    await k.run("config", "set", "identity", '{"signIn":false}');
+    const on = await k.run("config", "set", "identity.signIn", "true");
+    expect(on.split("\n")).toEqual([
+      "identity.signIn = true",
+      "Takes effect within 5 seconds.",
+      "Sign-in is now turned on. Check that the registered passkey is yours: klyro passkey status says since when one is registered.",
+      "If it is not yours, or there is none, turn sign-in off again: klyro config set identity.signIn false. Then remove a passkey that is not yours: klyro passkey remove.",
+      expect.stringContaining("klyro inbox serve"),
+      "",
+    ]);
+    expect(on).not.toContain("Before turning sign-in on");
+    expect(await k.run("config", "set", "identity.signIn", "false")).toBe("identity.signIn = false\nTakes effect within 5 seconds.\n");
+  });
+
+  it("prints a code and the local page, and says when it works", async () => {
     const k = await cli();
     const out = await k.run("identity", "code");
     expect(out).toMatch(/^Code: [A-Z2-9]{5}-[A-Z2-9]{5}$/m);
     expect(out).toContain("http://localhost:6767/now");
-    expect(out).toContain("#209");
+    expect(out).toContain("sign-in screen");
+    expect(out).not.toMatch(/#\d/);
+    expect(out).toContain("only once");
+    await k.run("config", "set", "identity.signIn", "true");
+    const on = await k.run("identity", "code");
+    expect(on).toContain("sign-in screen");
+    expect(on).not.toMatch(/#\d/);
+    expect(on).not.toContain("only once");
   });
 
   it("reset empties both stores, leaves the passkey alone, and prints a new code", async () => {
@@ -316,6 +356,52 @@ describe("Signer sign-in", () => {
   });
 });
 
+describe("Signer.register, replacing a passkey", () => {
+  it("refuses a replacement once the passkey that signed for it was removed, or another was registered", async () => {
+    for (const another of [false, true]) {
+      const w = await world();
+      const response = new SoftAuthenticator(ORIGIN).register(await w.signer.replaceOptions()) as never;
+      await w.passkeys.remove();
+      const owner = new SoftAuthenticator(ORIGIN);
+      if (another) await w.signer.register(owner.register(await w.signer.registrationOptions({ codeTaken: true })) as never);
+      await expect(w.signer.register(response, { only: ["code", "replacement"] }), String(another)).rejects.toBeInstanceOf(SignatureError);
+      expect((await w.passkeys.read())?.id).toBe(another ? owner.id : undefined);
+    }
+  });
+});
+
+describe("Signer.register, restricted to kinds of challenge", () => {
+  const kinds = ["plain", "code", "replacement"] as const;
+
+  /** A signer and a new passkey's answer to a challenge of `kind`; only a replacement has a passkey to start with. */
+  async function answering(kind: (typeof kinds)[number]) {
+    const file = join(await tempDir(), "passkey.json");
+    const signer = new Signer({ passkeys: new PasskeyStore(file), clock: new FakeClock(), origin: ORIGIN });
+    if (kind === "replacement") await signer.register(new SoftAuthenticator(ORIGIN).register(await signer.registrationOptions()) as never);
+    const options = kind === "replacement" ? await signer.replaceOptions() : await signer.registrationOptions(kind === "code" ? { codeTaken: true } : {});
+    const response = new SoftAuthenticator(ORIGIN).register(options) as never;
+    const saved = () => readFile(file, "utf8").catch(() => undefined);
+    return { signer, response, saved };
+  }
+
+  it.each<{ only: readonly RegistrationChallenge[] | undefined }>([{ only: ["code"] }, { only: ["replacement"] }, { only: ["code", "replacement"] }, { only: undefined }])("takes only what $only names", async ({ only }) => {
+    for (const kind of kinds) {
+      const { signer, response, saved } = await answering(kind);
+      const before = await saved();
+      expect(before === undefined, kind).toBe(kind !== "replacement");
+      const registering = signer.register(response, only !== undefined ? { only } : {});
+      if (only === undefined || (kind !== "plain" && only.includes(kind))) {
+        const { id, codeTaken, replaced } = await registering;
+        expect(JSON.parse((await saved()) ?? "{}"), kind).toMatchObject({ id });
+        expect({ codeTaken, replaced: replaced !== undefined }, kind).toEqual({ codeTaken: kind === "code", replaced: kind === "replacement" });
+      } else {
+        await expect(registering, kind).rejects.toBeInstanceOf(SignatureError);
+        expect(await saved(), kind).toBe(before);
+      }
+    }
+  });
+});
+
 describe("guard", () => {
   const stateDir = "/Users/me/.local/state/klyro";
   const context = { stateDir, home: "/Users/me" };
@@ -343,6 +429,14 @@ describe("guard", () => {
       "klyro config set IDENTITY.signIn false",
     ];
     for (const role of roles) for (const command of refused) expect(guardBash(command, role, context), `${role} ${command}`).toBeDefined();
+  });
+
+  it("refuses, in the guard, the command that would get past the CLI's own check for a session", () => {
+    // `klyro config set` refuses identity.* by KLYRO_ROLE and KLYRO_SESSION; the guard (IDENTITY_CONFIG in src/plugin/hooks.ts) refuses it with both dropped.
+    for (const key of ["identity.signIn false", `identity '{"signIn":false}'`]) {
+      const command = `env -u KLYRO_ROLE -u KLYRO_SESSION klyro config set ${key}`;
+      for (const role of roles) expect(guardBash(command, role, context), `${role} ${command}`).toContain("only they run");
+    }
   });
 
   it("reads a long run of options and separators in linear time", () => {

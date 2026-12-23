@@ -1,7 +1,10 @@
-import { codexCalls, codexHooksAdapter } from "../runtimes/codex/hooks.js";
+import { resolve } from "node:path";
 import { appendBudget } from "../github/budget.js";
 import { configFileIn, type Env } from "../paths.js";
+import { insideRoot, proveInWorktree, type ProveInWorktree } from "../quality/journal.js";
 import { CLAUDE_CODE_HOOKS } from "../runtimes/claude-code/hooks.js";
+import type { ToolCall } from "../runtimes/types.js";
+import type { Realpath } from "./helper-guard.js";
 import { type GuardContext, ghCallCounts, ghReadCount, guardBash, guardFile } from "./hooks.js";
 
 /** What the budget step needs, loaded only for a command with a gh read. */
@@ -27,7 +30,7 @@ const loadBudgetGuard: BudgetLoader = async () => {
  * `bin.ts` runs them without loading the whole CLI; `klyro hook guard-*`
  * runs the same code.
  */
-export const GUARD_HOOKS: ReadonlySet<string> = new Set(["guard-bash", "guard-file", "guard-codex"]);
+export const GUARD_HOOKS: ReadonlySet<string> = new Set(["guard-bash", "guard-file", "guard-helper", "guard-codex"]);
 
 /**
  * The hook's stdout: a deny decision as JSON, or "" when the call may run. Unreadable input counts as empty.
@@ -35,6 +38,7 @@ export const GUARD_HOOKS: ReadonlySet<string> = new Set(["guard-bash", "guard-fi
  * A Klyro session's gh read is refused while the owner's budget is below the
  * budget guard's share (src/github/budget-guard.ts); that step runs only after
  * guardBash allowed the call, and any error in it allows the call.
+ * `guard-helper` and `guard-codex` refuse a call they cannot read (helperReply, codexReply); the others allow it.
  */
 export async function runGuardHook(
   hook: string,
@@ -44,30 +48,74 @@ export async function runGuardHook(
   configDir: string,
   now: () => number = Date.now,
   loadBudget: BudgetLoader = loadBudgetGuard,
+  realpath?: Realpath,
 ): Promise<string> {
-  const codex = hook === "guard-codex";
-  const adapter = codex ? codexHooksAdapter : CLAUDE_CODE_HOOKS;
-  const events = codex ? codexCalls(stdin, env.KLYRO_ROOT) : [adapter.event(hook, stdin)];
-  if (!events.length) return adapter.reply(hook, { kind: "deny", reason: "Unsupported or incomplete Codex tool call" });
-  for (const event of events) {
-    if (event?.kind !== "tool-call") continue;
-    const context = guardContext(env, event.cwd, stateDir, configDir);
-    let reason: string | undefined;
-    if (event.tool === "shell") {
-      const { command } = event;
-      // The sandbox ignores this retry already (allowUnsandboxedCommands: false); refused here too, with the reason.
-      reason =
-        event.outsideSandbox
-          ? "Klyro sessions never run a command outside the sandbox; run it inside, or ask your manager if it cannot work there."
-          : guardBash(command, env.KLYRO_ROLE, context);
-      if (reason === undefined) reason = await budgetReason(command, env, stateDir, configDir, now, loadBudget);
-      if (reason === undefined) recordGhCalls(command, env, stateDir, now);
-    } else if (event.tool === "read" || event.tool === "write") {
-      reason = event.path !== undefined ? guardFile(event.path, context) : undefined;
+  if (hook === "guard-helper") return helperReply(env, stdin, stateDir, configDir, realpath);
+  const refusal = (call: ToolCall) => callReason(call, env, stateDir, configDir, now, loadBudget);
+  if (hook === "guard-codex") return codexReply(env, stdin, refusal);
+  const event = CLAUDE_CODE_HOOKS.event(hook, stdin);
+  const reason = event?.kind === "tool-call" ? await refusal(event) : undefined;
+  return CLAUDE_CODE_HOOKS.reply(hook, reason === undefined ? { kind: "none" } : { kind: "deny", reason });
+}
+
+/** Why the guard refuses one tool call, or undefined when it may run; an allowed command's gh calls are counted. */
+async function callReason(event: ToolCall, env: Env, stateDir: string, configDir: string, now: () => number, loadBudget: BudgetLoader): Promise<string | undefined> {
+  const context = guardContext(env, event.cwd, stateDir, configDir);
+  let reason: string | undefined;
+  if (event.tool === "shell") {
+    const { command } = event;
+    // The sandbox ignores this retry already (allowUnsandboxedCommands: false); refused here too, with the reason.
+    reason =
+      event.outsideSandbox
+        ? "Klyro sessions never run a command outside the sandbox; run it inside, or ask your manager if it cannot work there."
+        : guardBash(command, env.KLYRO_ROLE, context);
+    if (reason === undefined) reason = proveLockReason(env, context, () => changesWorktree(command));
+    if (reason === undefined) reason = await budgetReason(command, env, stateDir, configDir, now, loadBudget);
+    if (reason === undefined) recordGhCalls(command, env, stateDir, now);
+  } else if (event.tool === "read" || event.tool === "write") {
+    reason = event.path !== undefined ? guardFile(event.path, context) : undefined;
+    const path = event.path;
+    if (reason === undefined && event.tool === "write" && path !== undefined && path !== "") {
+      reason = proveLockReason(env, context, (root) => insideRoot(root, resolve(context.cwd ?? root, path)));
     }
-    if (reason !== undefined) return adapter.reply(hook, { kind: "deny", reason });
   }
-  return "";
+  return reason;
+}
+
+/**
+ * `guard-codex`'s answer for one Codex tool call. One patch can change
+ * several files, and each is checked. A call that cannot be read, or a tool
+ * Klyro does not know, is refused.
+ */
+async function codexReply(env: Env, stdin: string, refusal: (call: ToolCall) => Promise<string | undefined>): Promise<string> {
+  const hook = "guard-codex";
+  const { codexCalls, codexHooksAdapter } = await import("../runtimes/codex/hooks.js");
+  const calls = codexCalls(stdin, env.KLYRO_ROOT);
+  if (calls.length === 0) return codexHooksAdapter.reply(hook, { kind: "deny", reason: "Unsupported or incomplete Codex tool call" });
+  for (const call of calls) {
+    const reason = await refusal(call);
+    if (reason !== undefined) return codexHooksAdapter.reply(hook, { kind: "deny", reason });
+  }
+  return codexHooksAdapter.reply(hook, { kind: "none" });
+}
+
+/**
+ * `guard-helper`'s answer for one Read, Grep or Glob of a helper run as its
+ * own process (src/helper.ts). It refuses what it cannot judge and on any
+ * error: such a run may have no deny rules, so this check may be all that
+ * keeps the helper inside its session's folder.
+ */
+async function helperReply(env: Env, stdin: string, stateDir: string, configDir: string, realpath: Realpath | undefined): Promise<string> {
+  const hook = "guard-helper";
+  let reason: string | undefined;
+  try {
+    const event = CLAUDE_CODE_HOOKS.event(hook, stdin);
+    const { helperReadReason } = await import("./helper-guard.js");
+    reason = await helperReadReason(event, guardContext(env, env.KLYRO_ROOT, stateDir, configDir), realpath);
+  } catch (error) {
+    reason = `this read could not be checked (${error instanceof Error ? error.message : String(error)}), so it is refused.`;
+  }
+  return CLAUDE_CODE_HOOKS.reply(hook, reason === undefined ? { kind: "none" } : { kind: "deny", reason });
 }
 
 /**
@@ -103,6 +151,57 @@ function recordGhCalls(command: string, env: Env, stateDir: string, now: () => n
     for (const [cmd, calls] of entries) appendBudget(stateDir, { src: "hook", cmd, calls, session: env.KLYRO_SESSION }, at);
   } catch {
     // A measure: it never changes the hook's answer.
+  }
+}
+
+/**
+ * `git`, its global options (`-C dir`, `-c k=v`, `--git-dir dir` and the other
+ * long options that take the next word, `--flag`) and the first word after them. Each option matches one alternative only, and everything after
+ * `git` is optional, so a match never backtracks through the options.
+ */
+const GIT_SUBCOMMAND =
+  /(?:^|[\s;&|(`])git(?:\s+-[Cc]\s+\S+|\s+-[ABD-Zabd-z][\w-]*(?:=\S+)?|\s+--(?:git-dir|work-tree|namespace|config-env|attr-source)\s+\S+|\s+--(?!(?:git-dir|work-tree|namespace|config-env|attr-source)\s)[A-Za-z][\w-]*(?:=\S+)?)*(?:\s+(?!git\s)([^\s;&|)`]+))?/g;
+
+const WORKTREE_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  "add", "am", "apply", "checkout", "cherry-pick", "clean", "commit", "merge", "mv", "pull",
+  "rebase", "reset", "restore", "revert", "rm", "stash", "switch",
+]);
+
+/** Whether a command runs a git command that changes the worktree, the index or HEAD. */
+export function changesWorktree(command: string): boolean {
+  for (const [, subcommand] of command.matchAll(GIT_SUBCOMMAND)) {
+    if (subcommand !== undefined && WORKTREE_SUBCOMMANDS.has(subcommand)) return true;
+  }
+  return false;
+}
+
+/**
+ * Why a worker's edit or git command waits for `klyro prove`, or undefined.
+ * While prove runs, the worktree may hold the merge base's non-test files and
+ * prove puts the head's back when it ends: an edit there is overwritten, and
+ * a commit records the reverted files. While prove still waits to start, an
+ * edit makes it stop. A journal left by a stopped run means the files may
+ * still be reverted. `affects` is asked first, so most calls read
+ * nothing. A seatbelt like the rest of the guard: a shell redirect or `sed -i`
+ * is not caught. Never throws.
+ */
+export function proveLockReason(
+  env: Env,
+  context: GuardContext,
+  affects: (root: string) => boolean,
+  find: (root: string) => ProveInWorktree | undefined = proveInWorktree,
+): string | undefined {
+  const root = context.root;
+  if (env.KLYRO_ROLE !== "worker" || root === undefined) return undefined;
+  try {
+    if (!affects(root)) return undefined;
+    const journal = find(root);
+    if (journal === undefined) return undefined;
+    return journal.running
+      ? `klyro prove is running in this worktree (pid ${journal.pid}): it may have put your non-test files back to the merge base, and restores them when it ends. Wait for its completion notice before you edit, commit or check out anything. If no notice comes, run \`klyro prove --restore\`: it changes nothing while that process runs, and says what to do if prove is gone.`
+      : "A stopped klyro prove may have left your non-test files put back to the merge base. Run `klyro prove --restore` before you edit, commit or check out anything.";
+  } catch {
+    return undefined;
   }
 }
 

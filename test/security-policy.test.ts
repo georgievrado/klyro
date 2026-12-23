@@ -29,6 +29,27 @@ const BASE_COMMIT_SHA256: Readonly<Record<string, string>> = {
   extras: "335a494fd533de176c49e7c8a4be4dfd2a58c1380b5052419c641e5ff7c4d9ac",
 };
 
+/**
+ * Every `excludedCommands` entry added since that commit, each after the entry
+ * it follows. The fixtures stay the base commit's own output, so a new entry
+ * fails here until it is listed, and each one needs a security review.
+ */
+const ADDED_EXCLUDED: ReadonlyArray<readonly [after: string, added: string]> = [
+  ["gh issue list *", "gh issue create *"],
+  ["gh api repos/*", "gh api --paginate repos/*"],
+  ["klyro track list", "klyro change view *"],
+  ["klyro change view *", "klyro change checks *"],
+  ["klyro change checks *", "klyro change list *"],
+  ["klyro change list *", "klyro change open *"],
+];
+
+/**
+ * Every credential file added since that commit, each after the one it
+ * follows. A file adds four deny rules: `Read` and `Edit`, each for the path
+ * and for what is inside it.
+ */
+const ADDED_CREDENTIALS: ReadonlyArray<readonly [after: string, added: string]> = [["~/.claude/.credentials.json", "~/.codex/auth.json"]];
+
 const stateDir = "/klyro-test/state";
 const configDir = "/klyro-test/config";
 const host = (ok: boolean) => ({ configDir, support: async () => ({ ok, detail: ok ? "ok" : "no sandbox here" }) });
@@ -38,24 +59,32 @@ const deps = (raw: unknown, sandbox: ReturnType<typeof host> | undefined) =>
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 const expected = (name: string) => readFileSync(join(import.meta.dirname, "fixtures", "claude-settings", `${name}.json`), "utf8");
 
-/** Fails with the JSON diff when the bytes differ, then on the hash. */
-function matchesBaseCommit(name: string, settings: Record<string, unknown>): void {
-  const bytes = settingsBytes(settings);
-  const want = BASE_COMMIT_SHA256[name];
-  // The fixture is the base commit's own output: its hash is the literal.
-  expect(sha256(expected(name)), `${name} fixture`).toBe(want);
-  // Preserve the pinned bytes except for the four new credential deny rules.
-  let updated = expected(name);
-  for (const action of ["Read", "Edit"]) {
-    const anchor = `      "${action}(~/.claude/.credentials.json/**)",`;
-    updated = updated.replace(anchor, [
-      anchor,
-      `      "${action}(~/.codex/auth.json)",`,
-      `      "${action}(~/.codex/auth.json/**)",`,
-    ].join("\n"));
+/** `text` with `added` put in after the line `after`, which it must hold once. */
+function insertAfter(text: string, after: string, added: string): string {
+  const parts = text.split(`      "${after}",\n`);
+  expect(parts, `"${after}" in the fixture`).toHaveLength(2);
+  return parts.join(`      "${after}",\n${added}`);
+}
+
+/** The fixture with ADDED_CREDENTIALS and ADDED_EXCLUDED put in; settings with no deny rules or no sandbox block hold none of them. */
+function withAdded(fixture: string): string {
+  let text = fixture;
+  if (text.includes('"deny"')) {
+    for (const [after, added] of ADDED_CREDENTIALS) {
+      for (const tool of ["Read", "Edit"]) {
+        text = insertAfter(text, `${tool}(${after}/**)`, `      "${tool}(${added})",\n      "${tool}(${added}/**)",\n`);
+      }
+    }
   }
-  expect(bytes, name).toBe(updated);
-  expect(sha256(bytes), name).toBe(sha256(updated));
+  if (text.includes('"excludedCommands"')) for (const [after, added] of ADDED_EXCLUDED) text = insertAfter(text, after, `      "${added}",\n`);
+  return text;
+}
+
+/** Fails when the fixture is not the base commit's own, then with the JSON diff when the bytes differ from it plus what was added since. */
+function matchesBaseCommit(name: string, settings: Record<string, unknown>): void {
+  // The fixture is the base commit's own output: its hash is the literal.
+  expect(sha256(expected(name)), `${name} fixture`).toBe(BASE_COMMIT_SHA256[name]);
+  expect(settingsBytes(settings), name).toBe(withAdded(expected(name)));
 }
 
 describe("Claude Code's rendered settings", () => {

@@ -1,15 +1,19 @@
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { mkdir, writeFile } from "node:fs/promises";
 import { type IncomingMessage, request } from "node:http";
+import type { Socket } from "node:net";
 import { PassThrough } from "node:stream";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished } from "vitest";
 import WebSocket from "ws";
+import { identityCodes, sessionTerminals } from "../src/context.js";
 import { Inbox } from "../src/decisions/inbox.js";
-import { PasskeyStore } from "../src/decisions/passkey.js";
+import { PasskeyStore, Signer } from "../src/decisions/passkey.js";
 import { EnrollmentStore, RemoteKeyStore } from "../src/decisions/remote-keys.js";
 import { DecisionStore } from "../src/decisions/store.js";
 import { EventBus } from "../src/events/bus.js";
 import type { RunOptions } from "../src/exec.js";
+import { IdentityStore } from "../src/identity/store.js";
 import { SessionRegistry } from "../src/sessions/registry.js";
 import { ControlAttachment, ControlParser, type ControlProcess, type ControlSpawn, unescapeOutput } from "../src/sessions/tmux-control.js";
 import { SettingsService } from "../src/settings.js";
@@ -18,11 +22,12 @@ import { TrackRegistry } from "../src/tracks/registry.js";
 import { buildOpenApi } from "../src/web/api.js";
 import { type RunningRemoteServer, startRemoteServer } from "../src/web/remote.js";
 import { screenSchema } from "../src/web/schemas-terminal.js";
-import { LOCAL_PAGE_CSP, type RunningInboxServer, SECURITY_HEADERS, startInboxServer } from "../src/web/server.js";
-import { MAX_INPUT_BYTES, MAX_TERMINALS, SessionTerminals } from "../src/web/terminal.js";
+import { LOCAL_PAGE_CSP, refuseUpgrade, type RunningInboxServer, SECURITY_HEADERS, startInboxServer } from "../src/web/server.js";
+import { HELLO_TIMEOUT_MS, MAX_INPUT_BYTES, MAX_TERMINALS, SessionTerminals, type SessionTerminalsDeps } from "../src/web/terminal.js";
 import { WebViews } from "../src/web/views.js";
 import type { Peer } from "../src/remote/tailscale.js";
-import { FakeClock, tempDir } from "./helpers.js";
+import { FakeClock, tempDir, tempPaths } from "./helpers.js";
+import { SoftAuthenticator } from "./soft-authenticator.js";
 
 const SESSION = "klyro-worker-o-r-2-abc123";
 
@@ -251,7 +256,9 @@ afterEach(async () => {
   for (const s of remoteServers.splice(0)) await s.close();
 });
 
-async function setup(options: { maxBuffered?: number; log?: (line: string) => void } = {}) {
+type SetupOptions = Partial<Pick<SessionTerminalsDeps, "maxBuffered" | "log" | "registry" | "signInOn" | "authorize">>;
+
+async function setup(options: SetupOptions = {}) {
   const dir = await tempDir();
   const clock = new FakeClock();
   const tracks = new TrackRegistry(join(dir, "tracks.json"));
@@ -261,8 +268,15 @@ async function setup(options: { maxBuffered?: number; log?: (line: string) => vo
   const runs: Array<{ program: string; args: readonly string[]; options?: RunOptions }> = [];
   const tmux = new FakeTmux();
   const timers: Array<() => void> = [];
+  const delays: number[] = [];
   const terminal = new SessionTerminals({
-    registry: sessions,
+    registry: options.registry ?? sessions,
+    signInOn: options.signInOn ?? (async () => false),
+    authorize:
+      options.authorize ??
+      (async () => {
+        throw new Error("no terminal here is gated");
+      }),
     run: async (program, args, options) => {
       runs.push({ program, args, ...(options !== undefined ? { options } : {}) });
       return { code: 0, stdout: args.includes("-e") ? "\x1b[1m$\x1b[0m\n" : "$\n", stderr: "" };
@@ -270,7 +284,8 @@ async function setup(options: { maxBuffered?: number; log?: (line: string) => vo
     env: { PATH: "/bin", TMUX: "/tmp/owner", CLAUDECODE: "1" },
     clock,
     spawn: tmux.spawn,
-    after: (_ms, fn) => {
+    after: (ms, fn) => {
+      delays.push(ms);
       timers.push(fn);
       return () => {
         if (timers.includes(fn)) timers.splice(timers.indexOf(fn), 1);
@@ -311,12 +326,21 @@ async function setup(options: { maxBuffered?: number; log?: (line: string) => vo
   const uiDir = join(dir, "ui");
   await mkdir(uiDir, { recursive: true });
   await writeFile(join(uiDir, "index.html"), "<!doctype html>app");
-  return { dir, clock, terminal, tmux, runs, timers, inbox, passkeys, remoteKeys, settings, views, uiDir };
+  return { dir, clock, terminal, tmux, runs, timers, delays, inbox, passkeys, remoteKeys, settings, views, uiDir };
 }
 
-async function local(options: { maxBuffered?: number } = {}) {
+/** The localhost server's sign-in wiring, with sign-in off. */
+function signInOff(dir: string, clock: FakeClock) {
+  return {
+    identity: new IdentityStore(dir, clock),
+    identityCodes: new EnrollmentStore(join(dir, "identity", "enroll.json"), clock),
+    signInConfig: { signInOn: async () => false, remoteOn: async () => false },
+  };
+}
+
+async function local(options: SetupOptions = {}) {
   const s = await setup(options);
-  const server = await startInboxServer({ inbox: s.inbox, passkeys: s.passkeys, clock: s.clock, port: 0, views: s.views, settings: s.settings, uiDir: s.uiDir, terminal: s.terminal });
+  const server = await startInboxServer({ ...signInOff(s.dir, s.clock), inbox: s.inbox, passkeys: s.passkeys, clock: s.clock, port: 0, views: s.views, settings: s.settings, uiDir: s.uiDir, terminal: s.terminal });
   inboxServers.push(server);
   const origin = `http://localhost:${server.port}`;
   return { ...s, server, origin };
@@ -528,6 +552,390 @@ describe("web terminal socket", () => {
   });
 });
 
+const NOT_SIGNED_IN = { error: "not signed in, or no such session" };
+const TOKEN = "fake-test-token";
+const hello = (token?: string) => JSON.stringify({ cols: 80, rows: 24, ...(token !== undefined ? { token } : {}) });
+
+/** Waits long enough for anything already resolved to have acted. */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 20; i++) await tick();
+}
+
+/** The one refusal of a gated terminal: its text, then 1008. */
+async function expectRefused(t: Opened): Promise<void> {
+  expect(await t.closed).toBe(1008);
+  expect(t.messages.map((m) => ({ binary: m.binary, body: JSON.parse(m.text) as unknown }))).toEqual([{ binary: false, body: NOT_SIGNED_IN }]);
+}
+
+/** An upgrade request on a stand-in socket, for what a real client cannot time. */
+function upgradeRequest(): IncomingMessage {
+  return {
+    socket: { remoteAddress: "127.0.0.1" },
+    url: `/api/v1/sessions/${SESSION}/terminal`,
+    headers: { host: "localhost:6767", origin: "http://localhost:6767", upgrade: "websocket" },
+  } as unknown as IncomingMessage;
+}
+
+const RESET = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+
+/** The server's own socket of the next connection to `port`. */
+function nextServerSocket(port: number): Promise<Socket> {
+  return new Promise((resolve) => {
+    const onSocket = (message: unknown) => {
+      const { socket } = message as { socket: Socket };
+      if (socket.localPort === port) resolve(socket);
+    };
+    subscribe("net.server.socket", onSocket);
+    onTestFinished(() => void unsubscribe("net.server.socket", onSocket));
+  });
+}
+
+/** Ends a server's socket with an error, and waits until it is closed. */
+async function failSocket(socket: Socket): Promise<void> {
+  const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+  socket.destroy(RESET);
+  await closed;
+}
+
+describe("a refused upgrade", () => {
+  const upgradeWith = (change: { address?: string; headers?: Record<string, string> }) => async (socket: PassThrough) => {
+    const { terminal } = await setup();
+    const req = upgradeRequest();
+    const changed = { ...req, socket: { remoteAddress: change.address ?? "127.0.0.1" }, headers: { ...req.headers, ...change.headers } } as unknown as IncomingMessage;
+    return () => void terminal.upgrade(changed, socket, Buffer.alloc(0), 6767);
+  };
+
+  it.each<[string, (socket: PassThrough) => Promise<() => void>]>([
+    ["another address", upgradeWith({ address: "192.168.1.5" })],
+    ["another Host", upgradeWith({ headers: { host: "evil.example:6767" } })],
+    ["another Origin", upgradeWith({ headers: { origin: "http://evil.example" } })],
+    ["refuseUpgrade itself", async (socket) => () => refuseUpgrade(socket, 404, "not found")],
+  ])("handles a connection error right after the refusal: %s", async (_what, prepare) => {
+    const socket = new PassThrough();
+    const refuse = await prepare(socket);
+    refuse();
+    expect(socket.writableEnded).toBe(true);
+    expect(socket.listenerCount("error")).toBe(1);
+    expect(() => socket.emit("error", RESET)).not.toThrow();
+  });
+
+  it("does nothing to a socket that is already destroyed", async () => {
+    const socket = new PassThrough();
+    const errors: unknown[] = [];
+    socket.on("error", (error) => errors.push(error));
+    const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+    socket.destroy();
+    await closed;
+    expect(() => refuseUpgrade(socket, 403, "refused")).not.toThrow();
+    await settle();
+    expect(errors).toEqual([]);
+  });
+});
+
+describe("gated web terminal", () => {
+  /** A localhost page with sign-in on, where only TOKEN is signed in unless `authorize` says otherwise. */
+  async function gated(options: SetupOptions = {}) {
+    const calls: Array<{ token: string; host: string }> = [];
+    const authorize = options.authorize ?? (async (token: string) => token === TOKEN);
+    const s = await local({
+      signInOn: async () => true,
+      ...options,
+      authorize: (token, host) => {
+        calls.push({ token, host });
+        return authorize(token, host);
+      },
+    });
+    const dial = (name = SESSION) => open(s.server.port, `/api/v1/sessions/${name}/terminal`, { Host: `localhost:${s.server.port}`, Origin: s.origin });
+    return { ...s, calls, dial };
+  }
+
+  /** An `authorize` that waits for the test's answer. */
+  function held() {
+    let answer: (ok: boolean) => void = () => {};
+    const pending = new Promise<boolean>((resolve) => (answer = resolve));
+    return { authorize: () => pending, answer };
+  }
+
+  it("attaches once for a signed-in token, at the first message's size, and then works as an ungated one", async () => {
+    const { dial, tmux, calls, server, timers, delays } = await gated();
+    const t = await dial();
+    t.ws.send(JSON.stringify({ cols: 90, rows: 3, token: TOKEN }));
+    await t.next(1);
+    expect(t.messages[0]?.text).toContain("old 2");
+    expect(tmux.lines[0]).toBe("refresh-client -C 90x3");
+    expect(delays[0]).toBe(HELLO_TIMEOUT_MS);
+    t.ws.send(Buffer.from("y\r"), { binary: true });
+    t.ws.send(JSON.stringify({ cols: 100, rows: 40, token: "another" }));
+    while (!tmux.lines.includes("refresh-client -C 100x40")) await tick();
+    expect(tmux.lines).toContain("send-keys -t %3 -H 79 0d");
+    expect(tmux.spawned).toHaveLength(1);
+    expect(calls).toEqual([{ token: TOKEN, host: `localhost:${server.port}` }]);
+    // No timer is left to close a terminal that attached.
+    for (const fire of [...timers]) fire();
+    await settle();
+    expect(t.ws.readyState).toBe(WebSocket.OPEN);
+    t.ws.close();
+  });
+
+  it("refuses a first message with no token, or that does not parse, without asking authorize", async () => {
+    const { dial, tmux, calls } = await gated();
+    for (const first of [hello(), "hello", JSON.stringify({ cols: 0, rows: 24, token: TOKEN }), hello("x".repeat(201))]) {
+      const t = await dial();
+      t.ws.send(first);
+      await expectRefused(t);
+    }
+    expect(calls).toEqual([]);
+    expect(tmux.spawned).toHaveLength(0);
+  });
+
+  it("closes on a binary message first", async () => {
+    const { dial, tmux, calls } = await gated();
+    const t = await dial();
+    t.ws.send(Buffer.from(hello(TOKEN)), { binary: true });
+    t.ws.send(hello(TOKEN));
+    expect(await t.closed).toBe(1008);
+    await settle();
+    expect(calls).toEqual([]);
+    expect(tmux.spawned).toHaveLength(0);
+  });
+
+  it("refuses an unknown name as it refuses a wrong token, whatever the token", async () => {
+    const { dial, tmux } = await gated();
+    for (const [name, token] of [["klyro-unknown", "wrong"], ["klyro-unknown", TOKEN], [SESSION, "wrong"]] as const) {
+      const t = await dial(name);
+      t.ws.send(hello(token));
+      await expectRefused(t);
+    }
+    expect(tmux.spawned).toHaveLength(0);
+  });
+
+  it.each([["an unknown name", "klyro-unknown"], ["a known session", SESSION]])("refuses %s that sends nothing after the timeout", async (_what, name) => {
+    const { dial, tmux, timers } = await gated();
+    const t = await dial(name);
+    while (timers.length === 0) await tick();
+    timers[0]?.();
+    await expectRefused(t);
+    expect(tmux.spawned).toHaveLength(0);
+  });
+
+  it.each([["text", false], ["binary", true]])("closes on a second %s message while the check is pending, and starts nothing when it then succeeds", async (_what, binary) => {
+    const check = held();
+    const { dial, tmux, calls } = await gated({ authorize: check.authorize });
+    const t = await dial();
+    t.ws.send(hello(TOKEN));
+    t.ws.send(binary ? Buffer.from("y\r") : hello(TOKEN), { binary });
+    expect(await t.closed).toBe(1008);
+    check.answer(true);
+    await settle();
+    expect(calls).toHaveLength(1);
+    expect(tmux.spawned).toHaveLength(0);
+  });
+
+  it("starts nothing for a client that left while the check was pending", async () => {
+    const check = held();
+    const { dial, tmux, calls, terminal } = await gated({ authorize: check.authorize });
+    const t = await dial();
+    t.ws.send(hello(TOKEN));
+    while (calls.length === 0) await tick();
+    t.ws.terminate();
+    const { clients } = (terminal as unknown as { sockets: { clients: Set<unknown> } }).sockets;
+    while (clients.size > 0) await tick();
+    check.answer(true);
+    await settle();
+    expect(tmux.spawned).toHaveLength(0);
+  });
+
+  it("refuses when the check fails", async () => {
+    const { dial, tmux } = await gated({ authorize: () => Promise.reject(new Error("disk")) });
+    const t = await dial();
+    t.ws.send(hello(TOKEN));
+    await expectRefused(t);
+    expect(tmux.spawned).toHaveLength(0);
+  });
+
+  it("refuses a check still pending at the timeout, and starts nothing when it then succeeds", async () => {
+    const check = held();
+    const { dial, tmux, timers, calls } = await gated({ authorize: check.authorize });
+    const t = await dial();
+    t.ws.send(hello(TOKEN));
+    while (calls.length === 0) await tick();
+    timers[0]?.();
+    await expectRefused(t);
+    check.answer(true);
+    await settle();
+    expect(tmux.spawned).toHaveLength(0);
+  });
+
+  it.each<[string, () => Promise<boolean>]>([
+    ["rejects", () => Promise.reject(new Error("unreadable"))],
+    [
+      "throws",
+      () => {
+        throw new Error("unreadable");
+      },
+    ],
+  ])("gates the terminal when signInOn %s", async (_what, signInOn) => {
+    const { dial, tmux } = await gated({ signInOn });
+    const t = await dial();
+    t.ws.send(hello());
+    await expectRefused(t);
+    expect(tmux.spawned).toHaveLength(0);
+  });
+
+  it("takes no slot for a socket that died while signInOn was pending", async () => {
+    let release: () => void = () => {};
+    let asked = 0;
+    const waiting = new Promise<void>((resolve) => (release = resolve));
+    const { dial, terminal } = await gated({
+      signInOn: async () => {
+        if (asked++ === 0) await waiting;
+        return false;
+      },
+    });
+    const dead = new PassThrough();
+    const upgrade = terminal.upgrade(upgradeRequest(), dead, Buffer.alloc(0), 6767);
+    const gone = new Promise((resolve) => dead.once("close", resolve));
+    dead.destroy();
+    await gone;
+    release();
+    await upgrade;
+    const opened: Opened[] = [];
+    for (let i = 0; i < MAX_TERMINALS; i++) opened.push(await dial());
+    await expect(dial()).rejects.toMatchObject({ status: 503 });
+    for (const t of opened) t.ws.close();
+  });
+
+  it("survives a connection reset while signInOn is pending, or the registry read on either listener", async () => {
+    const never = new Promise<never>(() => {});
+    const reset = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+
+    const asking = new PassThrough();
+    const first = await setup({ signInOn: () => never });
+    void first.terminal.upgrade(upgradeRequest(), asking, Buffer.alloc(0), 6767);
+    await settle();
+    expect(() => asking.emit("error", reset)).not.toThrow();
+
+    let reads = 0;
+    const second = await setup({
+      registry: {
+        get: () => {
+          reads++;
+          return never;
+        },
+      },
+    });
+    const near = new PassThrough();
+    void second.terminal.upgrade(upgradeRequest(), near, Buffer.alloc(0), 6767);
+    const far = new PassThrough();
+    void second.terminal.attach(upgradeRequest(), far, Buffer.alloc(0), "https://mac.tail1234.ts.net", { gated: false });
+    while (reads < 2) await tick();
+    expect(() => near.emit("error", reset)).not.toThrow();
+    expect(() => far.emit("error", reset)).not.toThrow();
+  });
+
+  it("not gated, ignores a token, refuses one over 200 characters as malformed, and closes an unknown name with 4404", async () => {
+    const { dial, tmux, calls } = await gated({ signInOn: async () => false });
+    const t = await dial();
+    t.ws.send(hello("x".repeat(200)));
+    await t.next(1);
+    expect(t.messages[0]?.text).toContain("old 2");
+    expect(tmux.spawned).toHaveLength(1);
+    t.ws.close();
+    const long = await dial();
+    long.ws.send(hello("x".repeat(201)));
+    expect(await long.closed).toBe(1008);
+    expect(JSON.parse(long.messages[0]?.text ?? "{}").error).toMatch(/terminal's size/);
+    expect(await (await dial("klyro-unknown")).closed).toBe(4404);
+    expect(calls).toEqual([]);
+    expect(tmux.spawned).toHaveLength(1);
+  });
+
+  describe("with the real sign-in sessions", () => {
+    async function real() {
+      const paths = await tempPaths();
+      await mkdir(paths.stateDir, { recursive: true });
+      const clock = new FakeClock();
+      await new SessionRegistry(join(paths.stateDir, "sessions.json")).put({ name: SESSION, role: "worker", ref: "o/r#2", cwd: paths.stateDir, startedAt: "2026-12-10T10:00:00.000Z" });
+      const tmux = new FakeTmux();
+      const terminal = sessionTerminals(
+        { env: {}, paths, clock, run: async () => ({ code: 0, stdout: "", stderr: "" }) },
+        { signInOn: async () => true, spawn: tmux.spawn, after: () => () => {} },
+      );
+      const s = await setup();
+      const identity = new IdentityStore(paths.stateDir, clock);
+      const server = await startInboxServer({
+        inbox: s.inbox, passkeys: s.passkeys, clock, port: 0, views: s.views, settings: s.settings, uiDir: s.uiDir, terminal,
+        identity,
+        identityCodes: identityCodes({ paths, clock }),
+        signInConfig: { signInOn: async () => true, remoteOn: async () => false },
+      });
+      inboxServers.push(server);
+      expect(server.port).not.toBe(6767); // inbox.port's default
+      const origin = `http://localhost:${server.port}`;
+      const signer = new Signer({ passkeys: s.passkeys, clock, origin });
+      const key = new SoftAuthenticator(origin);
+      await signer.register(key.register(await signer.registrationOptions()) as never);
+      const passkey = await s.passkeys.read();
+      if (passkey === undefined) throw new Error("no passkey");
+      const device = await identity.addDevice({ kind: "local-browser", label: "Safari", credentialId: passkey.id, publicKey: passkey.publicKey });
+      const tokenFor = async (page: string) => (await identity.startSession(device.id, page)).token;
+      const dial = (host = `localhost:${server.port}`) => open(server.port, `/api/v1/sessions/${SESSION}/terminal`, { Host: host, Origin: `http://${host}` });
+      /** Signs in on the page's own routes, as its sign-in screen does. */
+      const signIn = async (): Promise<string> => {
+        const post = async (path: string, body: unknown) => {
+          const answer = await fetch(`${origin}/api/v1${path}`, { method: "POST", headers: { "X-Klyro": "1", Origin: origin, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+          expect(answer.status, path).toBe(200);
+          return (await answer.json()) as Record<string, string>;
+        };
+        const options = await post("/signin/options", {});
+        return (await post("/signin", { assertion: key.sign(options as { challenge: string }) })).token ?? "";
+      };
+      return { server, origin, tmux, tokenFor, dial, signIn };
+    }
+
+    it("attaches for this page's own token", async () => {
+      const { origin, tmux, tokenFor, dial } = await real();
+      const t = await dial();
+      t.ws.send(hello(await tokenFor(origin)));
+      await t.next(1);
+      expect(t.messages[0]?.text).toContain("old 2");
+      expect(tmux.spawned).toHaveLength(1);
+      t.ws.close();
+    });
+
+    it("attaches for a token from /signin", async () => {
+      const { tmux, dial, signIn } = await real();
+      const token = await signIn();
+      const t = await dial();
+      t.ws.send(hello(token));
+      await t.next(1);
+      expect(t.messages[0]?.text).toContain("old 2");
+      expect(tmux.spawned).toHaveLength(1);
+      t.ws.close();
+    });
+
+    it("refuses a wrong token, another port's, and any token on 127.0.0.1", async () => {
+      const { server, origin, tmux, tokenFor, dial } = await real();
+      const own = await tokenFor(origin);
+      const numeric = `127.0.0.1:${server.port}`;
+      const attempts: Array<[string | undefined, string]> = [
+        [undefined, TOKEN],
+        [undefined, `${own.slice(0, -1)}${own.endsWith("A") ? "B" : "A"}`],
+        [undefined, await tokenFor("http://localhost:6767")],
+        [numeric, own],
+        // Even one started for that very origin: sign-in belongs to localhost.
+        [numeric, await tokenFor(`http://${numeric}`)],
+      ];
+      for (const [host, token] of attempts) {
+        const t = await dial(host);
+        t.ws.send(hello(token));
+        await expectRefused(t);
+      }
+      expect(tmux.spawned).toHaveLength(0);
+    });
+  });
+});
+
 describe("session screen route", () => {
   it("reads the registered session's screen, with ANSI escapes only when asked", async () => {
     const { origin, runs } = await local();
@@ -551,12 +959,12 @@ describe("session screen route", () => {
 
 describe("web terminal over Tailscale", () => {
   const HOST = "mac.tail1234.ts.net";
-  async function remote(options: { full?: boolean; peer?: Peer; whois?: () => Promise<Peer> } = {}) {
-    const s = await setup();
+  async function remote(options: { full?: boolean; peer?: Peer; whois?: () => Promise<Peer>; log?: (line: string) => void; terminal?: SetupOptions } = {}) {
+    const s = await setup(options.terminal);
     // With remote.full on, the localhost server runs beside it and hands over its handlers of the local-only routes.
     let localServer: RunningInboxServer | undefined;
     if (options.full === true) {
-      localServer = await startInboxServer({ inbox: s.inbox, passkeys: s.passkeys, clock: s.clock, port: 0, views: s.views, settings: s.settings, uiDir: s.uiDir, terminal: s.terminal });
+      localServer = await startInboxServer({ ...signInOff(s.dir, s.clock), inbox: s.inbox, passkeys: s.passkeys, clock: s.clock, port: 0, views: s.views, settings: s.settings, uiDir: s.uiDir, terminal: s.terminal });
       inboxServers.push(localServer);
     }
     const httpsPort = options.full === true ? 8443 : 443;
@@ -580,6 +988,7 @@ describe("web terminal over Tailscale", () => {
       whois: async () => (options.whois !== undefined ? options.whois() : (options.peer ?? { login: "owner@example.com", tagged: false })),
       isTailnet: () => true,
       uiDir: s.uiDir,
+      ...(options.log !== undefined ? { log: options.log } : {}),
       ...(localServer !== undefined ? { full: localServer.fullRemote } : {}),
     });
     remoteServers.push(server);
@@ -627,6 +1036,18 @@ describe("web terminal over Tailscale", () => {
     expect(tmux.spawned[0]?.args).toEqual(["-L", "klyro", "-C", "attach-session", "-t", `=${SESSION}`]);
     t.ws.send(Buffer.from("y\r"), { binary: true });
     while (!tmux.lines.includes("send-keys -t %3 -H 79 0d")) await tick();
+    t.ws.close();
+  });
+
+  it("with remote.full, needs no token while the localhost page needs sign-in", async () => {
+    let checks = 0;
+    const { server, headers, tmux } = await remote({ full: true, terminal: { signInOn: async () => true, authorize: async () => (checks++, false) } });
+    const t = await open(server.port, `/api/v1/sessions/${SESSION}/terminal`, { ...headers, Origin: `https://${HOST}:8443` });
+    t.ws.send(hello());
+    await t.next(1);
+    expect(t.messages[0]?.text).toContain("old 2");
+    expect(tmux.spawned).toHaveLength(1);
+    expect(checks).toBe(0);
     t.ws.close();
   });
 
@@ -683,6 +1104,67 @@ describe("web terminal over Tailscale", () => {
     release();
     expect(await opening).toBe("refused");
     expect(tmux.spawned).toHaveLength(0);
+  });
+
+  it.each([
+    ["the owner's login", "owner@example.com"],
+    ["another login", "someone@else.com"],
+  ])("with remote.full, keeps serving when a connection fails during the identity check, which then answers with %s", async (_what, login) => {
+    let checks = 0;
+    let asked: () => void = () => {};
+    let answer: (peer: Peer) => void = () => {};
+    const wasAsked = new Promise<void>((resolve) => (asked = resolve));
+    const answered = new Promise<Peer>((resolve) => (answer = resolve));
+    const lines: string[] = [];
+    const log = (line: string) => lines.push(line);
+    const { server, headers, get } = await remote({
+      full: true,
+      log,
+      terminal: { log },
+      whois: async () => {
+        if (checks++ > 0) return { login: "owner@example.com", tagged: false };
+        asked();
+        return answered;
+      },
+    });
+    const dial = () => open(server.port, `/api/v1/sessions/${SESSION}/terminal`, { ...headers, Origin: `https://${HOST}:8443` });
+    const accepted = nextServerSocket(server.port);
+    const ended = dial().then(
+      () => "opened",
+      () => "ended",
+    );
+    const socket = await accepted;
+    await wasAsked;
+    await failSocket(socket);
+    expect(await ended).toBe("ended");
+    answer({ login, tagged: false });
+    expect((await get("/api/v1/now")).status).toBe(200);
+    // The connection that ended holds no place.
+    const opened: Opened[] = [];
+    for (let i = 0; i < MAX_TERMINALS; i++) opened.push(await dial());
+    expect(opened).toHaveLength(MAX_TERMINALS);
+    expect(lines).toEqual([]);
+    for (const t of opened) t.ws.close();
+  });
+
+  it("with remote.full, an error on an open terminal's connection closes it and its tmux client, and a new one opens", async () => {
+    const { server, headers, tmux } = await remote({ full: true });
+    const dial = () => open(server.port, `/api/v1/sessions/${SESSION}/terminal`, { ...headers, Origin: `https://${HOST}:8443` });
+    const accepted = nextServerSocket(server.port);
+    const t = await dial();
+    t.ws.send(JSON.stringify({ cols: 80, rows: 24 }));
+    await t.next(1);
+    await failSocket(await accepted);
+    expect(await t.closed).toBe(1006);
+    while (tmux.ended === 0) await tick();
+    // The first client's exit comes one turn after its end.
+    await tick();
+    const again = await dial();
+    again.ws.send(JSON.stringify({ cols: 80, rows: 24 }));
+    await again.next(1);
+    expect(again.messages[0]?.text).toContain("old 2");
+    expect(tmux.spawned).toHaveLength(2);
+    again.ws.close();
   });
 
   it("with remote.full, serves the whole app, and the Sessions page with the terminal's policy", async () => {

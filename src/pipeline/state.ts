@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import { isNotFound, writeFileAtomic } from "../fsutil.js";
+import { RESULT_ACCEPTED_KEY, SKIPPABLE_GATES } from "../gates.js";
 import { ACTIVITY_STATES } from "../sessions/activity.js";
 
 const headSince = z.strictObject({ head: z.string(), since: z.number() });
@@ -21,8 +22,20 @@ const escalationSchema = z.strictObject({
   kind: z.literal("stall").optional(),
 });
 
-/** A stuck worker raised to the owner: its manager did not clear it in time, or no manager is listening. */
+/** Something the clerk raised: to the owner, or for the Health page when only a manager can act (see `forManager`). */
 export type Escalation = z.infer<typeof escalationSchema>;
+
+/** Starts the key of a stuck worker only its manager can help, or of a manager that did not brief a short track's tickets: the Health page names it, and Now gives it no item. */
+const MANAGER_KEY = "manager:";
+
+export function managerKey(key: string): string {
+  return `${MANAGER_KEY}${key}`;
+}
+
+/** Each escalation with whether it is its manager's to clear, not the owner's. */
+export function escalationsOf(state: Pick<ClerkState, "escalated">): Array<Escalation & { readonly forManager: boolean }> {
+  return Object.entries(state.escalated).map(([key, e]) => ({ ...e, forManager: key.startsWith(MANAGER_KEY) }));
+}
 
 const trustEntrySchema = z.strictObject({
   /** When the clerk created the entry (epoch ms). */
@@ -76,7 +89,7 @@ const stallSchema = z.strictObject({
   activitySince: z.number().optional(),
   /** The clerk run's `now` when this entry was made. */
   since: z.number(),
-  /** What keeps it the same stall: an API error run, a ready-short digest, or the PR's head. */
+  /** What keeps it the same stall: an API error run, the tickets of a short track, or the PR's head. */
   head: z.string().optional(),
   /** On a review-finding entry: the session's automatic messages still pending in `stallFixes`, counted each run. */
   fixes: z.number().int().min(0).default(0),
@@ -144,6 +157,35 @@ const reviewSeenSchema = z.strictObject({
   markAt: z.number(),
 });
 
+const mergeHoldSchema = z.strictObject({
+  /** When the clerk held the ticket (epoch ms). */
+  at: z.number(),
+  /** The id of the merge question the clerk posted for this hold; the Now page trusts only this id. */
+  question: z.string().optional(),
+});
+
+/** A ticket the clerk holds for the owner's merge approval. */
+export type MergeHold = z.infer<typeof mergeHoldSchema>;
+
+const gateRecordSchema = z.strictObject({
+  /** When the clerk stored it, right before its merge call (epoch ms). */
+  at: z.number(),
+  track: z.string(),
+  ticket: z.string(),
+  pr: z.string(),
+  /** The head the clerk merges; a PR merged at another one is not this merge. */
+  head: z.string(),
+  /** The gate that let the merge go ahead. */
+  gate: z.enum(SKIPPABLE_GATES),
+  /** The comment to post on the PR (src/gates.ts). */
+  line: z.string(),
+  /** GitHub has the PR merged at `head`: only then is the record written. */
+  confirmed: z.boolean(),
+});
+
+/** A merge that skipped a gate, waiting for its comment on the PR. */
+export type GateRecord = z.infer<typeof gateRecordSchema>;
+
 const stateSchema = z.strictObject({
   version: z.literal(1),
   /** Dedupe keys of events already written, with when, so each is sent once. */
@@ -154,8 +196,8 @@ const stateSchema = z.strictObject({
   blockedSince: z.record(z.string(), headSince).default({}),
   /** Per PR: since when its head has been green without passing the quality gate or, under `<pr>#scenario`, the scenario, or, under `<pr>#review`, since when it has waited in review with no approval on its head. */
   gateMissingSince: z.record(z.string(), headSince).default({}),
-  /** Tickets the clerk moved to held to ask the owner about a merge. */
-  heldForMerge: z.record(z.string(), z.number()).default({}),
+  /** Tickets the clerk moved to held to ask the owner about a merge. An older file holds only the time, as a plain number. */
+  heldForMerge: z.record(z.string(), z.union([mergeHoldSchema, z.number().transform((at): MergeHold => ({ at }))])).default({}),
   /** Per working ticket: when the clerk first saw it without a live worker or a PR. */
   workerMissing: z.record(z.string(), z.number()).default({}),
   /** Events that could not be written yet, per track; written first on the next run. */
@@ -164,7 +206,13 @@ const stateSchema = z.strictObject({
     .default([]),
   /** Owner merge approvals, keyed `<pr>@<head sha>`: a push makes them stale. */
   approvals: z.record(z.string(), z.number()).default({}),
-  /** Stuck workers raised to the owner, keyed by cause; rebuilt on each run. */
+  /**
+   * Merges that skipped a gate the owner loosened, keyed by the lowercased PR,
+   * until their comment is posted. The key is there only while one waits, so a
+   * Klyro from before it still reads the file of a track with the default switches.
+   */
+  gateRecords: z.record(z.string(), gateRecordSchema).optional(),
+  /** Stuck sessions, keyed by cause (with `managerKey` when it is the manager's to clear); rebuilt on each run. */
   escalated: z.record(z.string(), escalationSchema).default({}),
   /**
    * Each ticket as last read from GitHub, keyed by its lowercased ref, so the
@@ -225,7 +273,20 @@ export type ReviewSeen = z.infer<typeof reviewSeenSchema>;
 
 export type ClerkState = z.infer<typeof stateSchema>;
 
-/** Dedupe keys older than this are dropped, so the file stays small. */
+/** Each clerk hold by lowercased ticket ref: the open PR last read for the ticket and the merge question recorded on the hold. */
+export type MergeHolds = ReadonlyMap<string, { readonly pr?: string; readonly question?: string }>;
+
+/** What the Now page reads of the clerk's holds. */
+export function mergeHolds(state: Pick<ClerkState, "heldForMerge" | "tickets">): MergeHolds {
+  return new Map(
+    Object.entries(state.heldForMerge).map(([key, { question }]) => {
+      const pr = state.tickets[key]?.pull?.pr;
+      return [key.toLowerCase(), { ...(pr !== undefined ? { pr } : {}), ...(question !== undefined ? { question } : {}) }];
+    }),
+  );
+}
+
+/** Dedupe keys older than this are dropped, so the file stays small; the keys of results accepted under `gates.acceptResults` stay. */
 export const SENT_RETENTION_MS = 30 * 24 * 60 * 60_000;
 
 export function emptyState(): ClerkState {
@@ -260,6 +321,8 @@ export class ClerkStateStore {
 
   async write(state: ClerkState, now: number): Promise<void> {
     for (const [key, at] of Object.entries(state.sent)) {
+      // Kept for good: it is what stops Klyro from accepting the same result again after a reopen.
+      if (key.startsWith(RESULT_ACCEPTED_KEY)) continue;
       if (now - at > SENT_RETENTION_MS) delete state.sent[key];
     }
     for (const map of [state.approvals, state.workerMissing]) {
@@ -282,6 +345,7 @@ export class ClerkStateStore {
     const kept = new Set(openCount >= STALL_FIXES_KEPT ? [] : settled.slice(-(STALL_FIXES_KEPT - openCount)));
     state.stallFixes = state.stallFixes.filter((f) => open(f) || kept.has(f));
     for (const [key, entry] of Object.entries(state.reviewSeen)) if (now - entry.at > SENT_RETENTION_MS) delete state.reviewSeen[key];
+    if (state.gateRecords !== undefined && Object.keys(state.gateRecords).length === 0) delete state.gateRecords;
     await writeFileAtomic(this.file, `${JSON.stringify(state, null, 2)}\n`);
   }
 }

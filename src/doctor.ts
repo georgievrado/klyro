@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { lstat, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { ConfigError, type KlyroConfig, loadConfig, parseConfig, providersInUse } from "./config.js";
-import type { ProviderId } from "./refs.js";
-import { type KnownRuntime, type RuntimeProbe, requirementText, resolveRuntime, roleRuntime, codexSessionRefusal, runtimesInUse, runtimeVerdict, versionText } from "./runtimes/index.js";
+import { ConfigError, GATE_NAMES, gateLooser, type GateName, GLOBAL_GATE_NAMES, type KlyroConfig, loadConfig, parseConfig, providersInUse } from "./config.js";
+import { formatTicketRef, type ProviderId } from "./refs.js";
+import { type KnownRuntime, type RuntimeProbe, requirementText, resolveRuntime, roleRuntime, runtimesInUse, runtimeVerdict, versionText } from "./runtimes/index.js";
+import { capabilityRefusal, missingCapabilities } from "./runtimes/capabilities.js";
 import type { Runner } from "./exec.js";
 import { ensurePrivateDir, writeFileAtomic } from "./fsutil.js";
 import { repoAccess } from "./codehost/access.js";
@@ -13,7 +14,7 @@ import { createReadCache } from "./tracker/registry.js";
 import type { SandboxSupport } from "./sessions/sandbox.js";
 import type { TrackJson } from "./github/ref-json.js";
 import { githubParts } from "./github/refs.js";
-import { TrackRegistry } from "./tracks/registry.js";
+import { looserGates, trackRegistry } from "./tracks/registry.js";
 import { trackKey } from "./tracks/service.js";
 import { z } from "zod";
 import { APP_KEY_FILE, appKeyProblem, type InstallationState, isAppCallError, readApp, readAppKey, readInstallation } from "./github/app.js";
@@ -34,14 +35,16 @@ import { DockerJanitor } from "./janitor/docker.js";
 import { formatBytes, readJanitorState } from "./janitor/janitor.js";
 import { readRestoreFile } from "./sessions/restore.js";
 import { safeText } from "./text.js";
-import { ClerkStateStore, healthStalls } from "./pipeline/state.js";
+import { eventBus } from "./context.js";
+import { DECIDED_WITHOUT_ASKING } from "./gates.js";
+import { ClerkStateStore, escalationsOf, healthStalls } from "./pipeline/state.js";
 import { stallLine } from "./pipeline/watchdog.js";
 import { readResumedAt, readTriageRuns, TRIAGE_SESSION, triagePause } from "./triage-cost.js";
 import { backendUrl, checkServe, type ServeRecord, ServeRecordStore } from "./remote/serve.js";
 import { Tailscale, type TailscaleSelf } from "./remote/tailscale.js";
 import { judgeKeyExchange, type KeyExchange, probeKeyExchange } from "./remote/key-exchange.js";
 import { RemoteKeyStore } from "./decisions/remote-keys.js";
-import { actionFix, type CheckFix, configCommand } from "./web/shared-admin.js";
+import { actionFix, type CheckFix, configCommand, SIGN_IN_REMOTE_WARNING } from "./web/shared-admin.js";
 
 export type CheckStatus = "ok" | "warn" | "fail";
 
@@ -97,7 +100,7 @@ const TOOLS: ReadonlyArray<readonly [string, string, string]> = [
 /** Runs every setup check. Never throws: a check that errors reports `fail`. */
 export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
   const remote = remoteReads(deps);
-  // Read once for the providers checks; the config and sandbox checks keep their own reads.
+  // Read once for the gates and providers checks; the config and sandbox checks keep their own reads.
   const config = await loadConfig(deps.paths.configFile).then(
     (loaded) => loaded.config,
     () => undefined,
@@ -131,6 +134,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
         throw error;
       }
     }),
+    guard("gates", () => checkGates(deps, config)),
     guard("state dir", async () => {
       await ensurePrivateDir(deps.paths.stateDir);
       const probe = join(deps.paths.stateDir, `.doctor-${randomBytes(4).toString("hex")}`);
@@ -177,6 +181,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
     guard("sessions", () => checkRestore(deps)),
     guard("stalls", () => checkStalls(deps)),
     guard("remote", () => checkRemote(deps, remote)),
+    guard("identity", () => checkIdentity(deps)),
     guard("key exchange", () => checkKeyExchange(deps, remote)),
     guard("providers", async () => checkProviders(config, inUse)),
     ...inUse.map((id) => PROVIDER_CHECKS[id](deps)),
@@ -231,6 +236,18 @@ async function checkRemote(deps: DoctorDeps, reads: RemoteReads): Promise<Omit<C
   return health.ok
     ? { status: "ok", detail: `on for ${remote.login}: ${health.detail}; ${signers}; ${full}` }
     : { status: "warn", detail: `${health.detail}; ${signers}; ${full}`, fixes: [{ kind: "page", page: "/settings", section: "access", label: "Set up remote access again in Settings", command: "klyro remote setup" }] };
+}
+
+/** Passkey sign-in on the localhost page (SPEC "Identity"): remote access is a way around it until the Tailscale listener asks for one too. */
+async function checkIdentity(deps: DoctorDeps): Promise<Omit<CheckResult, "name">> {
+  let config;
+  try {
+    config = (await loadConfig(deps.paths.configFile)).config;
+  } catch {
+    return { status: "ok", detail: "see the config check" };
+  }
+  if (!config.identity.signIn) return { status: "ok", detail: "sign-in off" };
+  return config.remote.enabled ? { status: "warn", detail: SIGN_IN_REMOTE_WARNING } : { status: "ok", detail: "sign-in on for the localhost page" };
 }
 
 /**
@@ -514,8 +531,8 @@ async function checkSandbox(deps: DoctorDeps): Promise<Omit<CheckResult, "name">
   }
   for (const role of ["worker", "manager", "triage"] as const) {
     const runtime = resolveRuntime(config, roleRuntime(config, role));
-    const refusal = codexSessionRefusal(runtime, role);
-    if (refusal) return { status: "fail", detail: refusal };
+    const missing = missingCapabilities(role, runtime, config);
+    if (missing.length > 0) return { status: "fail", detail: capabilityRefusal(role, runtime, missing) };
   }
   const options = config.sessions.sandbox;
   if (!options.enabled) return { status: "warn", detail: "off (sessions.sandbox.enabled): workers run without deny rules or the Bash sandbox" };
@@ -611,22 +628,66 @@ async function checkRestore(deps: DoctorDeps): Promise<Omit<CheckResult, "name">
   return { status: "warn", detail: `the last restore (${at}) left ${n} failure${n === 1 ? "" : "s"}: ${items.join("; ")}${more}` };
 }
 
+/** How far back the gates check counts the decisions managers made without asking. */
+const DECIDED_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Every gate looser than its default, how many decisions managers made without
+ * asking lately, and each skipped-gate record whose comment still waits
+ * (SPEC "Gates"). Always ok: the owner chose it, so it is named without a
+ * warning. `config` is undefined when it cannot be read.
+ */
+async function checkGates(deps: DoctorDeps, config: KlyroConfig | undefined): Promise<Omit<CheckResult, "name">> {
+  const onOff = (name: GateName, value: boolean) => `${name} is ${value ? "on" : "off"}`;
+  const gates = config?.gates;
+  const looser = gates === undefined ? [] : GATE_NAMES.filter((name) => gateLooser(name, gates[name])).map((name) => `gates.${onOff(name, gates[name])}`);
+  const is = (value: string | readonly string[]) => (typeof value === "string" ? `is ${value}` : `has ${value.length} ${value.length === 1 ? "entry" : "entries"}`);
+  if (gates !== undefined) looser.push(...GLOBAL_GATE_NAMES.filter((name) => gateLooser(name, gates[name])).map((name) => `gates.${name} ${is(gates[name])}`));
+  const bus = eventBus(deps);
+  const since = (deps.now ?? Date.now()) - DECIDED_WINDOW_MS;
+  let decided = 0;
+  const unread: string[] = [];
+  for (const entry of await trackRegistry(deps.paths).list()) {
+    try {
+      decided += (await bus.read(entry.ref)).filter((e) => e.type === "gate-skipped" && e.detail.includes(DECIDED_WITHOUT_ASKING) && Date.parse(e.at) >= since).length;
+    } catch {
+      unread.push(`${formatTicketRef(entry.ref)}: event log not readable, uses not counted`);
+    }
+    // A gate the track only inherits is already named as gates.<name>.
+    const own = looserGates(entry).filter((gate) => gate.from === "track");
+    looser.push(...own.map(({ name }) => `${formatTicketRef(entry.ref)}: ${onOff(name, entry.switches[name])}`));
+  }
+  const state = await new ClerkStateStore(join(deps.paths.stateDir, "clerk.json")).read();
+  const records = Object.entries(state.gateRecords ?? {})
+    .filter(([, record]) => record.confirmed)
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([, record]) => `${safeText(record.pr)}: gate record comment not posted yet`);
+  const uses = [...(decided > 0 ? [`${decided} ${DECIDED_WITHOUT_ASKING} in the last 7 days (klyro events)`] : []), ...unread];
+  if (gates === undefined) return { status: "ok", detail: ["global gates not checked: the config cannot be read", ...looser, ...uses, ...records].join("; ") };
+  if (looser.length === 0) return { status: "ok", detail: ["every gate at its default", ...uses, ...records].join("; ") };
+  return { status: "ok", detail: `looser than the default: ${[...looser, ...uses, ...records].join("; ")}` };
+}
+
 /** The most stalled sessions the `stalls` check names. */
 const STALL_ITEMS = 5;
 
 /**
  * Sessions the clerk's stall watchdog found stalled with nothing it could name,
  * past its threshold (SPEC "Stall watchdog"): one `stallLine` each, with no
- * screen text.
+ * screen text. Then the stuck workers their manager has not cleared, and managers that did not brief a short track.
  */
 async function checkStalls(deps: DoctorDeps): Promise<Omit<CheckResult, "name">> {
   const state = await new ClerkStateStore(join(deps.paths.stateDir, "clerk.json")).read();
   const now = deps.now ?? Date.now();
   const stalled = healthStalls(state.watchdog);
-  if (stalled.length === 0) return { status: "ok", detail: "no stalled sessions" };
-  const items = stalled.slice(0, STALL_ITEMS).map((e) => stallLine(e, now));
-  const more = stalled.length > STALL_ITEMS ? `; and ${stalled.length - STALL_ITEMS} more` : "";
-  return { status: "warn", detail: `${stalled.length} stalled session(s): ${items.join("; ")}${more}` };
+  // What is a manager's to clear; a session the watchdog names as well counts once.
+  const named = new Set(stalled.map((e) => e.session));
+  const left = escalationsOf(state).filter((e) => e.forManager && !named.has(e.session));
+  const lines = [...stalled.map((e) => stallLine(e, now)), ...left.map((e) => safeText(e.text))];
+  if (lines.length === 0) return { status: "ok", detail: "no stalled sessions" };
+  const items = lines.slice(0, STALL_ITEMS);
+  const more = lines.length > STALL_ITEMS ? `; and ${lines.length - STALL_ITEMS} more` : "";
+  return { status: "warn", detail: `${lines.length} stalled session(s): ${items.join("; ")}${more}` };
 }
 
 /** The sandbox probe and `claude --version` are kept this long: doctor runs on every Now page load. */
@@ -1063,7 +1124,7 @@ async function acceptedBypass(deps: DoctorDeps): Promise<readonly string[]> {
 
 /** Every repo the registered tracks work in: each track's repo, and its tickets' repos from the last read kept. */
 async function trackRepos(deps: DoctorDeps): Promise<string[]> {
-  const entries = await new TrackRegistry(join(deps.paths.configDir, "tracks.json")).list();
+  const entries = await trackRegistry(deps.paths).list();
   const cache = createReadCache(deps.paths.cacheDir, systemClock);
   const repos = new Set<string>();
   const add = (owner: string, repo: string) => repos.add(`${owner}/${repo}`.toLowerCase());
