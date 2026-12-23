@@ -7,9 +7,9 @@
  * recognise closes nothing. "Linear issue APP-42" is read as a mention. Like
  * GitHub, it does not read negation: "does not fix APP-42" closes APP-42.
  */
-import { visibleLines } from "../github/closing.js";
 import type { TicketRef } from "../refs.js";
 import { linearParts } from "./refs.js";
+import { visibleLines } from "./visible-lines.js";
 
 /** A closing word on its own. "part of", "ref" and "related to" are not among them. */
 const KEYWORD = /(?<![\p{L}\p{N}_-])(?:close[sd]?|closing|fix(?:e[sd]|ing)?|resolv(?:e[sd]?|ing)|complet(?:e[sd]?|ing)|implement(?:s|ed|ing)?):?[ \t]+/giu;
@@ -22,14 +22,20 @@ const HIDDEN = /\\[\\`]|(?<!`)(`+)(?!`)[^]*?(?<!`)\1(?!`)|<!--.*?(?:-->|$)/gm;
 /** A list item or a heading: like an empty line, it ends the paragraph before it, and no code span crosses it. */
 const NEW_BLOCK = /^$|^[ \t]*(?:[-*+]|\d{1,9}[.)]|#{1,6})[ \t]/;
 
+/** What stands in for a match of HIDDEN: an escaped backtick stays, and code or a comment leaves a mark no closing word reads past. */
+function withoutHidden(hidden: string): string {
+  if (hidden.startsWith("\\")) return hidden;
+  return hidden.startsWith("`") ? "`" : "\u0000";
+}
+
 /** The paragraphs of `text` as Markdown shows them, without code and comments. */
 function paragraphs(text: string): string[] {
   const found: string[][] = [[]];
-  for (const line of visibleLines(text, true)) {
+  for (const line of visibleLines(text)) {
     if (NEW_BLOCK.test(line)) found.push([]);
     found.at(-1)?.push(line);
   }
-  return found.map((lines) => lines.join("\n").replace(HIDDEN, (hidden) => (hidden.startsWith("\\") ? hidden : hidden.startsWith("`") ? "`" : "\u0000")));
+  return found.map((lines) => lines.join("\n").replace(HIDDEN, withoutHidden));
 }
 
 /**

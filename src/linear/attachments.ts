@@ -29,18 +29,25 @@ const attachmentIssues = {
 
 /** The GitHub pull requests Linear's integration attached to the mapped team's issues, and which of them close one. */
 export class LinearAttachments implements TicketLinks {
-  constructor(private readonly mapping: Mapping, private readonly key: string, private readonly request = fetch) {}
+  constructor(
+    private readonly mapping: Mapping,
+    private readonly key: string,
+    private readonly request = fetch,
+  ) {}
 
-  async attached(ticket: TicketRef) {
+  async attached(ticket: TicketRef): Promise<PullLink[]> {
     const { mapping, key, request } = this;
     const id = ticketShortId(ticket);
-    if (ticket.provider !== "linear" || ticketRepo(ticket).toLowerCase() !== mapping.repo.toLowerCase() ||
-        !id.startsWith(mapping.prefix + "-") || ticketUrl(ticket) !== `https://linear.app/${mapping.workspace}/issue/${id}`)
+    const inRepo = ticketRepo(ticket).toLowerCase() === mapping.repo.toLowerCase();
+    const inTeam = id.startsWith(`${mapping.prefix}-`) && ticketUrl(ticket) === `https://linear.app/${mapping.workspace}/issue/${id}`;
+    if (ticket.provider !== "linear" || !inRepo || !inTeam) {
       throw new Error(`${id} is not a ticket of the team and repo in providers.linear`);
+    }
     const links = await readPages(async (after) => {
       const { issue, viewer } = await linearQuery(key, attachments, { id, after }, request);
-      if (viewer.organization.urlKey !== mapping.workspace || issue.team.id !== mapping.team || issue.identifier !== id)
+      if (viewer.organization.urlKey !== mapping.workspace || issue.team.id !== mapping.team || issue.identifier !== id) {
         throw new Error(`Linear answered for another workspace, team or issue than ${id}; check providers.linear and linear.key`);
+      }
       return issue.attachments;
     });
     const pulls = new Map<number, PullLink>();
@@ -53,7 +60,7 @@ export class LinearAttachments implements TicketLinks {
   }
 
   /** The title and body say whether a pull request closes the ticket. A closed or merged one is not checked further, so an old one never blocks. */
-  async closes(ticket: TicketRef, { number, url }: PullLink, pull: Parameters<TicketLinks["closes"]>[2]) {
+  async closes(ticket: TicketRef, { number, url }: PullLink, pull: Parameters<TicketLinks["closes"]>[2]): Promise<boolean> {
     const id = ticketShortId(ticket);
     const closes = new Set([...linearClosings(pull.title, ticket), ...linearClosings(pull.body, ticket)]);
     if (!closes.has(id)) return false;
@@ -71,7 +78,7 @@ export class LinearAttachments implements TicketLinks {
   }
 
   /** Whether the pull request at `url` is attached to this ticket and no other. */
-  private async onlyTicket(ticket: TicketRef, url: string) {
+  private async onlyTicket(ticket: TicketRef, url: string): Promise<boolean> {
     const { attachmentsForURL: links } = await linearQuery(this.key, attachmentIssues, { url }, this.request);
     const only = links.nodes[0]?.issue;
     return !links.pageInfo.hasNextPage && links.nodes.length === 1 && only?.identifier === ticketShortId(ticket) && only.team.id === this.mapping.team;

@@ -9,13 +9,19 @@ import type { KlyroPaths } from "../paths.js";
 /** What providers.linear holds, for messages. */
 export const MAPPING_FIELDS = "providers.linear with workspace, prefix, team (its UUID) and repo (owner/repo)";
 
+function isLowercaseRepo(value: string): boolean {
+  try {
+    return value === parseRepoName(value);
+  } catch {
+    return false;
+  }
+}
+
 export const mappingSchema = z.strictObject({
   workspace: z.string().regex(/^[a-z0-9-]+$/),
   prefix: z.string().regex(/^[A-Z][A-Z0-9]*$/),
   team: z.uuid(),
-  repo: z.string().toLowerCase().refine((value) => {
-    try { return value === parseRepoName(value); } catch { return false; }
-  }, "Use a lowercase GitHub owner/repo"),
+  repo: z.string().toLowerCase().refine(isLowercaseRepo, "Use a lowercase GitHub owner/repo"),
 });
 
 /** The Linear team, its workspace and the GitHub repo its tickets are worked on in. */
@@ -46,7 +52,9 @@ export function linearSetup(paths: Pick<KlyroPaths, "configDir" | "configFile" |
   return {
     mapping: () => {
       if (providers instanceof Error) throw providers;
-      if (providers.tracker !== "linear" || providers.linear === null) throw new Error(`${paths.configFile}: Linear tickets need providers.tracker "linear" and ${MAPPING_FIELDS}`);
+      if (providers.tracker !== "linear" || providers.linear === null) {
+        throw new Error(`${paths.configFile}: Linear tickets need providers.tracker "linear" and ${MAPPING_FIELDS}`);
+      }
       return providers.linear;
     },
     key: () => {
@@ -59,7 +67,7 @@ export function linearSetup(paths: Pick<KlyroPaths, "configDir" | "configFile" |
 }
 
 /** The API key, or undefined without a key file. A bad character in it would make fetch quote the whole key in its error. */
-export function linearKey(dir: string) {
+export function linearKey(dir: string): string | undefined {
   const file = join(dir, "linear.key");
   const access = `${file} must be a regular file only you can read: chmod 600 it`;
   try {
@@ -68,9 +76,13 @@ export function linearKey(dir: string) {
       const stat = fstatSync(fd);
       if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.mode & 0o077) throw new Error(access);
       const line = readFileSync(fd, "utf8").replace(/\r?\n$/, "");
-      if (!/^[\x20-\x7e]*$/.test(line)) throw new Error(`${file} must hold only the Linear API key, on one line of plain characters. Write the key to it again`);
+      if (!/^[\x20-\x7e]*$/.test(line)) {
+        throw new Error(`${file} must hold only the Linear API key, on one line of plain characters. Write the key to it again`);
+      }
       return line.trim();
-    } finally { closeSync(fd); }
+    } finally {
+      closeSync(fd);
+    }
   } catch (error) {
     // A symlink, or a file of someone else's.
     if (["ELOOP", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw new Error(access);

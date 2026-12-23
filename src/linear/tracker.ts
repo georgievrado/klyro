@@ -5,10 +5,10 @@ import { z } from "zod";
 import { ensurePrivateDir, isNotFound, writeFileAtomic } from "../fsutil.js";
 import { type TicketRef, ticketShortId, ticketUrl } from "../refs.js";
 import { RESULT_MARKER } from "../tickets/brief.js";
-import type { Ticket, Track } from "../tickets/model.js";
+import type { Blocker, Ticket, Track } from "../tickets/model.js";
 import { STATUSES, type TicketStatus } from "../tickets/status.js";
 import { marksFor } from "../tracker/marks.js";
-import { type SetStatusOptions, StatusConflictError, TicketNotFoundError, type Tracker } from "../tracker/tracker.js";
+import { type ListedTicket, type ResultComment, type SetStatusOptions, StatusConflictError, type TicketBrief, TicketNotFoundError, type TicketText, type TicketWithParent, type Tracker } from "../tracker/tracker.js";
 import { type LinearOperation, linearQuery, readPages } from "./client.js";
 import type { LinearSetup, Mapping } from "./config.js";
 import { type IssueChange, type LinearIssue, type LinearIssueDetail, type LinearTicketIssue, operations } from "./operations.js";
@@ -26,6 +26,12 @@ const STATUS_OF_STATE: ReadonlyMap<string, TicketStatus> = new Map<string, Ticke
   ["Duplicate", "done"],
 ]);
 
+/** What every request needs: which team, and the key to sign in with. */
+interface LinearSettings {
+  readonly mapping: Mapping;
+  readonly key: string;
+}
+
 /** What a receipt file holds: the digest `revision` gives. */
 const receiptSchema = z.string().regex(/^[a-f0-9]{64}$/);
 
@@ -34,25 +40,30 @@ export function commentId(uuid: string): number {
   return Number.parseInt(createHash("sha256").update(uuid).digest("hex").slice(0, 13), 16);
 }
 
+/** The Linear tracker: a ticket is an issue of the mapped team, and a track is one with sub-issues. */
 export class LinearTracker implements Tracker {
   readonly provider = "linear" as const;
-  constructor(private readonly setup: LinearSetup, private readonly request = fetch) {}
+  private settings: LinearSettings | undefined;
+  private viewer: Promise<string> | undefined;
 
-  private settings: { mapping: Mapping; key: string } | undefined;
+  constructor(
+    private readonly setup: LinearSetup,
+    private readonly request = fetch,
+  ) {}
 
-  /** The mapping and the key, read together at the first use. A failure is not kept, so the next use reads them again. */
-  private read() {
+  /** The mapping and the key, read from disk together at the first use. A failure is not kept, so the next use reads them again. */
+  private read(): LinearSettings {
     return (this.settings ??= { mapping: this.setup.mapping(), key: this.setup.key() });
   }
 
-  private get mapping() {
+  private mapping(): Mapping {
     return this.read().mapping;
   }
 
   /** The ref of an issue of the mapped team; throws for one of another team. */
-  private ref(issue: LinearIssue) {
-    if (issue.team.id !== this.mapping.team) throw new Error(`${issue.identifier} is not in the team of providers.linear`);
-    return linearRef(this.mapping, issue.identifier);
+  private ref(issue: LinearIssue): TicketRef {
+    if (issue.team.id !== this.mapping().team) throw new Error(`${issue.identifier} is not in the team of providers.linear`);
+    return linearRef(this.mapping(), issue.identifier);
   }
 
   /** The ticket an issue stands for: its status from the workflow state and the held label, and what blocks it. */
@@ -72,16 +83,16 @@ export class LinearTracker implements Tracker {
     } else if (issue.labels.pageInfo.hasNextPage) {
       statusProblem = "the issue has more than 50 labels, too many to read its status; remove some";
     }
-    const blockedBy = [];
+    const blockedBy: Blocker[] = [];
     let blockersUnread = issue.inverseRelations.pageInfo.hasNextPage ? 1 : 0;
     for (const relation of issue.inverseRelations.nodes) {
       if (relation.type !== "blocks") continue;
       const { identifier, state: { type } } = relation.issue;
-      if (!identifier.startsWith(`${this.mapping.prefix}-`)) {
+      if (!identifier.startsWith(`${this.mapping().prefix}-`)) {
         blockersUnread++;
         continue;
       }
-      blockedBy.push({ ref: linearRef(this.mapping, identifier), closed: ["completed", "canceled", "duplicate"].includes(type) });
+      blockedBy.push({ ref: linearRef(this.mapping(), identifier), closed: ["completed", "canceled", "duplicate"].includes(type) });
     }
     return {
       ref,
@@ -102,19 +113,18 @@ export class LinearTracker implements Tracker {
   }
 
   /** The whole issue behind `ref`; TicketNotFoundError when it is missing, moved to another team or not in the mapped repository. */
-  private async detail(ref: TicketRef) {
-    if (ref.provider !== "linear" || linearRef(this.mapping, ticketShortId(ref)).key !== ref.key) throw new TicketNotFoundError(ref);
+  private async detail(ref: TicketRef): Promise<LinearIssueDetail> {
+    if (ref.provider !== "linear" || linearRef(this.mapping(), ticketShortId(ref)).key !== ref.key) throw new TicketNotFoundError(ref);
     const { issue } = await this.api(operations.detail, { id: ticketShortId(ref) });
     if (!issue || this.ref(issue).key !== ref.key) throw new TicketNotFoundError(ref);
     return issue;
   }
 
-  async readTicket(ref: TicketRef) {
+  async readTicket(ref: TicketRef): Promise<TicketWithParent> {
     const issue = await this.detail(ref);
     return {
       ticket: this.ticket(issue),
-      blockersAvailable: true,
-      ...(issue.parent ? { parent: linearRef(this.mapping, issue.parent.identifier) } : {}),
+      ...(issue.parent ? { parent: linearRef(this.mapping(), issue.parent.identifier) } : {}),
     };
   }
 
@@ -139,13 +149,11 @@ export class LinearTracker implements Tracker {
     };
   }
 
-  async readText(ref: TicketRef) {
+  async readText(ref: TicketRef): Promise<TicketText> {
     const issue = await this.detail(ref);
     const { title, closed, status, statusProblem } = this.ticket(issue);
     return { title, closed, body: issue.description ?? "", status: { status, ...(statusProblem ? { problem: statusProblem } : {}) } };
   }
-
-  private viewer: Promise<string> | undefined;
 
   /** The id of the key's user, asked for once. A failure is not kept, so the next use asks again. */
   owner(): Promise<string> {
@@ -159,7 +167,7 @@ export class LinearTracker implements Tracker {
   }
 
   /** Changes the issue and returns it as Linear then has it; throws unless Linear confirms it changed that issue. */
-  private async update(issue: LinearIssueDetail, input: IssueChange) {
+  private async update(issue: LinearIssueDetail, input: IssueChange): Promise<LinearIssueDetail> {
     const { issueUpdate } = await this.api(operations.updateIssue, { id: issue.id, input });
     if (issueUpdate.issue.id !== issue.id || ticketShortId(this.ref(issueUpdate.issue)) !== issue.identifier) {
       throw new Error("Linear update unconfirmed. Check Linear before retrying");
@@ -168,8 +176,8 @@ export class LinearTracker implements Tracker {
   }
 
   /** The id of the team label `name`, created when the team has none. */
-  private async label(name: string) {
-    const teamId = this.mapping.team;
+  private async label(name: string): Promise<string> {
+    const teamId = this.mapping().team;
     const { team } = await this.api(operations.labels, { id: teamId });
     const found = team.labels.nodes.find((label) => label.name === name);
     if (found) return found.id;
@@ -180,18 +188,18 @@ export class LinearTracker implements Tracker {
     return result.issueLabel.id;
   }
 
-  async markTrack(ref: TicketRef) {
+  async markTrack(ref: TicketRef): Promise<void> {
     const issue = await this.detail(ref);
     await this.update(issue, { addedLabelIds: [await this.label(marks.track)] });
   }
 
-  async unmarkTrack(ref: TicketRef) {
+  async unmarkTrack(ref: TicketRef): Promise<void> {
     const issue = await this.detail(ref);
     const label = issue.labels.nodes.find((label) => label.name === marks.track);
     if (label) await this.update(issue, { removedLabelIds: [label.id] });
   }
 
-  async setStatus(ref: TicketRef, status: TicketStatus, options: SetStatusOptions = {}) {
+  async setStatus(ref: TicketRef, status: TicketStatus, options: SetStatusOptions = {}): Promise<void> {
     const input: IssueChange = {};
     if (status === "held") input.addedLabelIds = [await this.label(marks.status("held"))];
     else input.stateId = await this.stateId(marks.status(status));
@@ -214,8 +222,8 @@ export class LinearTracker implements Tracker {
   }
 
   /** The id of the one workflow state with that name in the team. */
-  private async stateId(name: string) {
-    const data = await this.api(operations.states, { id: this.mapping.team });
+  private async stateId(name: string): Promise<string> {
+    const data = await this.api(operations.states, { id: this.mapping().team });
     const [match, ...others] = data.team.states.nodes.filter((state) => state.name === name);
     if (match === undefined || others.length > 0) {
       const count = match === undefined ? 0 : others.length + 1;
@@ -224,7 +232,7 @@ export class LinearTracker implements Tracker {
     return match.id;
   }
 
-  closeTicket(ref: TicketRef) {
+  closeTicket(ref: TicketRef): Promise<void> {
     return this.setStatus(ref, "done");
   }
 
@@ -232,12 +240,12 @@ export class LinearTracker implements Tracker {
    * The file that records a brief the owner reviewed here. Its name holds the
    * mapping, the owner and the issue's own id, so it counts for nothing else.
    */
-  private receipt(issue: LinearIssueDetail, viewer: string) {
-    const hash = createHash("sha256").update(JSON.stringify([this.mapping, viewer, issue.id])).digest("hex");
+  private receipt(issue: LinearIssueDetail, viewer: string): string {
+    const hash = createHash("sha256").update(JSON.stringify([this.mapping(), viewer, issue.id])).digest("hex");
     return join(this.setup.cacheDir, "linear-reviews", hash);
   }
 
-  async writeBody(ref: TicketRef, body: string) {
+  async writeBody(ref: TicketRef, body: string): Promise<void> {
     const viewer = await this.owner();
     const issue = await this.detail(ref);
     const updated = await this.update(issue, { description: body });
@@ -247,11 +255,11 @@ export class LinearTracker implements Tracker {
   }
 
   /** A digest of the brief and its document revision, so any later edit gives another one. */
-  private revision(issue: LinearIssueDetail) {
+  private revision(issue: LinearIssueDetail): string {
     return createHash("sha256").update(JSON.stringify([issue.description, issue.documentContent ?? issue.updatedAt])).digest("hex");
   }
 
-  async readBrief(ref: TicketRef) {
+  async readBrief(ref: TicketRef): Promise<TicketBrief> {
     const viewer = await this.owner();
     const issue = await this.detail(ref);
     const known = await readFile(this.receipt(issue, viewer), "utf8").then(
@@ -289,17 +297,17 @@ export class LinearTracker implements Tracker {
   }
 
   /** One request per ticket: an install has one Linear team, and its board is small. */
-  readBriefs(refs: readonly TicketRef[]) {
+  readBriefs(refs: readonly TicketRef[]): Promise<Array<PromiseSettledResult<TicketBrief>>> {
     return Promise.allSettled(refs.map((ref) => this.readBrief(ref)));
   }
 
-  async comment(ref: TicketRef, body: string) {
+  async comment(ref: TicketRef, body: string): Promise<{ id: number; url: string }> {
     const issueId = (await this.detail(ref)).id;
     const { commentCreate } = await this.api(operations.createComment, { input: { issueId, body } });
     return { id: commentId(commentCreate.comment.id), url: commentCreate.comment.url };
   }
 
-  async readResult(ref: TicketRef) {
+  async readResult(ref: TicketRef): Promise<ResultComment | undefined> {
     const viewer = await this.owner();
     const id = (await this.detail(ref)).id;
     const comments = await readPages(async (after) => (await this.api(operations.comments, { id, after })).issue.comments);
@@ -311,30 +319,30 @@ export class LinearTracker implements Tracker {
   }
 
   /** Refuses a repository other than the one the team is mapped to. */
-  private checkRepo(repo: { owner: string; repo: string }) {
+  private checkRepo(repo: { owner: string; repo: string }): void {
     const name = `${repo.owner}/${repo.repo}`;
-    if (name.toLowerCase() === this.mapping.repo) return;
-    throw new Error(`Linear tickets here belong to ${this.mapping.repo} (providers.linear.repo), not ${name}`);
+    if (name.toLowerCase() === this.mapping().repo) return;
+    throw new Error(`Linear tickets here belong to ${this.mapping().repo} (providers.linear.repo), not ${name}`);
   }
 
-  private async create(repo: { owner: string; repo: string }, title: string, description: string, parentId?: string) {
+  private async create(repo: { owner: string; repo: string }, title: string, description: string, parentId?: string): Promise<TicketRef> {
     this.checkRepo(repo);
     const stateId = await this.stateId(marks.status("new"));
-    const input = { teamId: this.mapping.team, stateId, title, description, ...(parentId === undefined ? {} : { parentId }) };
+    const input = { teamId: this.mapping().team, stateId, title, description, ...(parentId === undefined ? {} : { parentId }) };
     const { issueCreate } = await this.api(operations.createIssue, { input });
     return this.ref(issueCreate.issue);
   }
 
-  async createTicket(track: TicketRef, repo: { owner: string; repo: string }, title: string, body: string) {
+  async createTicket(track: TicketRef, repo: { owner: string; repo: string }, title: string, body: string): Promise<TicketRef> {
     return this.create(repo, title, body, (await this.detail(track)).id);
   }
 
-  async createUnlinked(repo: { owner: string; repo: string }, title: string, body: string) {
+  async createUnlinked(repo: { owner: string; repo: string }, title: string, body: string): Promise<{ ref: TicketRef; url: string }> {
     const ref = await this.create(repo, title, body);
     return { ref, url: ticketUrl(ref) };
   }
 
-  async linkTicket(track: TicketRef, ticket: TicketRef) {
+  async linkTicket(track: TicketRef, ticket: TicketRef): Promise<void> {
     const parentId = (await this.detail(track)).id;
     const child = await this.detail(ticket);
     if (child.parent && child.parent.identifier !== ticketShortId(track)) {
@@ -343,9 +351,9 @@ export class LinearTracker implements Tracker {
     if (!child.parent) await this.update(child, { parentId });
   }
 
-  async listOpenBy(repo: { owner: string; repo: string }, creator: string, since: string) {
+  async listOpenBy(repo: { owner: string; repo: string }, creator: string, since: string): Promise<ListedTicket[]> {
     this.checkRepo(repo);
-    const filter = { team: { id: { eq: this.mapping.team } }, creator: { id: { eq: creator } }, createdAt: { gte: since } };
+    const filter = { team: { id: { eq: this.mapping().team } }, creator: { id: { eq: creator } }, createdAt: { gte: since } };
     const issues = await readPages(async (after) => (await this.api(operations.issuesSince, { filter, after })).issues);
     return issues.filter((issue) => STATUS_OF_STATE.get(issue.state.name) !== "done").map((issue) => {
       const ref = this.ref(issue);

@@ -18,10 +18,15 @@ export class LinearHttpError extends Error {
   }
 }
 
+/** One page of a list of `type`. */
 export const pageOf = <T extends z.ZodType>(type: T) => z.object({
-  nodes: z.array(type), pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullable() }),
+  nodes: z.array(type),
+  pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullable() }),
 });
-interface Page<T> { readonly nodes: readonly T[]; readonly pageInfo: { readonly hasNextPage: boolean; readonly endCursor: string | null } }
+interface Page<T> {
+  readonly nodes: readonly T[];
+  readonly pageInfo: { readonly hasNextPage: boolean; readonly endCursor: string | null };
+}
 
 /** Every node of a paged list. */
 export async function readPages<T>(read: (after: string | null) => Promise<Page<T>>): Promise<T[]> {
@@ -52,12 +57,17 @@ function unreachable(error: unknown): Error {
   return new Error(name === "TimeoutError" ? "Linear did not answer in 20 seconds" : `Could not reach Linear${code}`);
 }
 
+/** Sends one operation and returns its data; throws unless the whole answer has the expected shape. */
 export async function linearQuery<T, V>(key: string, { query, schema }: LinearOperation<T, V>, variables: V, request = fetch): Promise<T> {
   const response = await request("https://api.linear.app/graphql", {
-    method: "POST", redirect: "error", signal: AbortSignal.timeout(20000),
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(20000),
     headers: { Authorization: key, "Content-Type": "application/json" },
     body: JSON.stringify({ query, variables }),
-  }).catch((error: unknown) => { throw unreachable(error); });
+  }).catch((error: unknown) => {
+    throw unreachable(error);
+  });
   const body: unknown = await response.json().catch(() => undefined);
   if (rateLimited(response.status, body)) {
     const seconds = Number(response.headers.get("retry-after") ?? "");

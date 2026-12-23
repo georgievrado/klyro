@@ -16,8 +16,9 @@ export async function checkLinear(setup: LinearSetup, request?: typeof fetch): P
   try {
     const answer = await linearQuery(key, team, { id: teamId }, request);
     const urlKey = answer.viewer.organization.urlKey;
-    if (urlKey === workspace && answer.team.id === teamId && answer.team.key === prefix)
+    if (urlKey === workspace && answer.team.id === teamId && answer.team.key === prefix) {
       return { status: "ok", detail: "Signed in to the configured Linear workspace and team with an owner-only key" };
+    }
     return { status: "fail", detail: `The key's workspace is ${urlKey} and the team's prefix ${answer.team.key}. Check workspace, team and prefix in providers.linear` };
   } catch (error) {
     if (error instanceof RateLimitedError) return { status: "warn", detail: `not checked: ${error.message}` };
