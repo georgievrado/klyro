@@ -10,10 +10,16 @@ export type CodeHosts = Readonly<Record<ProviderId, CodeHost>>;
 /** `linear` gives the mapping and key a Linear ticket's changes are found with, read when one is asked for. */
 export function createCodeHosts(client: GitHubClient, linear: LinearSetup = NO_SETUP): CodeHosts {
   // Loaded on the first Linear ticket, so an install without one reads nothing more.
-  const links = async () => {
+  const load = async () => {
     const { LinearAttachments } = await import("../linear/attachments.js");
     return new LinearAttachments(linear.mapping(), linear.key());
   };
+  let loaded: ReturnType<typeof load> | undefined;
+  // A failure is not kept, so the next ticket reads the settings again.
+  const links = () => (loaded ??= load().catch((error: unknown) => {
+    loaded = undefined;
+    throw error;
+  }));
   return {
     github: new GitHubCodeHost(client, {
       attached: async (ticket) => (await links()).attached(ticket),

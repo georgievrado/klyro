@@ -12,6 +12,7 @@ import { parseRepo } from "../github/refs.js";
 import type { TicketStatus } from "../tickets/status.js";
 import type { RemoveOptions, TrackEntry, TrackRegistry } from "./registry.js";
 import { InvalidRequest, Refusal } from "../refusal.js";
+import { marksFor } from "../tracker/marks.js";
 import { trackerFor, type Trackers } from "../tracker/registry.js";
 import type { SetStatusOptions, TicketBrief, TicketWithParent, Tracker } from "../tracker/tracker.js";
 
@@ -53,7 +54,7 @@ export class TrackService {
 
   /** Reads a track from GitHub, or its last good copy while rate limited. */
   async read(ref: TicketRef): Promise<TrackView> {
-    if (ref.provider === "linear") {
+    if (!marksFor(ref.provider).cachesTracks) {
       const track = await this.tracker(ref).readTrack(ref, () => this.deps.clock.now());
       const entry = await this.deps.registry.get(ref);
       return { track, fresh: true, ...(entry ? { entry } : {}) };

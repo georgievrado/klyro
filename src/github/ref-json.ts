@@ -47,6 +47,11 @@ function isGitHubRef(value: unknown): value is TicketRef | ChangeRef {
   return (ref.kind === "ticket" || ref.kind === "change") && ref.provider === "github" && typeof ref.key === "string";
 }
 
+/** One ticket's ref as JSON: GitHub's parts, or the key of a ticket another tracker holds. */
+export function ticketRefJson(ref: TicketRef): GitHubRefParts | string {
+  return ref.provider === "github" ? githubParts(ref) : ref.key;
+}
+
 /** A `JSON.stringify` replacer that prints each GitHub ref as its parts, as Klyro printed refs before. */
 export function refsAsJson(_key: string, value: unknown): unknown {
   return isGitHubRef(value) ? githubParts(value) : value;

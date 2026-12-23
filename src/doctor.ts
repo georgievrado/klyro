@@ -1,6 +1,6 @@
-import { linearSetup } from "./linear/config.js";
-import { LinearHttpError, linearQuery } from "./linear/client.js";
-import { RateLimitedError } from "./tracker/tracker.js";
+import { linearSetup, mappedRepo } from "./linear/config.js";
+import { checkLinear } from "./linear/doctor.js";
+import { marksFor } from "./tracker/marks.js";
 import { randomBytes } from "node:crypto";
 import { lstat, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -15,7 +15,6 @@ import { createCodeHosts } from "./codehost/registry.js";
 import { createReadCache } from "./tracker/registry.js";
 import type { SandboxSupport } from "./sessions/sandbox.js";
 import type { TrackJson } from "./github/ref-json.js";
-import { githubParts } from "./github/refs.js";
 import { looserGates, trackRegistry } from "./tracks/registry.js";
 import { trackKey } from "./tracks/service.js";
 import { z } from "zod";
@@ -472,7 +471,7 @@ async function checkGitHub(deps: DoctorDeps, config: KlyroConfig): Promise<Check
     // The configured Linear repo is independent of the registry, which has its own check.
     if (low) return { status: "warn", detail: signedIn };
     let repos = await trackRepos(deps).catch((): string[] => []);
-    const mapped = config.providers.tracker === "linear" ? config.providers.linear?.repo : undefined;
+    const mapped = mappedRepo(config.providers);
     if (mapped !== undefined) repos = [mapped, ...repos.filter((repo) => repo !== mapped)];
     const lines: string[] = [];
     for (const repo of repos.slice(0, TOKEN_REPOS_MAX)) {
@@ -511,26 +510,7 @@ async function tokenLine(deps: DoctorDeps, host: GitHubCodeHost, repo: string): 
 /** Each provider's own reachable and signed-in check, one per `TrackerId`, so a new provider cannot compile without one. */
 const PROVIDER_CHECKS: Readonly<Record<TrackerId, (deps: DoctorDeps, config: KlyroConfig) => Promise<CheckResult>>> = {
   github: checkGitHub,
-  linear: (deps, config) => guard("linear", async () => {
-    // A setting or key Klyro cannot use throws what to fix, and guard reports it.
-    const setup = linearSetup(deps.paths, config.providers);
-    const { workspace, team: teamId, prefix } = setup.mapping();
-    const key = setup.key();
-    try {
-      const { viewer, team } = await linearQuery(key, LINEAR_TEAM, { id: teamId }, deps.linearFetch);
-      if (viewer.organization.urlKey === workspace && team.id === teamId && team.key === prefix)
-        return { status: "ok", detail: "Signed in to the configured Linear workspace and team with an owner-only key" };
-      return { status: "fail", detail: `The key's workspace is ${viewer.organization.urlKey} and the team's prefix ${team.key}. Check workspace, team and prefix in providers.linear` };
-    } catch (error) {
-      if (error instanceof RateLimitedError) return { status: "warn", detail: `not checked: ${error.message}` };
-      if (error instanceof LinearHttpError && (error.status === 401 || error.status === 403)) return { status: "fail", detail: error.message };
-      return { status: "fail", detail: `Could not read the Linear team: ${(error as Error).message}. Check the connection and the team UUID in providers.linear` };
-    }
-  }),
-};
-const LINEAR_TEAM = {
-  query: "query KlyroLinearDoctor($id:String!) { viewer { organization { urlKey } } team(id:$id) { id key } }",
-  schema: z.object({ viewer: z.object({ organization: z.object({ urlKey: z.string() }) }), team: z.object({ id: z.string(), key: z.string() }) }),
+  linear: (deps, config) => guard("linear", () => checkLinear(linearSetup(deps.paths, config.providers), deps.linearFetch)),
 };
 
 /** Names the tracker, the default code host and the providers in use; the defaults when the config cannot be read. */
@@ -1151,9 +1131,8 @@ async function trackRepos(deps: DoctorDeps): Promise<string[]> {
   const repos = new Set<string>();
   const add = (owner: string, repo: string) => repos.add(`${owner}/${repo}`.toLowerCase());
   for (const entry of entries) {
-    if (entry.ref.provider === "linear") { repos.add(ticketRepoKey(entry.ref)); continue; }
-    const entryRef = githubParts(entry.ref);
-    add(entryRef.owner, entryRef.repo);
+    repos.add(ticketRepoKey(entry.ref));
+    if (!marksFor(entry.ref.provider).cachesTracks) continue;
     const track = await cache.peek<TrackJson>(trackKey(entry.ref)).catch(() => undefined);
     for (const ticket of track?.tickets ?? []) add(ticket.ref.owner, ticket.ref.repo);
   }

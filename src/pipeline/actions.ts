@@ -13,7 +13,7 @@ import { RoleError } from "../role-error.js";
 import { safeText } from "../text.js";
 import { restoreJson, restoreLines } from "../sessions/restore.js";
 import { formatChangeRef, formatTicketRef, sameTicket, type TicketRef } from "../refs.js";
-import { githubParts } from "../github/refs.js";
+import { ticketRefJson } from "../github/ref-json.js";
 
 // The runner and clerk runs, and the merge approval, that `klyro runner`,
 // `klyro clerk`, `klyro ticket approve-merge` and the web page's buttons share.
@@ -38,8 +38,7 @@ export async function runnerOnce(deps: ContextDeps, options: { peek: boolean }):
     const held = peek.held.map((h) => ({ track: formatTicketRef(h.track), ticket: formatTicketRef(h.ticket), other: formatTicketRef(h.other), files: h.files }));
     // Kept on purpose: runner --peek --json prints unreviewed refs as { owner, repo, number }, as on main,
     // until #195. test/fixtures/state-194/golden/runner-peek.txt pins that shape.
-    const reportRef = (ref: TicketRef) => ref.provider === "linear" ? formatTicketRef(ref) : githubParts(ref);
-    const unreviewed = peek.unreviewed.map((u) => ({ ...u, track: reportRef(u.track), ticket: reportRef(u.ticket) }));
+    const unreviewed = peek.unreviewed.map((u) => ({ ...u, track: ticketRefJson(u.track), ticket: ticketRefJson(u.ticket) }));
     return { lines, json: { ...peek, unreviewed, candidates, held }, failed: false };
   }
   const restored = await restoreFirst(deps);

@@ -36,6 +36,11 @@ const notSetUp = (): never => {
 /** For a registry made without a LinearSetup: the first Linear ticket says so. */
 export const NO_SETUP: LinearSetup = { mapping: notSetUp, key: notSetUp, cacheDir: "" };
 
+/** The repo Linear tickets are worked on in, when Linear is the tracker. */
+export function mappedRepo({ tracker, linear }: KlyroConfig["providers"]): string | undefined {
+  return tracker === "linear" ? linear?.repo : undefined;
+}
+
 /** `providers` is what loadConfig read, or the error it gave. */
 export function linearSetup(paths: Pick<KlyroPaths, "configDir" | "configFile" | "cacheDir">, providers: KlyroConfig["providers"] | Error): LinearSetup {
   return {

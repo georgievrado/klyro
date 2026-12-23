@@ -820,7 +820,7 @@ const CONFIG_HELP: SettingsHelp = {
     risk: "high",
     confirm: { text: "Changing the team mapping changes which issues Klyro can manage. Change it?" },
     takesEffect: "now",
-    source: "src/doctor.ts",
+    source: "src/linear/config.ts",
     related: ["providers.tracker"],
   },
   "providers.codeHost": {

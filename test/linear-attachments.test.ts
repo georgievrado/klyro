@@ -256,3 +256,14 @@ it("refuses shared or symlinked API keys", async () => {
   await symlink(key, join(other, "linear.key"));
   expect(() => linearKey(other)).toThrow("must be a regular file");
 });
+
+it("reads the Linear settings once for all tickets, and again after a failure", async () => {
+  let asked = 0;
+  const setup = { mapping: () => mapping, key: () => { if (++asked === 1) throw new Error("no key yet"); return FAKE_KEY; }, cacheDir: "" };
+  const { github } = createCodeHosts({ graphql: async () => ({ viewer: { login: "o" }, rateLimit: {} }) } as unknown as GitHubClient, setup);
+  const elsewhere = linearRef({ ...mapping, repo: "owner/other" }, "APP-42");
+  await expect(github.changesClosing(elsewhere)).rejects.toThrow("no key yet");
+  await expect(github.changesClosing(elsewhere)).rejects.toThrow("is not a ticket of the team and repo");
+  await expect(github.changesClosing(elsewhere)).rejects.toThrow("is not a ticket of the team and repo");
+  expect(asked).toBe(2);
+});

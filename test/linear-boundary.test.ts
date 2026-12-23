@@ -22,3 +22,9 @@ it("keeps Linear's rules out of the GitHub modules: src/github imports nothing f
   expect(await filesWith("github", LINEAR)).toEqual([]);
   expect(await filesWith("codehost", LINEAR)).toEqual(["registry.ts"]);
 });
+
+it("names Linear only where a provider is chosen or its settings are described", async () => {
+  const named = (await filesWith("", /"linear"|LINEAR_API_KEY/)).filter((file) => !file.startsWith(join("linear", "")));
+  // The provider list and codecs, the settings' own check and help, doctor's row, and the environment a session never gets.
+  expect(named.sort()).toEqual(["config.ts", "doctor.ts", "refs.ts", join("sessions", "tmux.ts"), join("web", "shared-settings-help.ts")]);
+});
