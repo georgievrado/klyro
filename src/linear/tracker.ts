@@ -173,8 +173,17 @@ export class LinearTracker implements Tracker {
     return { title, closed, body: d.description ?? "", status: { status, ...(statusProblem ? { problem: statusProblem } : {}) } };
   }
 
-  async owner() {
-    return (await this.api(queries.viewer, {})).viewer.id;
+  private viewer: Promise<string> | undefined;
+
+  /** The id of the key's user, asked for once. A failure is not kept, so the next use asks again. */
+  owner(): Promise<string> {
+    return (this.viewer ??= this.api(queries.viewer, {}).then(
+      ({ viewer }) => viewer.id,
+      (error: unknown) => {
+        this.viewer = undefined;
+        throw error;
+      },
+    ));
   }
 
   private async update(d: Detail, input: Record<string, unknown>) {

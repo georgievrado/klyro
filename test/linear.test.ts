@@ -148,3 +148,13 @@ it("says what to fix when a ticket's status cannot be read or a ticket does not 
   await expect(tracker.linkTicket(seed("Zed/App#101"), ref)).rejects.toThrow("APP-100 already has the parent APP-7");
   await expect(tracker.createUnlinked({ owner: "zed", repo: "other" }, "t", "b")).rejects.toThrow("belong to zed/app");
 });
+
+it("asks Linear once who owns the key, and again after a failed read", async () => {
+  let asked = 0;
+  const request: typeof fetch = async () => (++asked === 1 ? new Response("", { status: 500 }) : Response.json({ data: { viewer: { id: owner } } }));
+  const tracker = new LinearTracker({ mapping: () => mapping, key: () => "test-key", cacheDir: "" }, request);
+  await expect(tracker.owner()).rejects.toThrow("Linear HTTP 500");
+  expect(await Promise.all([tracker.owner(), tracker.owner()])).toEqual([owner, owner]);
+  expect(await tracker.owner()).toBe(owner);
+  expect(asked).toBe(2);
+});

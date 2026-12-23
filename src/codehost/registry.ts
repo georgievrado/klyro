@@ -1,6 +1,6 @@
 import type { GitHubClient } from "../github/codehost.js";
 import { GitHubCodeHost } from "../github/codehost.js";
-import type { ChangeRef, ProviderId, TicketRef } from "../refs.js";
+import type { ChangeRef, ProviderId, TicketRef, TrackerId } from "../refs.js";
 import { type LinearSetup, NO_SETUP } from "../linear/config.js";
 import type { CodeHost } from "./codehost.js";
 
@@ -22,7 +22,10 @@ export function createCodeHosts(client: GitHubClient, linear: LinearSetup = NO_S
   };
 }
 
+/** The code host that holds each tracker's changes. A new tracker does not compile without its own; a Linear team's repo is always on GitHub (`mappingSchema`). */
+const CODE_HOST_OF: Readonly<Record<TrackerId, ProviderId>> = { github: "github", linear: "github" };
+
 /** The code host a ticket's or change's ref belongs to. */
 export function codeHostFor(hosts: CodeHosts, ref: TicketRef | ChangeRef): CodeHost {
-  return hosts[ref.provider === "linear" ? "github" : ref.provider];
+  return hosts[CODE_HOST_OF[ref.provider]];
 }
