@@ -7,18 +7,21 @@
 import { CLAUDE_CODE_CAPABILITIES, CLAUDE_CODE_CATALOG } from "./claude-code/index.js";
 import { CODEX_CAPABILITIES, CODEX_CATALOG } from "./codex/index.js";
 import type { RoleChoices } from "./choices.js";
+import { LOCAL_PI_CAPABILITIES, LOCAL_PI_CATALOG } from "./local-pi/index.js";
 import { DEFAULT_RUNTIME_ID, type RuntimeCapability, type RuntimeCatalog, type RuntimeKind } from "./types.js";
 
 /** Each runtime kind's models and effort levels. */
 export const RUNTIME_CATALOGS: Readonly<Record<RuntimeKind, RuntimeCatalog>> = {
   "claude-code": CLAUDE_CODE_CATALOG,
   codex: CODEX_CATALOG,
+  "local-pi": LOCAL_PI_CATALOG,
 };
 
 /** Each runtime kind's capabilities, the same set its runtime declares. */
 export const RUNTIME_CAPABILITY_SETS: Readonly<Record<RuntimeKind, ReadonlySet<RuntimeCapability>>> = {
   "claude-code": CLAUDE_CODE_CAPABILITIES,
   codex: CODEX_CAPABILITIES,
+  "local-pi": LOCAL_PI_CAPABILITIES,
 };
 
 /** What a catalog check needs to know of the runtime under an id. */
@@ -231,6 +234,15 @@ export function effectiveCapabilitySettings(
 ): { autoCompactPercent: number | null; remoteControl: string } {
   const { capabilities } = runtimeOf(sessionRoleRuntime(config, role));
   return capabilitySettings(config.sessions[role], capabilities);
+}
+
+/**
+ * Whether a session role may run on a runtime with these traits. Every role
+ * needs the guard (src/runtimes/capabilities.ts), so one without
+ * `pre-tool-hook` answers one-shot asks only.
+ */
+export function runsSessions({ capabilities }: Pick<RuntimeTraits, "capabilities">): boolean {
+  return capabilities.has("pre-tool-hook");
 }
 
 /** What the pages may offer a session role, from its runtime. */

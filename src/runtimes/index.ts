@@ -2,6 +2,7 @@ import { type KlyroConfig, type RuntimeEntry, runtimeEntries } from "../config.j
 import { CLAUDE_CODE_INHERITED_ENV_PREFIXES, type ClaudeCodeRuntime, claudeCodeRuntime } from "./claude-code/index.js";
 import { CODEX_INHERITED_ENV_PREFIXES, type CodexRuntime, codexRuntime } from "./codex/index.js";
 import { inboxBlindPickRuntime, sessionRoleRuntime } from "./catalog.js";
+import { type LocalPiDeps, type LocalPiRuntime, localPiRuntime } from "./local-pi/index.js";
 import type { Env } from "../paths.js";
 import type { AgentRuntime, RuntimeKind, RuntimeScreen, ScreenReader, TranscriptSource } from "./types.js";
 export { requirementText, type RuntimeVerdict, runtimeVerdict, versionText } from "./verdict.js";
@@ -35,20 +36,25 @@ export type { HookAdapter, HookEvent, HookReply, NotificationNeed, ToolCall } fr
 export type { DenyRule, RuntimeSecurity, SandboxPolicy, SecurityPolicy } from "./types.js";
 
 /** A runtime of any kind Klyro has. Each kind's own fields stay on its type. */
-export type KnownRuntime = ClaudeCodeRuntime | CodexRuntime;
+export type KnownRuntime = ClaudeCodeRuntime | CodexRuntime | LocalPiRuntime;
+
+/** What a caller may pass every constructor; a kind takes what it needs. */
+export type RuntimeDeps = LocalPiDeps;
 
 /** Each runtime kind's constructor, keyed by kind, as `CODECS` keys ref codecs by provider (src/refs.ts). */
 export const RUNTIMES: {
-  readonly [K in RuntimeKind]: (id: string, settings: Omit<Extract<RuntimeEntry, { kind: K }>, "kind">) => Extract<KnownRuntime, { kind: K }>;
+  readonly [K in RuntimeKind]: (id: string, settings: Omit<Extract<RuntimeEntry, { kind: K }>, "kind">, deps?: RuntimeDeps) => Extract<KnownRuntime, { kind: K }>;
 } = {
   "claude-code": claudeCodeRuntime,
   codex: codexRuntime,
+  "local-pi": localPiRuntime,
 };
 
 /** Each runtime kind's variable-name prefixes a session must not inherit, keyed as `RUNTIMES` is. */
 const INHERITED_ENV_BY_KIND: Readonly<Record<RuntimeKind, readonly string[]>> = {
   "claude-code": CLAUDE_CODE_INHERITED_ENV_PREFIXES,
   codex: CODEX_INHERITED_ENV_PREFIXES,
+  "local-pi": [],
 };
 
 /** The prefixes no session inherits: the union over every kind Klyro has, whatever the config names. */
@@ -60,14 +66,16 @@ export const INHERITED_ENV_PREFIXES: readonly string[] = [
  * The runtime configured under `id`. A config that loaded names only ids
  * that resolve (src/config.ts), so this throws only for an id it never named.
  */
-export function resolveRuntime(config: KlyroConfig, id: string): KnownRuntime {
+export function resolveRuntime(config: KlyroConfig, id: string, deps: RuntimeDeps = {}): KnownRuntime {
   const entry = runtimeEntries(config)[id];
   if (entry === undefined) throw new Error(`unknown runtime "${id}"`);
   switch (entry.kind) {
     case "claude-code":
-      return RUNTIMES[entry.kind](id, entry);
+      return RUNTIMES[entry.kind](id, entry, deps);
     case "codex":
-      return RUNTIMES[entry.kind](id, entry);
+      return RUNTIMES[entry.kind](id, entry, deps);
+    case "local-pi":
+      return RUNTIMES[entry.kind](id, entry, deps);
   }
 }
 

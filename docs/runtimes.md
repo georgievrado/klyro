@@ -1,6 +1,6 @@
 # Adding an AI runtime
 
-Klyro runs every session, helper agent and one-shot model call through one interface, and adding a runtime means implementing it, registering its kind and passing the contract suite. [Claude Code](runtimes/claude-code.md) is the default. [Codex CLI](runtimes/codex.md) is a first version that answers only the blind pick. [SPEC.md "AI runtime"](../SPEC.md#ai-runtime) is the reference for what each operation does; trackers and code hosts have [a guide of their own](providers.md).
+Klyro runs every session, helper agent and one-shot model call through one interface, and adding a runtime means implementing it, registering its kind and passing the contract suite. [Claude Code](runtimes/claude-code.md) is the only implementation that runs sessions today; [Codex CLI](runtimes/codex.md) answers only the blind pick, and [Local Pi](runtimes/local-pi.md) answers one-shot asks only. [SPEC.md "AI runtime"](../SPEC.md#ai-runtime) is the reference for what each operation does; trackers and code hosts have [a guide of their own](providers.md).
 
 ## The interface
 
@@ -45,7 +45,9 @@ SPEC.md's hard requirements are that a runtime can probe, launch a session, run 
 
 Beyond those, a kind declares only the capabilities it has. It still implements every member that is not optional, and it passes the whole contract suite: a case about a capability the kind does not declare checks nothing, or checks that the member is absent.
 
-A kind without `pre-tool-hook` can be bound to the decision inbox's blind pick, which is a one-shot ask, but to no session role. That is a sound first version. `src/runtimes/codex/` is one: it declares no capability, and its session members throw.
+A kind without `pre-tool-hook` can be bound to the decision inbox's blind pick, which is a one-shot ask, but to no session role. That is a sound first version. `src/runtimes/codex/` is one: it declares no capability, and its session members throw. The Settings page offers such a runtime for the blind pick only (`runsSessions` in `src/runtimes/catalog.ts`).
+
+`src/runtimes/local-pi/` goes one step further: it can never run a session, so its session members throw, and `src/config.ts` refuses it as the default runtime and for a session role. It has no sign-in, so its `signInArgs` is null and its probe's `signedIn` stays null, which doctor and the setup wizard then take as ready. Its probe's `problem` says why it cannot answer now. It runs only the cases in `ONE_SHOT_CASES` of the contract suite.
 
 ## Register it
 
@@ -68,7 +70,7 @@ No compile error catches a missing entry in `CREDENTIAL_SEGMENT`. Check it yours
 
 Every file under `src/runtimes/` is already on the `KLYRO_EXTRAS` list in `src/pipeline/sensitive-paths.ts`, so the clerk asks the owner before it merges a new runtime.
 
-`runtimeEntry` lists every kind's settings, and a refinement beside it refuses the ones a kind does not have. `RuntimeEntry` and `RUNTIMES` give each kind its own settings type.
+Each constructor in `RUNTIMES` takes its own kind's settings, as `RuntimeEntry` types them. The entry in the config file holds every kind's settings as optional keys, so `parseConfig` refuses a key another kind owns.
 
 ## Not behind the interface yet
 
@@ -104,6 +106,7 @@ Copy one of the existing runs:
 - `test/runtime-contract.test.ts`: Claude Code. It also shows that broken runtimes fail.
 - `test/fake-runtime.test.ts`: a made-up runtime with its own formats, in `test/fake-runtime.ts`, also run with only its guard and deny rules.
 - `test/codex-contract.test.ts`: Codex, a kind that answers one-shot asks only. It runs `ONE_SHOT_CASES` and the `ask` case.
+- `test/local-pi-contract.test.ts`: Local Pi, a runtime for one-shot asks only.
 
 Keep recorded screens in a folder of the kind's own beside `test/fixtures/claude-code/`, with the CLI's version in the file name. A fixture holds no real account name, email, token or home folder: replace them before you commit.
 

@@ -14,7 +14,7 @@ import type { SandboxSupport } from "../sessions/os-sandbox.js";
 import type { RemoteControl } from "../web/shared.js";
 
 /** The runtime kinds Klyro has, as a `runtimes.<id>.kind` names them. */
-export const RUNTIME_KINDS = ["claude-code", "codex"] as const;
+export const RUNTIME_KINDS = ["claude-code", "codex", "local-pi"] as const;
 export type RuntimeKind = (typeof RUNTIME_KINDS)[number];
 
 /** The id that always resolves, with or without a `runtimes` entry of its own, and the default runtime. */
@@ -424,10 +424,14 @@ export interface RuntimeProbe {
   readonly version: string | null;
   /** The version Klyro needs, such as `2.1.314 or newer`; null when it needs none. */
   readonly requirement: string | null;
-  /** Null when the version cannot be read. */
+  /** Null when the version cannot be read; true for a runtime that needs none. */
   readonly versionOk: boolean | null;
-  /** Null when the CLI cannot say. */
+  /** Null when the CLI cannot say, and for a runtime with no sign-in (`signInArgs` null). */
   readonly signedIn: boolean | null;
+  /** Why an installed runtime cannot answer now, such as a local model server that is not running; Klyro's own words. */
+  readonly problem?: string;
+  /** What the owner may want to know of one that can; Klyro's own words. */
+  readonly note?: string;
 }
 
 /** What `klyro doctor` shows for a runtime's one-shot isolation: `warn` when it holds but the setup leaves something open. */
@@ -440,8 +444,8 @@ export interface AskIsolation {
 export interface RuntimeReadiness {
   /** Where to get it, for a runtime that is not installed. */
   readonly installHint: string;
-  /** What follows `command` to sign in, run on the owner's terminal. */
-  readonly signInArgs: readonly string[];
+  /** What follows `command` to sign in, run on the owner's terminal; null for a runtime with no sign-in. */
+  readonly signInArgs: readonly string[] | null;
   /** Reads whether the CLI is installed, new enough and signed in. Never throws on what the CLI prints. */
   probe(run: ProbeRun): Promise<RuntimeProbe>;
   /**

@@ -9,6 +9,7 @@ import { PROVIDER_IDS, type ProviderId } from "./refs.js";
 import { catalogProblem, configRuntimeOf, ROLE_CAPABILITY_DEFAULTS } from "./runtimes/catalog.js";
 import { CLAUDE_CODE_CATALOG, CLAUDE_CODE_DEFAULTS, type ClaudeCodeSettings, PERMISSION_MODES } from "./runtimes/claude-code/index.js";
 import { CODEX_DEFAULT_COMMAND, type CodexSettings } from "./runtimes/codex/index.js";
+import { LOCAL_PI_SETTINGS, type LocalPiSettings } from "./runtimes/local-pi/index.js";
 import { DEFAULT_RUNTIME_ID, RUNTIME_KINDS } from "./runtimes/types.js";
 import { REMOTE_CONTROL, type RemoteControl, RUNNER_TICK_MINUTES } from "./web/shared.js";
 import { GITHUB_ACTIONS_APP_ID, GITHUB_ACTIONS_APP_REFUSED } from "./web/shared-settings-help.js";
@@ -79,6 +80,8 @@ const runtimeEntry = z.strictObject({
   permissionMode: z.enum(PERMISSION_MODES).nullable().optional(),
   /** Load Klyro's Claude Code plugin (rules, playbooks, guards) into every session. */
   plugin: z.boolean().optional(),
+  /** A `local-pi` runtime's server and model, its only setting; no other kind takes it. */
+  local: LOCAL_PI_SETTINGS.optional(),
 });
 
 /** A provider id: only one Klyro has passes, so an unknown id never reaches a provider lookup. */
@@ -95,7 +98,8 @@ export const configSchema = z.strictObject({
     })
     .superRefine((entries, ctx) => {
       for (const [id, entry] of Object.entries(entries)) {
-        if (entry.kind === "claude-code") continue;
+        // parseConfig checks a local-pi entry (`localPiProblem`).
+        if (entry.kind !== "codex") continue;
         if (id === DEFAULT_RUNTIME_ID) ctx.addIssue({ code: "custom", path: [id, "kind"], message: `the id ${id} is Claude Code's; give a ${entry.kind} runtime another id` });
         for (const key of ["permissionMode", "plugin"] as const) {
           if (entry[key] !== undefined) ctx.addIssue({ code: "custom", path: [id, key], message: `a ${entry.kind} runtime has no ${key} setting; remove it` });
@@ -516,9 +520,32 @@ export function parseConfig(raw: unknown, file = "config"): KlyroConfig {
   const result = configSchema.safeParse(raw);
   if (!result.success) throw new ConfigError(file, `\n${z.prettifyError(result.error)}`);
   const config = result.data;
-  const problem = legacyConflict(config) ?? unknownRuntime(config) ?? catalogProblem({ ...config, runtimeOf: configRuntimeOf(config) });
+  const problem = localPiProblem(config) ?? legacyConflict(config) ?? unknownRuntime(config) ?? catalogProblem({ ...config, runtimeOf: configRuntimeOf(config) });
   if (problem !== undefined) throw new ConfigError(file, problem);
   return config;
+}
+
+/** Why a `local-pi` entry is wrong, or is named where only a session runtime may be, or undefined. */
+function localPiProblem(config: KlyroConfig): string | undefined {
+  const { manager, worker, triage } = config.sessions;
+  for (const [id, entry] of Object.entries(config.runtimes)) {
+    if (entry.kind !== "local-pi") {
+      if (entry.local !== undefined) return `runtimes.${id}.local: only a local-pi runtime takes it`;
+      continue;
+    }
+    if (id === DEFAULT_RUNTIME_ID) return `runtimes.${id}: this id is Claude Code's; give the local-pi runtime another`;
+    if (entry.local === undefined) return `runtimes.${id}.local: a local-pi runtime needs its server and model`;
+    const other = (["command", "permissionMode", "plugin"] as const).find((setting) => entry[setting] !== undefined);
+    if (other !== undefined) return `runtimes.${id}.${other}: a local-pi runtime takes only local`;
+    if (config.defaultRuntime === id) return `defaultRuntime: ${id} answers one-shot prompts only, so it cannot run sessions`;
+    const role = Object.entries({ manager, worker, triage }).find(([, values]) => values.runtime === id)?.[0];
+    if (role !== undefined) return `sessions.${role}.runtime: ${id} answers one-shot prompts only, so it cannot run sessions`;
+    const { blindPickRuntime, blindPickModel } = config.inbox;
+    if (blindPickRuntime === id && blindPickModel !== null && blindPickModel !== entry.local.model) {
+      return `inbox.blindPickModel: it must match ${id}'s model, ${entry.local.model}, or be null`;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -593,7 +620,10 @@ function firstSet<T>(...values: [...(T | undefined)[], T]): T {
 }
 
 /** A configured runtime's kind and its settings, resolved. */
-export type RuntimeEntry = ({ readonly kind: "claude-code" } & ClaudeCodeSettings) | ({ readonly kind: "codex" } & CodexSettings);
+export type RuntimeEntry =
+  | ({ readonly kind: "claude-code" } & ClaudeCodeSettings)
+  | ({ readonly kind: "codex" } & CodexSettings)
+  | { readonly kind: "local-pi"; readonly local: LocalPiSettings };
 
 /**
  * Every configured runtime by id, its settings resolved: the `runtimes`
@@ -609,6 +639,11 @@ export function runtimeEntries(config: KlyroConfig): Readonly<Record<string, Run
   for (const [id, entry] of Object.entries(configured)) {
     if (entry.kind === "codex") {
       entries[id] = { kind: entry.kind, command: entry.command ?? CODEX_DEFAULT_COMMAND };
+      continue;
+    }
+    if (entry.kind === "local-pi") {
+      // parseConfig refuses an entry without its settings.
+      if (entry.local !== undefined) entries[id] = { kind: "local-pi", local: entry.local };
       continue;
     }
     const legacy = id === DEFAULT_RUNTIME_ID ? config.sessions : none;
