@@ -1,12 +1,12 @@
 # Klyro specification
 
-Klyro is the autonomous engineering orchestration layer. It coordinates AI coding agents, engineering workflows and development infrastructure to take work from an engineering objective to a verified, merged change. The AI, the tracker and the code host are pluggable providers. Today it runs Claude Code sessions and takes GitHub issues from a brief to a merged pull request. Scripts handle the routine steps. Only the decisions that need you reach you, and they wait in one local decision inbox.
+Klyro is the autonomous engineering orchestration layer. It coordinates AI coding agents, engineering workflows and development infrastructure to take work from an engineering objective to a verified, merged change. The AI, the tracker and the code host are pluggable providers. Today it runs Claude Code sessions and takes GitHub or Linear issues from a brief to a merged pull request. Scripts handle the routine steps. Only the decisions that need you reach you, and they wait in one local decision inbox.
 
 This document records what v1 is and why. It is the source of truth for scope. A change that goes beyond it updates this file first.
 
 ## Goals
 
-- One person and their repos. Klyro works through three providers (see "Providers"): a tracker, where tracks and tickets live, a code host, where branches, changes, checks and reviews live, and an AI runtime, which runs every session, helper agent and one-shot model call. GitHub Issues is the only tracker implementation, GitHub the only code host implementation and Claude Code the default AI runtime implementation.
+- One person and their repos. Klyro works through three providers (see "Providers"): a tracker, where tracks and tickets live, a code host, where branches, changes, checks and reviews live, and an AI runtime, which runs every session, helper agent and one-shot model call. GitHub Issues is the default tracker, Linear a supported, optional one, GitHub the only code host implementation and Claude Code the default AI runtime implementation.
 - Written in TypeScript only. No Python, anywhere.
 - Runs on macOS or on a Linux box, through one platform adapter (see "Platform layer").
 - Cheap to leave running: shell-level waiting and checking, not model calls.
@@ -14,7 +14,7 @@ This document records what v1 is and why. It is the source of truth for scope. A
 ## Non-goals for v1
 
 - Deploys, release sessions, QA sessions, staging review, production checks. A ticket is done when its PR merges.
-- A tracker or code host other than GitHub. The provider interfaces are in scope; implementations other than GitHub Issues and GitHub are not.
+- Trackers other than GitHub Issues and Linear, and code hosts other than GitHub. Linear is supported and optional: one mapped team and one repository, off until configured.
 - Sessions and helper agents on an AI runtime other than Claude Code. They are planned in klyro-sh/klyro#272 but not supported in v1; the AI runtime interface is in scope, and so are Codex CLI for the decision inbox's blind pick and one-shot prompts to a local model (see "AI runtime", Codex CLI and Local Pi).
 - GitHub Projects v2. Status lives in labels.
 - Several Claude organizations, session sync between organizations.
@@ -38,21 +38,35 @@ This document records what v1 is and why. It is the source of truth for scope. A
 
 ## Providers
 
-Klyro reaches the outside world through three providers. The rest of this document describes what Klyro does in their terms; "GitHub model" describes the only implementation of the tracker and the code host, and "AI runtime" describes Claude Code, the default AI runtime implementation.
+Klyro reaches the outside world through three providers. The rest of this document describes what Klyro does in their terms; "GitHub model" describes the default tracker and code host, and "AI runtime" describes Claude Code, the default AI runtime implementation.
 
-- **Tracker:** where tracks and tickets live. GitHub Issues is the only implementation.
+- **Tracker:** where tracks and tickets live. GitHub Issues is the default. Linear uses explicit workspace and repository keys, live reads, team workflow states, and a document revision receipt for brief review. GitHub supplies the head, checks, review and merge state. "Linear pull requests" below says which PR closes a Linear ticket.
 - **Code host:** where branches, changes, checks, reviews and branch protection live. GitHub is the only implementation.
 - **AI runtime** ("runtime" for short): what runs every manager, worker and triage session, every helper agent and every one-shot model call. Claude Code is the default implementation; Codex CLI can answer the decision inbox's blind pick, and Local Pi one-shot prompts on a local model. "Agent" stays the word for the manager and worker roles, and "helper agent" for `plugin/agents/*.md`.
 
-**Where each is chosen.** The tracker is chosen per track: a track lives in exactly one tracker, and all its tickets live there too. The code host is chosen per repo: each repo Klyro works in has exactly one code host. Config names them. `providers.tracker` is the tracker of every track (default `github`). `providers.codeHost` is the code host of every repo (default `github`). `providers.repoCodeHosts` maps a repo, as lowercase owner/repo, to its own code host, so one track may hold repos on different code hosts. An id Klyro has no provider for is refused when the config loads. `klyro doctor` and the Health page show a `providers` check that names each provider in use. Each provider's own check (today `github`) says whether it is reachable and signed in. Unless the API points are low, the `github` check also reads up to 10 track repos with `GET /repos/{owner}/{repo}` and warns, naming the repo, when a classic token (one GitHub answers with an `X-OAuth-Scopes` header) lacks the `repo` scope (`public_repo` is enough for a public repo), when the token cannot push to the repo, or when the read is refused or rate limited; it never prints the token, the header or GitHub's error text. The AI runtime is chosen per role, with an install-wide default for every role that names none (see "AI runtime", Binding).
+**Where each is chosen.** The tracker is chosen per track: a track lives in exactly one tracker, and all its tickets live there too. The code host is chosen per repo: each repo Klyro works in has exactly one code host. Config names them. `providers.tracker` set to `linear` turns on Linear tracks, whose refs start with `linear:`; GitHub tracks work either way (default `github`). `providers.codeHost` is the code host of every repo (default `github`). `providers.repoCodeHosts` maps a repo, as lowercase owner/repo, to its own code host, so one track may hold repos on different code hosts. An id Klyro has no provider for is refused when the config loads. `klyro doctor` and the Health page show a `providers` check that names each provider in use. Each provider's own check says whether it is reachable and signed in. Unless the API points are low, the `github` check also reads up to 10 track repos with `GET /repos/{owner}/{repo}` and warns, naming the repo, when a classic token (one GitHub answers with an `X-OAuth-Scopes` header) lacks the `repo` scope (`public_repo` is enough for a public repo), when the token cannot push to the repo, or when the read is refused or rate limited; it never prints the token, the header or GitHub's error text. The AI runtime is chosen per role, with an install-wide default for every role that names none (see "AI runtime", Binding).
+
+When GitHub API points permit, doctor checks the configured Linear repository before enrollment, even if the track registry is unreadable.
 
 **Where implementations live.** Every provider implementation, tracker, code host and AI runtime alike, lives in this repo and ships in the one `klyro` package (see "Engineering rules"). Loading a provider from a separate npm package is not supported in v1.
 
 **Mixed providers.** Any pairing of a tracker and a code host is allowed, such as GitHub Issues with GitHub, or a future Jira tracker with a GitHub code host. Every ticket resolves to exactly one repo: the repo its change is opened in. With GitHub Issues that is the issue's own repo. A tracker whose tickets do not live in a repo must give each ticket a repo; how it does so is that tracker's own design. Linking a change back to its ticket is the code host's job (today `Closes owner/repo#n` in the pull request body). Where the code host cannot close the ticket when the change merges, Klyro sets the ticket's state to done after the merge.
 
+**Linear pull requests.** Where this document says a PR closes its ticket with `Closes owner/repo#n`, a Linear ticket's PR says `Fixes APP-123`. Linear's GitHub integration attaches a PR to an issue whether the PR closes the issue or only mentions it, and Linear's API does not say which. So the attachments only name candidates in the mapped repository, and the PR's own title and body decide. A PR closes the ticket when one of Linear's documented closing words (close, fix, resolve, complete and implement, in each form) stands right before the ticket's id or its `linear.app` link, alone or in a list such as `Fixes APP-41, APP-42 & APP-43`. The whole id counts, so `APP-42` is not `APP-4`. "Part of", "Refs", "Relates to" and "Linear issue" close nothing, and neither does text in code or an HTML comment. Klyro does not read negation, as GitHub does not: "does not fix APP-42" closes it. A closing word only in a commit message, and an id only in a branch name, do not count, though Linear may act on them.
+
+Klyro leaves out, before any other check, a PR GitHub says does not exist, one by another author than the owner's GitHub login, one from a fork and one that does not close the ticket. An open PR of the owner's is refused when it also closes a GitHub issue or another issue of the team, when Linear links it to any issue but this one, or when it is not in the mapped repository. While one is refused, the clerk neither merges nor finishes the ticket. It sends the track's manager a `merge-blocked` event with the PR, the reason and what to do, once per head and reason. A closed or merged PR is never refused: a merged one finishes each ticket it closes, and one outside the mapped repository is left out.
+
+Linear moves an issue to Done when its PR merges, and a done issue does not show the status it had. So `clerk.json` keeps the last open status of a Linear ticket closed since the clerk last read it, and the clerk reads its PRs once more and finishes a merged one as usual, with one `merged` event per ticket. The track's event log tells a run after a crash that the event was already sent. The clerk tries again on its next run when that read fails or while a PR of the owner's is still open. A ticket already done when the clerk first saw it is not read, so losing `clerk.json` misses a ticket merged by hand meanwhile.
+
+When Linear answers HTTP 429 or its `RATELIMITED` error, Klyro says its rate limit is used up, and the `linear` check warns instead of failing.
+
+**Linear on this machine.** `providers.linear` in `config.json` holds the mapping. The API key is in `linear.key` in the config directory: a file only the owner can read, with the key on one line. Klyro sends it only to the Linear API, over HTTPS without redirects, and no error message holds it. The deny rule on the config directory keeps it from sessions and check reports, and sessions drop `LINEAR_API_KEY` from their environment. Revision receipts are under `linear-reviews/` in the cache. A receipt makes a brief edit count as the owner's own, so every session's deny rules refuse a file tool edit of that folder, and a worker's sandbox cannot write it.
+
+A Linear ticket's worktree is at `<owner>/<repo>/<workspace>/<ID>` and its branch is `klyro/<ID>`. The id does not name its workspace, so the janitor deletes the branch only when exactly one ticket the clerk read in that repo has the id.
+
 **Display-only reads.** Two reads the web app makes to show details are GitHub's own and not part of the code host or tracker interface: the AI review's panel (`src/github/review-panel.ts`) and a shipped item's details (`src/github/shipped-details.ts`). Nothing in the pipeline decides by them, and the page works without what they add. A second code host or tracker leaves those fields out until it has a read of its own.
 
-**No speculation.** This document specifies no field, API, auth scheme or setting of any provider other than GitHub Issues, GitHub, Claude Code, Codex CLI and local Pi until an implementation of it exists. Jira, GitLab and Azure DevOps are named here only as examples of what the interfaces make possible, and so are other AI runtimes such as Gemini.
+**No speculation.** This document specifies no field, API, auth scheme or setting of any provider other than GitHub Issues, Linear, GitHub, Claude Code, Codex CLI and local Pi until an implementation of it exists. Jira, GitLab and Azure DevOps are named here only as examples of what the interfaces make possible, and so are other AI runtimes such as Gemini.
 
 ### Tracker
 
@@ -202,7 +216,7 @@ Guarantees Klyro relies on:
 
 ## GitHub model
 
-This section describes the GitHub Issues tracker and the GitHub code host, the only implementations of the interfaces in "Providers".
+This section describes the GitHub Issues tracker and the GitHub code host, the defaults in "Providers".
 
 - **Track:** a parent issue in any repo the owner can write to. Klyro marks it with the `klyro:track` label.
 - **Ticket:** each sub-issue of the track. A ticket may live in a different repo than its parent.
