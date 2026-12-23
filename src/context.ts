@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { readByProvider } from "./batch.js";
 import { type Clock, systemClock } from "./clock.js";
 import { configSchema, type KlyroConfig, loadConfig } from "./config.js";
-import { type LinearSetup, linearSetup } from "./linear/config.js";
+import { type LinearSetup, linearSettings, linearSetup } from "./linear/config.js";
 import { autoUpdateView } from "./autoupdate.js";
 import { runBlindPick } from "./decisions/blind.js";
 import { Inbox } from "./decisions/inbox.js";
@@ -251,19 +251,11 @@ export function feedWatch(deps: ContextDeps): Array<{ readonly what: FeedChange;
 export function createWebViews(deps: ContextDeps, inbox: Inbox): WebViews {
   // A failed sign-in is tried again on the next view.
   const client = retryingOnce(() => signIn(deps));
-  const tracks = retryingOnce(
-    async () => {
-      const [signedIn, providers] = await Promise.all([signIn(deps), readProviders(deps)]);
-      return { service: trackServiceFor(deps, signedIn, linearSetup(deps.paths, providers)), providers };
-    },
-    // The next view reads a broken config again.
-    ({ providers }) => !(providers instanceof Error),
-  );
   const clock = deps.clock ?? systemClock;
   const shipped = new ShippedReader({ client, cache: createReadCache(deps.paths.cacheDir, clock), clock, issueTtlMs: TRACK_TTL_MS });
   return new WebViews({
     registry: trackRegistry(deps.paths),
-    tracks: async () => (await tracks()).service,
+    tracks: keptTrackService(deps, client),
     sessions: retryingOnce(() => createSessionService(deps)),
     store: inbox.store,
     settled: async (decision) => (await inbox.viewOf(decision)).settled,
@@ -293,13 +285,13 @@ export function createWebViews(deps: ContextDeps, inbox: Inbox): WebViews {
 
 /**
  * What `klyro mcp`'s tools read. The track service and the inbox are each built
- * on first use and kept; a failure is dropped, so the next call tries again.
+ * on first use and kept, the service until the Linear settings change; a failure is dropped, so the next call tries again.
  * Starting the server signs in to nothing, and `tracks_list` never does.
  */
 export function mcpServices(deps: ContextDeps): McpReadServices {
   return {
     registry: trackRegistry(deps.paths),
-    tracks: retryingOnce(() => createTrackService(deps)),
+    tracks: keptTrackService(deps, retryingOnce(() => signIn(deps))),
     inbox: retryingOnce(async () => (await createInbox(deps)).inbox),
   };
 }
@@ -339,6 +331,17 @@ export async function signInCodeHosts(deps: ContextDeps): Promise<CodeHosts> {
 /** The provider settings where a broken config stops nothing else: its error is kept for the first Linear ticket. */
 function readProviders(deps: ContextDeps): Promise<KlyroConfig["providers"] | Error> {
   return loadConfig(deps.paths.configFile).then(({ config }) => config.providers, (error: Error) => error);
+}
+
+/** The track service of a process that keeps running: built on first use, and again once the owner changes the Linear mapping or key. */
+function keptTrackService(deps: ContextDeps, client: () => Promise<GitHubClient>): () => Promise<TrackService> {
+  let kept: { settings: string; service: TrackService } | undefined;
+  return async () => {
+    const [signedIn, providers] = await Promise.all([client(), readProviders(deps)]);
+    const settings = linearSettings(deps.paths.configDir, providers);
+    if (kept?.settings !== settings) kept = { settings, service: trackServiceFor(deps, signedIn, linearSetup(deps.paths, providers)) };
+    return kept.service;
+  };
 }
 
 function trackServiceFor(deps: ContextDeps, client: GitHubClient, linear: LinearSetup): TrackService {

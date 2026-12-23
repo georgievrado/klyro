@@ -18,9 +18,3 @@ it("does not keep a failure", async () => {
   expect(await get()).toBe("read");
   expect(load).toHaveBeenCalledTimes(2);
 });
-
-it("gives a result it may not keep, and loads again on the next call", async () => {
-  let n = 0;
-  const get = retryingOnce(async () => ++n, (result) => result > 1);
-  expect([await get(), await get(), await get()]).toEqual([1, 2, 2]);
-});

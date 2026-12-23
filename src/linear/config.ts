@@ -67,6 +67,19 @@ export function linearSetup(paths: Pick<KlyroPaths, "configDir" | "configFile" |
   };
 }
 
+/** The settings a Linear tracker is made from, the key among them, as one string to compare. It stays in memory: never log or store it. */
+export function linearSettings(configDir: string, providers: KlyroConfig["providers"] | Error): string {
+  if (providers instanceof Error) return `error: ${providers.message}`;
+  if (providers.tracker !== "linear") return "";
+  let key: string | undefined;
+  try {
+    key = linearKey(configDir);
+  } catch (error) {
+    key = `error: ${(error as Error).message}`;
+  }
+  return JSON.stringify([providers.linear, key]);
+}
+
 /** The API key, or undefined without a key file. A bad character in it would make fetch quote the whole key in its error. */
 export function linearKey(dir: string): string | undefined {
   const file = join(dir, "linear.key");

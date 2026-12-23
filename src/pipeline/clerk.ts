@@ -29,13 +29,13 @@ import { fileNames, isExcepted, MAX_PULL_FILES, sensitiveFiles } from "./sensiti
 import { type TrackFacts, type WatchdogDeps, watchStalls } from "./watchdog.js";
 import type { KlyroConfig } from "../config.js";
 import { Acceptance } from "./acceptance.js";
+import { mergedEventKey, settleClosed, statusBeforeClose } from "./closed-tickets.js";
 import { allTicketsClosed, FinishedTracks } from "./finished-track.js";
 import { HeldFindings } from "./held-findings.js";
 import { type LoginResumeDeps, resumeSignedIn } from "./login-resume.js";
 import { MACOS_JOB, MACOS_RERUNS, rerunDefaultBranch, runnerLess } from "./macos-rerun.js";
 import { ciRunHref, type CiRunFound, CiRunStore } from "./ci-runs.js";
 import { isUrgent, marksFor } from "../tracker/marks.js";
-import { traitsFor } from "../tracker/traits.js";
 import { readBudget } from "../github/budget.js";
 import { budgetLow, guardLogLine, noteOnce, resetTime } from "../github/budget-guard.js";
 
@@ -376,15 +376,14 @@ export class Clerk {
       // What the session watch reads: each ticket as GitHub shows it now.
       const before = { ...state.tickets };
       for (const [key, info] of Object.entries(state.tickets)) if (info.track.toLowerCase() === name.toLowerCase()) delete state.tickets[key];
-      // Tickets closed since the clerk last read them open, on a tracker whose closed tickets do not show their last status.
+      // Tickets closed since the clerk last read them open (closed-tickets.ts).
       const unfinished = new Set<string>();
       for (const ticket of view.track.tickets) {
         const key = formatTicketRef(ticket.ref).toLowerCase();
-        const last = before[key];
-        const closedSince = ticket.closed && !traitsFor(ticket.ref.provider).keepsLastStatus && last !== undefined && last.status !== "done";
-        if (closedSince) unfinished.add(key);
+        const last = statusBeforeClose(ticket, before[key]);
+        if (last !== undefined) unfinished.add(key);
         // The last status stays on record until the clerk looked for a merged PR, so a failed read is tried again next run.
-        state.tickets[key] = { track: name, status: closedSince ? last.status : ticket.status, closed: ticket.closed, ciPending: false };
+        state.tickets[key] = { track: name, status: last ?? ticket.status, closed: ticket.closed, ciPending: false };
       }
       const save = () => (this.deps.dryRun === true ? Promise.resolve() : this.deps.state.write(state, this.deps.clock.now()));
       const run = new TrackRun(this.deps, state, report, entry.ref, entry.switches, entry.gateSources, viewer, save);
@@ -402,12 +401,7 @@ export class Clerk {
         try {
           const worker = workers.find((w) => sameTicket(parseTicketRef(w.record.ref), ticket.ref));
           await run.ticket(ticket, worker !== undefined, worker?.activity?.state, worker?.record.name);
-          const known = state.tickets[key];
-          // Done once: its PRs were read and none is open, or this run finished it. A later run then reads nothing more of it.
-          if (known !== undefined && !traitsFor(ticket.ref.provider).keepsLastStatus && (run.finished.has(formatTicketRef(ticket.ref)) || (ticket.closed && run.pullsRead.has(key)))) {
-            known.status = "done";
-            known.closed = true;
-          }
+          settleClosed(ticket, state.tickets[key], { finished: run.finished.has(formatTicketRef(ticket.ref)), pullsRead: run.pullsRead.has(key) });
         } catch (error) {
           report.notes.push(`${formatTicketRef(ticket.ref)}: ${(error as Error).message}`);
           readAll = false;
@@ -2022,13 +2016,8 @@ export class TrackRun {
       delete this.state.scenarioTold[pr.toLowerCase()];
     }
     this.finished.add(t);
-    let key = `merged:${pr.toLowerCase()}`;
-    if (!traitsFor(ticket.ref.provider).keepsLastStatus) {
-      // Such a ticket is read once more after it closed. When a crash lost the state that says its event was sent, the event log still has it.
-      if ((await this.deps.events.read(this.track)).some((e) => e.type === "merged" && e.ticket === t && e.pr === pr)) return;
-      // A pull request merged by hand can close several of them, and each gets its event.
-      key += `:${t.toLowerCase()}`;
-    }
+    const key = await mergedEventKey(ticket, pr, () => this.deps.events.read(this.track));
+    if (key === undefined) return;
     this.emit(key, { type: "merged", ticket: t, pr, detail: `${pr} merged; ${t} is done` });
   }
 
