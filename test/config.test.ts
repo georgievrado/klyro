@@ -101,6 +101,7 @@ describe("config", () => {
     expect(() => parseConfig({ providers: { tracker: "linear" } })).toThrow("providers.linear with workspace, prefix, team (its UUID) and repo (owner/repo)");
     const linear = { workspace: "example", team: "11111111-1111-4111-8111-111111111111", prefix: "APP", repo: "owner/app" };
     expect(providersInUse(parseConfig({ providers: { tracker: "linear", linear } }))).toEqual(["github", "linear"]);
+    expect(() => parseConfig({ providers: { tracker: "linear", linear: { ...linear, workspace: "42" } } })).toThrow("not only digits");
     for (const [field, value] of Object.entries({ workspace: "My Space", prefix: "app", team: "APP", repo: "../other" })) {
       expect(() => parseConfig({ providers: { tracker: "linear", linear: { ...linear, [field]: value } } }, "c.json"), field).toThrow(new RegExp(`^c\\.json: [^]*providers\\.linear\\.${field}`));
     }

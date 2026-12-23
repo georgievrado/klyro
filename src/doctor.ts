@@ -10,7 +10,7 @@ import { ensurePrivateDir, writeFileAtomic } from "./fsutil.js";
 import { repoAccess } from "./codehost/access.js";
 import { type BranchProtection, SignInTimeoutError } from "./codehost/codehost.js";
 import { createCodeHosts } from "./codehost/registry.js";
-import { marksFor } from "./tracker/marks.js";
+import { traitsFor } from "./tracker/traits.js";
 import { createReadCache } from "./tracker/registry.js";
 import type { SandboxSupport } from "./sessions/sandbox.js";
 import type { TrackJson } from "./github/ref-json.js";
@@ -1141,7 +1141,7 @@ async function trackRepos(deps: DoctorDeps): Promise<string[]> {
   const add = (owner: string, repo: string) => repos.add(`${owner}/${repo}`.toLowerCase());
   for (const entry of entries) {
     repos.add(ticketRepoKey(entry.ref));
-    if (!marksFor(entry.ref.provider).cachesTracks) continue;
+    if (!traitsFor(entry.ref.provider).cachesTracks) continue;
     const track = await cache.peek<TrackJson>(trackKey(entry.ref)).catch(() => undefined);
     for (const ticket of track?.tickets ?? []) add(ticket.ref.owner, ticket.ref.repo);
   }

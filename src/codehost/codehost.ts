@@ -300,13 +300,16 @@ export interface DraftChange {
   readonly body: string;
 }
 
+/** Why a change was refused. State keys hold it, so a reworded message is not told again. */
+export type ChangeRefusal = "other-repo" | "github-issue" | "other-ticket" | "not-alone" | "too-many-reviews";
+
 /**
  * A change of the owner's closes the ticket, but Klyro cannot take it for the
  * ticket's alone, so nothing may follow or merge it. The message says why and
- * what to do; the clerk sends it to the track's manager.
+ * what to do; the clerk sends it to the track's manager, once per head and `code`.
  */
 export class ChangeRefusedError extends Error {
-  constructor(readonly change: ChangeRef, readonly headSha: string, reason: string) {
+  constructor(readonly change: ChangeRef, readonly headSha: string, readonly code: ChangeRefusal, reason: string) {
     super(`${formatChangeRef(change)} ${reason}`);
     this.name = "ChangeRefusedError";
   }

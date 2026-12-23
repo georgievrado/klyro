@@ -16,7 +16,7 @@ import { DecisionStore } from "../src/decisions/store.js";
 import { EventBus } from "../src/events/bus.js";
 import type { Runner } from "../src/exec.js";
 import { DockerJanitor } from "../src/janitor/docker.js";
-import { parseTicketRef } from "../src/refs.js";
+import { parseTicketRef, TicketRefError, ticketShortId } from "../src/refs.js";
 import { activityFile } from "../src/sessions/activity.js";
 import { Workspaces } from "../src/sessions/git.js";
 import { SessionRegistry, type SessionRecord } from "../src/sessions/registry.js";
@@ -289,6 +289,10 @@ describe("a Linear ticket's worktree path", () => {
     expect(docker.sessionForPath("/wt/o/r/acme/APP-42")).toBe(session);
     expect(docker.sessionForPath("/wt/o/r/acme/APP-42/packages/web")).toBe(session);
     for (const path of ["/wt/o/r/acme", "/wt/o/r/acme/notes", "/wt/o/r/acme/app-42", "/elsewhere/o/r/acme/APP-42"]) expect(docker.sessionForPath(path), path).toBeUndefined();
+    // Below a folder of digits everything is the GitHub ticket's, so no Linear ref has such a workspace.
+    expect(docker.sessionForPath("/wt/o/r/42/APP-1")).toBe(SessionService.nameFor("worker", parseTicketRef("o/r#42")));
+    expect(() => parseTicketRef("linear:42:o/r:APP-1")).toThrow(TicketRefError);
+    expect(ticketShortId(parseTicketRef("linear:42-acme:o/r:APP-1"))).toBe("APP-1");
   });
 });
 

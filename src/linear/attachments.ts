@@ -1,4 +1,4 @@
-import { ChangeRefusedError } from "../codehost/codehost.js";
+import { type ChangeRefusal, ChangeRefusedError } from "../codehost/codehost.js";
 import type { PullLink, TicketLinks } from "../github/codehost.js";
 import { attachedPullNumber } from "../github/refs.js";
 import { parseChangeRef, sameChange, type TicketRef, ticketRepo, ticketShortId, ticketUrl } from "../refs.js";
@@ -46,13 +46,13 @@ export class LinearAttachments implements TicketLinks {
     if (!closes.has(id)) return false;
     const mapped = sameChange(pull.ref, parseChangeRef(`${ticketRepo(ticket)}#${number}`));
     if (pull.state !== "open") return mapped;
-    const refuse = (reason: string) => new ChangeRefusedError(pull.ref, pull.headSha, reason);
-    if (!mapped) throw refuse(`is not in ${ticketRepo(ticket)}, the repo mapped for ${id}; check providers.linear.repo`);
-    if (pull.closesGitHubIssue) throw refuse(`closes ${id} and also a GitHub issue; a PR closes only its own ticket, so take the GitHub closing line out of its body`);
+    const refuse = (code: ChangeRefusal, reason: string) => new ChangeRefusedError(pull.ref, pull.headSha, code, reason);
+    if (!mapped) throw refuse("other-repo", `is not in ${ticketRepo(ticket)}, the repo mapped for ${id}; check providers.linear.repo`);
+    if (pull.closesGitHubIssue) throw refuse("github-issue", `closes ${id} and also a GitHub issue; a PR closes only its own ticket, so take the GitHub closing line out of its body`);
     const other = [...closes].find((c) => c !== id);
-    if (other !== undefined) throw refuse(`closes ${id} and also ${other}; a PR closes only its own ticket, so reword its title and body to close one`);
+    if (other !== undefined) throw refuse("other-ticket", `closes ${id} and also ${other}; a PR closes only its own ticket, so reword its title and body to close one`);
     if (!(await this.onlyTicket(ticket, url))) {
-      throw refuse(`closes ${id} but Linear does not link it to ${id} alone; unlink it from every other Linear issue, and keep other issue ids out of its branch name, title and body`);
+      throw refuse("not-alone", `closes ${id} but Linear does not link it to ${id} alone; unlink it from every other Linear issue, and keep other issue ids out of its branch name, title and body`);
     }
     return true;
   }

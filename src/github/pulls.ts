@@ -180,7 +180,7 @@ export async function fetchAssociatedPulls(
     }
     const pull = read.data;
     if (pull.latestOpinionatedReviews.pageInfo.hasNextPage || pull.reviewThreads.pageInfo.hasNextPage) {
-      throw new ChangeRefusedError(change.ref, change.headSha, "has more than 100 reviews or review threads, so Klyro cannot read them all; merge it yourself or open a new PR");
+      throw new ChangeRefusedError(change.ref, change.headSha, "too-many-reviews", "has more than 100 reviews or review threads, so Klyro cannot read them all; merge it yourself or open a new PR");
     }
     pulls.push({ ...toPull(pull), closesCount: 1 });
   }

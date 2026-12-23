@@ -54,8 +54,6 @@ export function readStatus(labels: readonly string[], closed: boolean): ReadStat
 
 /** GitHub's marks for Klyro's state are labels (src/tracker/marks.ts). */
 export const GITHUB_MARKS: TrackerMarks = {
-  keepsLastStatus: true,
-  cachesTracks: true,
   track: TRACK_LABEL,
   askBeforeMerge: ASK_BEFORE_MERGE_LABEL,
   urgent: URGENT_LABEL,

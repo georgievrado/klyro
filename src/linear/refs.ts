@@ -1,6 +1,9 @@
 import { githubRefs, parseRepoName, TicketRefError } from "../github/refs.js";
 import type { RefCodec, TicketRef } from "../refs.js";
 
+/** A workspace's URL name. Not only digits: a folder of digits below a repo's is a GitHub ticket's (`ticketAtPath`). */
+export const WORKSPACE = /^(?!\d+$)[a-z0-9-]+$/;
+
 /** What a Linear ticket's key holds. */
 interface LinearRefParts {
   readonly workspace: string;
@@ -14,12 +17,14 @@ interface LinearRefParts {
  * id, so a ref is read without Linear credentials or configuration.
  */
 export function linearParts(key: string): LinearRefParts {
-  const match = /^linear:([a-z0-9-]+):([^:]+):([A-Z][A-Z0-9]*-([1-9]\d*))$/i.exec(key);
+  const match = /^linear:([^:]+):([^:]+):([A-Z][A-Z0-9]*-([1-9]\d*))$/i.exec(key);
   const [, workspace, repo, id, digits] = match ?? [];
   const number = Number(digits);
   if (workspace === undefined || repo === undefined || id === undefined || !Number.isSafeInteger(number)) throw new TicketRefError(key);
   // State files keep keys in lower case; Linear writes ids in capitals.
-  return { workspace: workspace.toLowerCase(), repo: parseRepoName(repo), id: id.toUpperCase(), number };
+  const name = workspace.toLowerCase();
+  if (!WORKSPACE.test(name)) throw new TicketRefError(key);
+  return { workspace: name, repo: parseRepoName(repo), id: id.toUpperCase(), number };
 }
 
 /** The ref of the issue `id` of the mapped team; throws for an id with another prefix. */

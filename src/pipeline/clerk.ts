@@ -35,6 +35,7 @@ import { type LoginResumeDeps, resumeSignedIn } from "./login-resume.js";
 import { MACOS_JOB, MACOS_RERUNS, rerunDefaultBranch, runnerLess } from "./macos-rerun.js";
 import { ciRunHref, type CiRunFound, CiRunStore } from "./ci-runs.js";
 import { isUrgent, marksFor } from "../tracker/marks.js";
+import { traitsFor } from "../tracker/traits.js";
 import { readBudget } from "../github/budget.js";
 import { budgetLow, guardLogLine, noteOnce, resetTime } from "../github/budget-guard.js";
 
@@ -380,7 +381,7 @@ export class Clerk {
       for (const ticket of view.track.tickets) {
         const key = formatTicketRef(ticket.ref).toLowerCase();
         const last = before[key];
-        const closedSince = ticket.closed && !marksFor(ticket.ref.provider).keepsLastStatus && last !== undefined && last.status !== "done";
+        const closedSince = ticket.closed && !traitsFor(ticket.ref.provider).keepsLastStatus && last !== undefined && last.status !== "done";
         if (closedSince) unfinished.add(key);
         // The last status stays on record until the clerk looked for a merged PR, so a failed read is tried again next run.
         state.tickets[key] = { track: name, status: closedSince ? last.status : ticket.status, closed: ticket.closed, ciPending: false };
@@ -403,7 +404,7 @@ export class Clerk {
           await run.ticket(ticket, worker !== undefined, worker?.activity?.state, worker?.record.name);
           const known = state.tickets[key];
           // Done once: its PRs were read and none is open, or this run finished it. A later run then reads nothing more of it.
-          if (known !== undefined && !marksFor(ticket.ref.provider).keepsLastStatus && (run.finished.has(formatTicketRef(ticket.ref)) || (ticket.closed && run.pullsRead.has(key)))) {
+          if (known !== undefined && !traitsFor(ticket.ref.provider).keepsLastStatus && (run.finished.has(formatTicketRef(ticket.ref)) || (ticket.closed && run.pullsRead.has(key)))) {
             known.status = "done";
             known.closed = true;
           }
@@ -993,7 +994,7 @@ export class TrackRun {
       linked = await this.deps.pulls.linked(ref);
     } catch (error) {
       if (error instanceof ChangeRefusedError) {
-        this.emit(`${prefix}${error.headSha}:${error.message.toLowerCase()}`, { type: "merge-blocked", ticket: t, pr: formatChangeRef(error.change), detail: error.message });
+        this.emit(`${prefix}${error.headSha}:${error.code}`, { type: "merge-blocked", ticket: t, pr: formatChangeRef(error.change), detail: error.message });
       }
       throw error;
     }
@@ -2022,7 +2023,7 @@ export class TrackRun {
     }
     this.finished.add(t);
     let key = `merged:${pr.toLowerCase()}`;
-    if (!marksFor(ticket.ref.provider).keepsLastStatus) {
+    if (!traitsFor(ticket.ref.provider).keepsLastStatus) {
       // Such a ticket is read once more after it closed. When a crash lost the state that says its event was sent, the event log still has it.
       if ((await this.deps.events.read(this.track)).some((e) => e.type === "merged" && e.ticket === t && e.pr === pr)) return;
       // A pull request merged by hand can close several of them, and each gets its event.

@@ -1,7 +1,7 @@
 /** What the clerk does for a Linear ticket that it does not do for a GitHub one: a closed one shows no last status, and a pull request can be refused. */
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { ChangeRefusedError, type LinkedPull } from "../src/codehost/codehost.js";
+import { type ChangeRefusal, ChangeRefusedError, type LinkedPull } from "../src/codehost/codehost.js";
 import { EventBus } from "../src/events/bus.js";
 import { Clerk, type ClerkDeps } from "../src/pipeline/clerk.js";
 import { ClerkStateStore } from "../src/pipeline/state.js";
@@ -190,19 +190,21 @@ it("reads a Linear ticket it finished itself no more", async () => {
 
 it("tells the manager why a pull request is refused, once per reason, and again when it comes back", async () => {
   const w = await world();
-  const refused = (reason: string) => new ChangeRefusedError(parseChangeRef("owner/app#81"), "abc", reason);
+  const refused = (code: ChangeRefusal, reason: string) => new ChangeRefusedError(parseChangeRef("owner/app#81"), "abc", code, reason);
   w.board.set(TICKET, "review");
-  w.world.error = refused("closes APP-42 and also APP-43");
+  w.world.error = refused("other-ticket", "closes APP-42 and also APP-43");
   expect((await w.run()).notes.join("\n")).toContain("also APP-43");
   await w.run();
+  w.world.error = refused("other-ticket", "closes APP-42 and also APP-43, in other words");
+  await w.run();
   expect((await w.log()).map((e) => [e.type, e.ticket, e.pr, e.detail])).toEqual([["merge-blocked", TICKET, "owner/app#81", "owner/app#81 closes APP-42 and also APP-43"]]);
-  w.world.error = refused("closes APP-42 and also a GitHub issue");
+  w.world.error = refused("github-issue", "closes APP-42 and also a GitHub issue");
   await w.run();
   expect(await w.log()).toHaveLength(2);
   w.world.error = undefined;
   w.world.pulls = [pullOf("open")];
   await w.run();
-  w.world.error = refused("closes APP-42 and also a GitHub issue");
+  w.world.error = refused("github-issue", "closes APP-42 and also a GitHub issue");
   await w.run();
   expect(await w.log()).toHaveLength(3);
 });

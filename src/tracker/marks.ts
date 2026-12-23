@@ -15,10 +15,6 @@ export interface TrackerMarks {
   status(status: TicketStatus): string;
   /** Every status the ticket is marked with, in STATUSES order, open or closed: a closed ticket reads as done, and this is the state it last carried. */
   marked(ticket: Ticket): readonly TicketStatus[];
-  /** Whether a closed ticket still shows the status it had while open. Without it, the clerk goes by the status it last read. */
-  readonly keepsLastStatus: boolean;
-  /** Whether Klyro keeps the last good copy of each track, to show while the tracker's limit is used up. Without it, every read is fresh or fails. */
-  readonly cachesTracks: boolean;
 }
 
 // Linear shares the track, approval, urgent and hold labels. Other marks are workflow states.
@@ -31,8 +27,6 @@ const MARKS: Readonly<Record<TrackerId, TrackerMarks>> = {
     urgent: GITHUB_MARKS.urgent,
     status: (status) => linearStates[status],
     marked: (ticket) => [ticket.status],
-    keepsLastStatus: false,
-    cachesTracks: false,
   },
 };
 
