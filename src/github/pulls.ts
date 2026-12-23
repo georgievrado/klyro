@@ -2,17 +2,14 @@ import { z } from "zod";
 import { type ChangeRef, formatChangeRef, formatTicketRef, type TicketRef, ticketRepo } from "../refs.js";
 import { readIssues } from "./batch.js";
 import type { GitHubClient } from "./client.js";
-import { type GqlRollup, ROLLUP_CONTEXTS_FIELDS, newestCheckTime, newestEpoch, rollupChecks } from "./rollup.js";
+import { type GqlRollup, newestCheckTime, newestEpoch, rollupChecks } from "./rollup.js";
+import { associatedDetailsSchema, associatedPullSchema, type GqlCheckSuite, type GqlCheckSuites, type GqlListed, type GqlPull, type GqlReview, PULL_DETAILS_QUERY } from "./pull-details.js";
 import { changeFromParts, githubParts, parseRepo, refFromNameWithOwner } from "./refs.js";
 import type { PullFile } from "../pipeline/dependencies.js";
 import { BranchNotFoundError, ChangeRefusedError, ChangeWriteUnconfirmedError } from "../codehost/codehost.js";
 import type { ChangeCheck, ChangeChecks, ChangeEdit, ChangeRead, CheckRunSummary, CommitStatus, DraftChange, FindingThread, FindingThreadsRead, LinkedPull, ListedChange, MergeState, OpenChange, ReviewDecision, ReviewSnapshot, ReviewThread, HeadChecks } from "../codehost/codehost.js";
 
 export type { CheckRunSummary, ChecksState, CommitStatus, LinkedPull, MergeState, ReviewDecision, ReviewThread } from "../codehost/codehost.js";
-
-/** How many of the App's suites, and latest runs per suite, are read; a run not read is not counted. */
-const CHECK_SUITES_PER_HEAD = 10;
-const CHECK_RUNS_PER_SUITE = 20;
 
 /**
  * The only GitHub ids that reach Klyro's state keys or event text: no space,
@@ -21,89 +18,6 @@ const CHECK_RUNS_PER_SUITE = 20;
 export const SAFE_ID = /^[A-Za-z0-9_=-]{1,100}$/;
 
 const PULLS_PER_TICKET = 10;
-
-/**
- * One pull request with its checks, reviews and threads. GitHub charges by
- * the connections a query could return, so the same fields asked for up to
- * PULLS_PER_TICKET pull requests of a ticket cost 12 points, even for a
- * ticket with none; for one pull request they cost one.
- */
-export const PULL_DETAILS_QUERY = `
-query KlyroPullDetails($owner: String!, $repo: String!, $number: Int!, $withChecks: Boolean!, $checksApp: Int) {
-  repository(owner: $owner, name: $repo) {
-    pullRequest(number: $number) {
-      number url state isDraft mergedAt headRefName headRefOid baseRefName mergeable mergeStateStatus reviewDecision
-      author { login }
-      repository { nameWithOwner defaultBranchRef { name } }
-      commits(last: 1) { nodes { commit { oid statusCheckRollup { state ${ROLLUP_CONTEXTS_FIELDS} } status { contexts { context state description creator { login } } }
-        checkSuites(first: ${CHECK_SUITES_PER_HEAD}, filterBy: {appId: $checksApp}) @include(if: $withChecks) {
-          totalCount
-          nodes { app { databaseId } checkRuns(first: ${CHECK_RUNS_PER_SUITE}, filterBy: {checkType: LATEST}) { totalCount nodes { databaseId name status conclusion } } }
-        } } } }
-      closingIssuesReferences(first: 1) { totalCount }
-      latestOpinionatedReviews(first: 100, writersOnly: true) { pageInfo { hasNextPage } nodes { id submittedAt state author { __typename login } commit { oid } } }
-      reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved comments(first: 1) { nodes { author { __typename login } } } } }
-      timelineItems(last: 1, itemTypes: [READY_FOR_REVIEW_EVENT, REVIEW_DISMISSED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT, REOPENED_EVENT]) { nodes {
-        ... on ReadyForReviewEvent { createdAt } ... on ReviewDismissedEvent { createdAt } ... on HeadRefForcePushedEvent { createdAt }
-        ... on BaseRefChangedEvent { createdAt } ... on AutomaticBaseChangeSucceededEvent { createdAt } ... on ReopenedEvent { createdAt }
-      } }
-    }
-  }
-}`;
-
-interface GqlPull {
-  number: number;
-  url: string;
-  state: "OPEN" | "CLOSED" | "MERGED";
-  isDraft: boolean;
-  mergedAt: string | null;
-  headRefName: string;
-  headRefOid: string;
-  baseRefName: string;
-  mergeable: string;
-  mergeStateStatus: string;
-  reviewDecision: string | null;
-  author: { login: string } | null;
-  repository: { nameWithOwner: string; defaultBranchRef: { name: string } | null };
-  commits: {
-    nodes: Array<{
-      commit: {
-        oid: string;
-        statusCheckRollup: GqlRollup | null;
-        status?: { contexts: Array<{ context: string; state: string; description?: string | null; creator: { login: string } | null }> } | null;
-        checkSuites?: undefined | { totalCount?: number | null; nodes: Array<GqlCheckSuite | null> | null } | null;
-      };
-    } | null> | null;
-  };
-  closingIssuesReferences: { totalCount: number } | null;
-  latestOpinionatedReviews: {
-    pageInfo?: { hasNextPage?: boolean | null } | null;
-    nodes: Array<{
-      id?: string | null;
-      submittedAt?: string | null;
-      state: string;
-      author: { __typename?: string; login: string } | null;
-      commit: { oid: string } | null;
-    } | null> | null;
-  } | null;
-  reviewThreads?: {
-    nodes: Array<{
-      id: string;
-      isResolved: boolean;
-      comments: { nodes: Array<{ author: { __typename?: string; login: string } | null } | null> | null } | null;
-    } | null> | null;
-  } | null;
-  /** The newest event that can make a pull request ready while its checks and reviews stay as old as they were. */
-  timelineItems?: { nodes: Array<{ createdAt?: string | null } | null> | null } | null;
-}
-
-interface GqlCheckSuite {
-  app: { databaseId: number | null } | null;
-  checkRuns: {
-    totalCount?: number | null;
-    nodes: Array<{ databaseId: number | null; name: string; status: string; conclusion: string | null } | null> | null;
-  } | null;
-}
 
 /**
  * Every pull request that closes `ticket` on merge, open ones first. With
@@ -173,8 +87,6 @@ const LINKED_CHANGE_FIELDS = `closedByPullRequestsReferences(first: ${PULLS_PER_
     }
   }`;
 
-type GqlListed = Pick<GqlPull, "number" | "url" | "state" | "isDraft" | "mergedAt" | "headRefName" | "headRefOid" | "baseRefName" | "author" | "repository">;
-
 /** The pull requests that close each of many tickets, open ones first, without their checks and reviews. One request reads many tickets. */
 export async function fetchLinkedChanges(client: GitHubClient, tickets: readonly TicketRef[]): Promise<Array<PromiseSettledResult<ListedChange[]>>> {
   const read = await readIssues<{ closedByPullRequestsReferences: { nodes: Array<GqlListed | null> | null } | null }>(client, "KlyroLinkedChanges", LINKED_CHANGE_FIELDS, tickets);
@@ -199,57 +111,6 @@ function toListed(node: GqlListed): ListedChange {
     defaultBranch: node.repository.defaultBranchRef?.name ?? "",
   };
 }
-
-const finding = z.object({ __typename: z.string(), login: z.string() }).nullable();
-const time = z.string().nullable();
-const rollupContext = z.discriminatedUnion("__typename", [
-  z.object({
-    __typename: z.literal("CheckRun"), name: z.string(), status: z.string(), conclusion: z.string().nullable(), startedAt: time, completedAt: time,
-    checkSuite: z.object({
-      app: z.object({ databaseId: z.number().nullable() }).nullable(),
-      workflowRun: z.object({ event: z.string(), workflow: z.object({ databaseId: z.number().nullable() }) }).nullable(),
-    }).nullable(),
-  }),
-  z.object({ __typename: z.literal("StatusContext"), state: z.string(), createdAt: time }),
-]);
-const suites = z.object({
-  totalCount: z.number(), nodes: z.array(z.object({
-    app: z.object({ databaseId: z.number().nullable() }).nullable(),
-    checkRuns: z.object({ totalCount: z.number(), nodes: z.array(z.object({
-      databaseId: z.number().nullable(), name: z.string(), status: z.string(), conclusion: z.string().nullable(),
-    })) }),
-  })),
-});
-const associatedListed = z.object({
-  number: z.number().int().positive(), url: z.url(), state: z.enum(["OPEN", "CLOSED", "MERGED"]),
-  isDraft: z.boolean(), mergedAt: z.string().nullable(), headRefName: z.string(), headRefOid: z.string().min(1), baseRefName: z.string(),
-  repository: z.object({ nameWithOwner: z.string(), defaultBranchRef: z.object({ name: z.string() }).nullable() }),
-  author: z.object({ login: z.string() }).nullable(),
-});
-const associatedPull = associatedListed.extend({
-  title: z.string(), body: z.string(), isCrossRepository: z.boolean(), closingIssuesReferences: z.object({ totalCount: z.number() }),
-});
-/** An open pull request as PULL_DETAILS_QUERY gives it. zod drops a key not named here, so test/pull-details.test.ts compares the two. */
-export const associatedDetails = associatedListed.extend({
-  mergeable: z.string(), mergeStateStatus: z.string(), reviewDecision: z.string().nullable(),
-  closingIssuesReferences: z.object({ totalCount: z.literal(0) }),
-  commits: z.object({ nodes: z.array(z.object({ commit: z.object({
-    oid: z.string(),
-    statusCheckRollup: z.object({
-      state: z.string(), contexts: z.object({ pageInfo: z.object({ hasNextPage: z.boolean() }), nodes: z.array(rollupContext.nullable()) }),
-    }).nullable(),
-    status: z.object({ contexts: z.array(z.object({
-      context: z.string(), state: z.string(), description: z.string().nullable(), creator: z.object({ login: z.string() }).nullable(),
-    })) }).nullable(), checkSuites: suites.optional(),
-  }) })) }),
-  latestOpinionatedReviews: z.object({ pageInfo: z.object({ hasNextPage: z.boolean() }), nodes: z.array(z.object({
-    id: z.string(), submittedAt: z.string().nullable(), state: z.string(), author: finding, commit: z.object({ oid: z.string() }).nullable(),
-  })) }),
-  reviewThreads: z.object({ pageInfo: z.object({ hasNextPage: z.boolean() }), nodes: z.array(z.object({
-    id: z.string(), isResolved: z.boolean(), comments: z.object({ nodes: z.array(z.object({ author: finding })) }),
-  })) }),
-  timelineItems: z.object({ nodes: z.array(z.object({ createdAt: z.string().nullable().default(null) }).nullable()) }),
-});
 
 const ASSOCIATED_PULL_QUERY = `
 query KlyroAssociatedPull($owner: String!, $repo: String!, $number: Int!) {
@@ -300,7 +161,7 @@ export async function fetchAssociatedChanges(client: GitHubClient, ticket: Ticke
       if (pullIsMissing(error)) return { repository: { pullRequest: null } };
       throw error;
     });
-    const read = z.object({ repository: z.object({ pullRequest: associatedPull.nullable() }) }).safeParse(data);
+    const read = z.object({ repository: z.object({ pullRequest: associatedPullSchema.nullable() }) }).safeParse(data);
     if (!read.success) throw new Error(`GitHub did not give pull request ${ticketRepo(ticket)}#${number} in full; it is read again next time`);
     const pull = read.data.repository.pullRequest;
     if (pull === null || pull.isCrossRepository || pull.author?.login.toLowerCase() !== owner.toLowerCase()) continue;
@@ -325,7 +186,7 @@ export async function fetchAssociatedPulls(
       pulls.push(finishedPull(change));
       continue;
     }
-    const read = associatedDetails.safeParse(await fetchPullDetails(client, change.ref, options.checksApp));
+    const read = associatedDetailsSchema.safeParse(await fetchPullDetails(client, change.ref, options.checksApp));
     if (!read.success || (typeof options.checksApp === "number" && read.data.commits.nodes.some((n) => n.commit.checkSuites === undefined))) {
       throw new Error(`GitHub did not give the checks and reviews of ${formatChangeRef(change.ref)} in full; they are read again next time`);
     }
@@ -339,7 +200,7 @@ export async function fetchAssociatedPulls(
 }
 
 function toPull(node: GqlPull): LinkedPull {
-  const head = node.commits.nodes?.at(-1)?.commit;
+  const head = node.commits?.nodes?.at(-1)?.commit;
   const author = node.author?.login ?? "";
   // Only reviewers with write access count (writersOnly), and never the author.
   const reviews = (node.latestOpinionatedReviews?.nodes ?? []).filter(
@@ -366,12 +227,14 @@ function toPull(node: GqlPull): LinkedPull {
     // Statuses on another commit than the head say nothing about the head.
     statuses:
       head?.oid === node.headRefOid
-        ? (head.status?.contexts ?? []).map((c) => ({
-            context: c.context,
-            state: oneOf(STATUS_STATES, c.state.toLowerCase(), "pending"),
-            creator: c.creator?.login ?? "",
-            description: c.description ?? "",
-          }))
+        ? (head.status?.contexts ?? [])
+            .filter((c) => c !== null)
+            .map((c) => ({
+              context: c.context,
+              state: oneOf(STATUS_STATES, c.state.toLowerCase(), "pending"),
+              creator: c.creator?.login ?? "",
+              description: c.description ?? "",
+            }))
         : [],
     // Runs on another commit than the head say nothing about the head.
     checkRuns: head?.oid === node.headRefOid ? checkRuns(head.checkSuites?.nodes ?? []) : [],
@@ -398,7 +261,7 @@ function lastChange(node: GqlPull, rollup: GqlRollup | null | undefined, reviews
 }
 
 /** Whether GitHub counts more suites, or more runs in a suite read, than it returned. */
-function truncated(suites: { totalCount?: number | null; nodes: Array<GqlCheckSuite | null> | null } | null | undefined): boolean {
+function truncated(suites: GqlCheckSuites | null | undefined): boolean {
   if (suites === null || suites === undefined) return false;
   const nodes = suites.nodes ?? [];
   if ((suites.totalCount ?? 0) > nodes.length) return true;
@@ -432,8 +295,6 @@ function checkRuns(suites: ReadonlyArray<GqlCheckSuite | null>): CheckRunSummary
 function botReviewTimesAt(reviews: readonly GqlReview[], head: string): string[] {
   return reviews.filter((r) => r?.commit?.oid === head && r.author?.__typename === "Bot" && typeof r.submittedAt === "string").map((r) => r?.submittedAt ?? "");
 }
-
-type GqlReview = NonNullable<NonNullable<GqlPull["latestOpinionatedReviews"]>["nodes"]>[number];
 
 /** The newest writer `CHANGES_REQUESTED` review with a safe id and a submit time. */
 function newestChangesReview(reviews: readonly GqlReview[]): { id: string; at: string } | undefined {

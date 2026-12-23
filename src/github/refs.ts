@@ -157,11 +157,13 @@ export const githubRefs: RefCodec = {
   },
 };
 
-/** Only canonical PR URLs for the mapped repository are association candidates. */
+/**
+ * The number of the pull request of `repo` that `url` links to; undefined for
+ * any other link, also one with a number too large for a pull request to have.
+ */
 export function attachedPullNumber(url: string, repo: string): number | undefined {
-  const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)$/.exec(url);
-  if (!match || match[1]!.toLowerCase() !== repo.toLowerCase()) return;
-  const number = Number(match[2]);
-  if (!Number.isSafeInteger(number)) throw new Error("Invalid GitHub PR number");
-  return number;
+  const [, linkedRepo, digits] = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)$/.exec(url) ?? [];
+  if (linkedRepo?.toLowerCase() !== repo.toLowerCase()) return undefined;
+  const number = Number(digits);
+  return Number.isSafeInteger(number) ? number : undefined;
 }

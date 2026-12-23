@@ -39,7 +39,9 @@ function linear(options: { attached?: number[]; issues?: Record<number, unknown[
     const attachments = variables.after === "next"
       ? { nodes: [...links, ...links], pageInfo }
       : { nodes: [{ url: "https://github.com/other/app/pull/81", sourceType: "github" }, { url: pull(81), sourceType: "custom" },
-          { url: pull(81) + "/files", sourceType: "github" }], pageInfo: { hasNextPage: true, endCursor: "next" } };
+          { url: pull(81) + "/files", sourceType: "github" },
+          // No pull request has a number this large.
+          { url: `${pull(81)}${"0".repeat(20)}`, sourceType: "github" }], pageInfo: { hasNextPage: true, endCursor: "next" } };
     return Response.json({ data: { viewer: { organization: { urlKey: options.workspace ?? mapping.workspace } }, issue: { ...identity, attachments } } });
   }) as typeof fetch;
   return { request, queries };

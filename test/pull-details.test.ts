@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { z } from "zod";
-import { associatedDetails, PULL_DETAILS_QUERY } from "../src/github/pulls.js";
+import { PULL_DETAILS_QUERY, pullDetailsSchema } from "../src/github/pull-details.js";
 
 /** Each field the pull request of a query selects, as a dotted path; a fragment's fields count for the object it is on. */
 function selected(query: string): string[] {
@@ -32,5 +32,5 @@ function keys(schema: z.core.JSONSchema.BaseSchema, at = ""): string[] {
 it("reads every field the details query selects, so none is dropped for a Linear ticket", () => {
   const asked = selected(PULL_DETAILS_QUERY);
   expect(asked).toContain("commits.nodes.commit.checkSuites.nodes.checkRuns.nodes.conclusion");
-  expect(keys(z.toJSONSchema(associatedDetails))).toEqual(asked);
+  expect(keys(z.toJSONSchema(pullDetailsSchema))).toEqual(asked);
 });
