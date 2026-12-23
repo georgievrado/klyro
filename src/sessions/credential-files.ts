@@ -1,23 +1,12 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
+import { z } from "zod";
 import { type Clock, systemClock } from "../clock.js";
 import { isNotFound, writeFileAtomic } from "../fsutil.js";
 import { withLock } from "../lock.js";
-import type { Env } from "../paths.js";
+import { credentialFilesFile, type Env } from "../paths.js";
 import { Refusal } from "../refusal.js";
 import { RUNTIME_ENV_CREDENTIALS } from "../runtimes/credentials.js";
-
-/**
- * The runtimes' credential files whose folder a variable names, such as
- * `$CODEX_HOME/auth.json`. Sessions do not get these variables, and a command
- * a session runs could set them, so every check reads the paths from a file in
- * `<state>/sessions/`, which each session's deny rules cover. `klyro install`
- * and each session start add to it what their own environment names, and
- * nothing is taken off: an old folder may still hold a sign-in.
- */
-export function credentialFilesFile(stateDir: string): string {
-  return join(stateDir, "sessions", "credential-files.json");
-}
 
 /** Control characters, and those a deny rule reads as a pattern. */
 export const PATTERN_CHARACTERS = /[\x00-\x1f*?[\]\\]/;
@@ -30,6 +19,8 @@ function namedBy(env: Env): string[] {
   });
 }
 
+const recordSchema = z.array(z.string().refine((path) => isAbsolute(path)));
+
 /** The recorded paths; none without a file. Throws on a file it cannot read, so a caller never takes it for "none". */
 function recorded(stateDir: string): string[] {
   const file = credentialFilesFile(stateDir);
@@ -40,16 +31,17 @@ function recorded(stateDir: string): string[] {
     if (isNotFound(error)) return [];
     throw error;
   }
-  let paths: unknown;
+  let json: unknown;
   try {
-    paths = JSON.parse(text);
+    json = JSON.parse(text);
   } catch {
     // Refused below, as any other content is.
   }
-  if (!Array.isArray(paths) || !paths.every((path): path is string => typeof path === "string" && isAbsolute(path))) {
+  const read = recordSchema.safeParse(json);
+  if (!read.success) {
     throw new Refusal(`${file} is not a list of credential files; delete it, then run \`klyro install\` in a shell that has your usual environment`);
   }
-  return paths;
+  return read.data;
 }
 
 /** The credential files `env` names that are not recorded yet. */

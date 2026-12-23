@@ -4,7 +4,6 @@ import { join, resolve } from "node:path";
 import { Refusal } from "../refusal.js";
 import { RUNTIME_CREDENTIAL_PATHS } from "../runtimes/credentials.js";
 import { safeText } from "../text.js";
-import { credentialFiles } from "./credential-files.js";
 import { codeOf, nodeSafeFileSystem, readVerified, type SafeFileHandle, type SafeFileSystem } from "./safe-read.js";
 
 /**
@@ -158,6 +157,8 @@ export const nodeCheckFileSystem: CheckFileSystem = nodeSafeFileSystem;
  * credential files, never one the caller's environment names.
  */
 export async function protectedReadPathsFor(input: { readonly stateDir: string; readonly configDir: string; readonly home?: string }): Promise<string[]> {
+  // Loaded here, not above: the guard loads this file on every tool call.
+  const { credentialFiles } = await import("./credential-files.js");
   const realOf = async (path: string) => realpath(path).catch(() => path);
   const { stateDir, configDir } = input;
   return protectedReadPaths({
