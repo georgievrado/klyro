@@ -2,6 +2,9 @@
 import { z } from "zod";
 import { RateLimitedError } from "../tracker/tracker.js";
 
+/** How long one request to Linear may take. */
+const TIMEOUT_SECONDS = 20;
+
 /** A GraphQL operation that takes the variables `V`, with the shape of its answer's data. */
 export interface LinearOperation<T, V = Readonly<Record<string, unknown>>> {
   readonly query: string;
@@ -54,7 +57,7 @@ function rateLimited(status: number, body: unknown): boolean {
 function unreachable(error: unknown): Error {
   const { name, cause } = error as { name?: unknown; cause?: { code?: unknown } };
   const code = typeof cause?.code === "string" && /^[A-Z][A-Z0-9_]*$/.test(cause.code) ? ` (${cause.code})` : "";
-  return new Error(name === "TimeoutError" ? "Linear did not answer in 20 seconds" : `Could not reach Linear${code}`);
+  return new Error(name === "TimeoutError" ? `Linear did not answer in ${TIMEOUT_SECONDS} seconds` : `Could not reach Linear${code}`);
 }
 
 /** Sends one operation and returns its data; throws unless the whole answer has the expected shape. */
@@ -62,7 +65,7 @@ export async function linearQuery<T, V>(key: string, { query, schema }: LinearOp
   const response = await request("https://api.linear.app/graphql", {
     method: "POST",
     redirect: "error",
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.timeout(TIMEOUT_SECONDS * 1_000),
     headers: { Authorization: key, "Content-Type": "application/json" },
     body: JSON.stringify({ query, variables }),
   }).catch((error: unknown) => {

@@ -12,7 +12,7 @@ import { marksFor } from "../tracker/marks.js";
 import { type ListedTicket, type ResultComment, type SetStatusOptions, StatusConflictError, type TicketBrief, TicketNotFoundError, type TicketText, type TicketWithParent, type Tracker } from "../tracker/tracker.js";
 import { type LinearOperation, linearQuery, readPages } from "./client.js";
 import type { LinearSetup, Mapping } from "./config.js";
-import { type IssueChange, type LinearIssue, type LinearIssueDetail, type LinearTicketIssue, operations } from "./operations.js";
+import { ISSUE_LABELS_PAGE, type IssueChange, type LinearIssue, type LinearIssueDetail, type LinearTicketIssue, operations, TEAM_LABELS_PAGE } from "./operations.js";
 import { linearRef } from "./refs.js";
 
 const marks = marksFor("linear");
@@ -82,7 +82,7 @@ export class LinearTracker implements Tracker {
     } else if (other !== undefined) {
       statusProblem = `the label "${other}" names another state than "${state}"; remove it`;
     } else if (issue.labels.pageInfo.hasNextPage) {
-      statusProblem = "the issue has more than 50 labels, too many to read its status; remove some";
+      statusProblem = `the issue has more than ${ISSUE_LABELS_PAGE} labels, too many to read its status; remove some`;
     }
     const blockedBy: Blocker[] = [];
     let blockersUnread = issue.inverseRelations.pageInfo.hasNextPage ? 1 : 0;
@@ -177,7 +177,7 @@ export class LinearTracker implements Tracker {
     const found = team.labels.nodes.find((label) => label.name === name);
     if (found) return found.id;
     if (team.labels.pageInfo.hasNextPage) {
-      throw new Error(`The Linear team has more than 250 labels and ${name} is not among those read; add it to the issue in Linear`);
+      throw new Error(`The Linear team has more than ${TEAM_LABELS_PAGE} labels and ${name} is not among those read; add it to the issue in Linear`);
     }
     const { issueLabelCreate: result } = await this.api(operations.createLabel, { input: { teamId, name, color: "#5865F2" } });
     return result.issueLabel.id;

@@ -335,13 +335,21 @@ function readProviders(deps: ContextDeps): Promise<KlyroConfig["providers"] | Er
   return loadConfig(deps.paths.configFile).then(({ config }) => config.providers, (error: Error) => error);
 }
 
-/** The track service of a process that keeps running: built on first use, and again once the owner changes the Linear mapping or key. */
+/** How long a kept track service goes without a look at the Linear settings on disk. */
+const LINEAR_REREAD_MS = 5_000;
+
+/** The track service of a process that keeps running: built on first use, and again within seconds of the owner changing the Linear mapping or key. */
 function keptTrackService(deps: ContextDeps, client: () => Promise<GitHubClient>): () => Promise<TrackService> {
+  const clock = deps.clock ?? systemClock;
   let kept: { settings: string; service: TrackService } | undefined;
+  let checkedAt = 0;
   return async () => {
+    const now = clock.now();
+    if (kept !== undefined && now - checkedAt < LINEAR_REREAD_MS) return kept.service;
     const [signedIn, providers] = await Promise.all([client(), readProviders(deps)]);
     const settings = linearSettings(deps.paths.configDir, providers);
     if (kept?.settings !== settings) kept = { settings, service: trackServiceFor(deps, signedIn, linearSetup(deps.paths, providers)) };
+    checkedAt = now;
     return kept.service;
   };
 }

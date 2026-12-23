@@ -3,7 +3,7 @@ import { type ChangeRef, formatChangeRef, formatTicketRef, type TicketRef, ticke
 import { readIssues } from "./batch.js";
 import type { GitHubClient } from "./client.js";
 import { type GqlRollup, newestCheckTime, newestEpoch, rollupChecks } from "./rollup.js";
-import { ASSOCIATED_PULL_QUERY, associatedDetailsSchema, associatedPullSchema, type GqlCheckSuite, type GqlCheckSuites, type GqlListed, type GqlPull, type GqlReview, PULL_DETAILS_QUERY } from "./pull-details.js";
+import { ASSOCIATED_PULL_QUERY, associatedDetailsSchema, associatedPullSchema, type GqlCheckSuite, type GqlCheckSuites, type GqlListed, type GqlPull, type GqlReview, PULL_DETAILS_QUERY, REVIEWS_PAGE } from "./pull-details.js";
 import { changeFromParts, githubParts, parseRepo, refFromNameWithOwner } from "./refs.js";
 import type { PullFile } from "../pipeline/dependencies.js";
 import { BranchNotFoundError, ChangeRefusedError, ChangeWriteUnconfirmedError } from "../codehost/codehost.js";
@@ -180,7 +180,7 @@ export async function fetchAssociatedPulls(
     }
     const pull = read.data;
     if (pull.latestOpinionatedReviews.pageInfo.hasNextPage || pull.reviewThreads.pageInfo.hasNextPage) {
-      throw new ChangeRefusedError(change.ref, change.headSha, "too-many-reviews", "has more than 100 reviews or review threads, so Klyro cannot read them all; merge it yourself or open a new PR");
+      throw new ChangeRefusedError(change.ref, change.headSha, "too-many-reviews", `has more than ${REVIEWS_PAGE} reviews or review threads, so Klyro cannot read them all; merge it yourself or open a new PR`);
     }
     pulls.push({ ...toPull(pull), closesCount: 1 });
   }

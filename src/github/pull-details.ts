@@ -10,6 +10,9 @@ import { ROLLUP_CONTEXTS_FIELDS } from "./rollup.js";
 const CHECK_SUITES_PER_HEAD = 10;
 const CHECK_RUNS_PER_SUITE = 20;
 
+/** The most reviews, and the most review threads, read of one pull request. */
+export const REVIEWS_PAGE = 100;
+
 /**
  * One pull request with its checks, reviews and threads. GitHub charges by
  * the connections a query could return, so the same fields asked for up to
@@ -29,8 +32,8 @@ query KlyroPullDetails($owner: String!, $repo: String!, $number: Int!, $withChec
           nodes { app { databaseId } checkRuns(first: ${CHECK_RUNS_PER_SUITE}, filterBy: {checkType: LATEST}) { totalCount nodes { databaseId name status conclusion } } }
         } } } }
       closingIssuesReferences(first: 1) { totalCount }
-      latestOpinionatedReviews(first: 100, writersOnly: true) { pageInfo { hasNextPage } nodes { id submittedAt state author { __typename login } commit { oid } } }
-      reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved comments(first: 1) { nodes { author { __typename login } } } } }
+      latestOpinionatedReviews(first: ${REVIEWS_PAGE}, writersOnly: true) { pageInfo { hasNextPage } nodes { id submittedAt state author { __typename login } commit { oid } } }
+      reviewThreads(first: ${REVIEWS_PAGE}) { pageInfo { hasNextPage } nodes { id isResolved comments(first: 1) { nodes { author { __typename login } } } } }
       timelineItems(last: 1, itemTypes: [READY_FOR_REVIEW_EVENT, REVIEW_DISMISSED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT, REOPENED_EVENT]) { nodes {
         ... on ReadyForReviewEvent { createdAt } ... on ReviewDismissedEvent { createdAt } ... on HeadRefForcePushedEvent { createdAt }
         ... on BaseRefChangedEvent { createdAt } ... on AutomaticBaseChangeSucceededEvent { createdAt } ... on ReopenedEvent { createdAt }

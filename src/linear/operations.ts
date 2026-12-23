@@ -63,10 +63,15 @@ interface Input<Fields> {
   readonly input: Fields;
 }
 
+/** The most labels read of one issue. */
+export const ISSUE_LABELS_PAGE = 50;
+/** The most labels read of the team. */
+export const TEAM_LABELS_PAGE = 250;
+
 const PAGE_INFO = "pageInfo { hasNextPage endCursor }";
 const ISSUE_FIELDS = "id identifier title updatedAt state { name } parent { identifier } team { id }";
 const TICKET_FIELDS = `${ISSUE_FIELDS}
-  labels(first: 50) { nodes { id name } ${PAGE_INFO} }
+  labels(first: ${ISSUE_LABELS_PAGE}) { nodes { id name } ${PAGE_INFO} }
   inverseRelations(first: 25) { nodes { type issue { identifier state { type } } } ${PAGE_INFO} }`;
 const DETAIL_FIELDS = `${TICKET_FIELDS}
   description creator { id } documentContent { id updatedAt }
@@ -85,7 +90,7 @@ export const operations = {
   ),
   labels: operation<ById>()(
     z.object({ team: z.object({ labels: pageOf(withName) }) }),
-    `query Labels($id: String!) { team(id: $id) { labels(first: 250) { nodes { id name } ${PAGE_INFO} } } }`,
+    `query Labels($id: String!) { team(id: $id) { labels(first: ${TEAM_LABELS_PAGE}) { nodes { id name } ${PAGE_INFO} } } }`,
   ),
   createLabel: operation<Input<{ teamId: string; name: string; color: string }>>()(
     z.object({ issueLabelCreate: z.object({ success: z.literal(true), issueLabel: withId }) }),
