@@ -264,7 +264,7 @@ export class LinearTracker implements Tracker {
     const edit = d.history.nodes.find(h => h.descriptionUpdatedBy?.length)?.descriptionUpdatedBy;
     const last = edit ? (edit.length === 1 ? edit[0]?.id : undefined) : d.history.pageInfo.hasNextPage ? undefined : d.creator?.id;
     const editor = known === this.revision(d) ? viewer : last === viewer ? undefined : last;
-    return { body: d.description ?? "", closed, status: { status }, viewer, ...(editor ? { editor } : {}) };
+    return { body: d.description ?? "", closed, status: { status }, viewer, ...(editor ? { editor } : {}), ...(d.creator ? { author: d.creator.id } : {}) };
   }
 
   /** One request per ticket: an install has one Linear team, and its board is small. */
