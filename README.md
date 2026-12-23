@@ -21,7 +21,7 @@
 
 ---
 
-Klyro runs Claude Code sessions on your Mac or Linux box and takes tickets from a brief to a merged change. Today tickets are GitHub issues and changes are GitHub pull requests. Scheduled scripts do the routine work without model calls: claiming tickets, following CI, merging what is green and approved. A manager session per track writes the briefs, and a worker session per ticket delivers one PR. When a session needs you, it posts a decision to a local inbox instead of waiting in a chat, and keeps working on what it can.
+Klyro runs Claude Code sessions on your Mac or Linux box and takes tickets from a brief to a merged change. Tickets are GitHub issues, or Linear issues if you choose, and changes are GitHub pull requests. Scheduled scripts do the routine work without model calls: claiming tickets, following CI, merging what is green and approved. A manager session per track writes the briefs, and a worker session per ticket delivers one PR. When a session needs you, it posts a decision to a local inbox instead of waiting in a chat, and keeps working on what it can.
 
 **Klyro is built with Klyro.** Its own features run as a track in this repository: a Klyro manager writes the briefs, and Klyro workers open the pull requests. [The track](https://github.com/klyro-sh/klyro/issues/147) shows what it is working on.
 

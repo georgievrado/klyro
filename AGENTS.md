@@ -1,6 +1,6 @@
 # Klyro: context for agents and reviewers
 
-Klyro is an AI coding factory on your own machine, with the AI, the tracker and the code host as pluggable providers. Today it runs Claude Code sessions and takes GitHub issues from a brief to a merged pull request. [README.md](README.md) says how to install and use it. [SPEC.md](SPEC.md) is the source of truth for scope: a change that goes beyond it updates SPEC.md first.
+Klyro is an AI coding factory on your own machine, with the AI, the tracker and the code host as pluggable providers. Today it runs Claude Code sessions and takes GitHub or Linear issues from a brief to a merged pull request. [README.md](README.md) says how to install and use it. [SPEC.md](SPEC.md) is the source of truth for scope: a change that goes beyond it updates SPEC.md first.
 
 - Never work in the clone Klyro is installed from (`readlink -f "$(which klyro)"` names its `dist/bin.js`): the `klyro` command, the scheduled jobs and every session's plugin run from it, and `klyro update` stops on another branch or on local changes. Do not switch its branch, edit its files, move `main` or build there. If that is where you are, make a worktree beside it before the first edit: `git fetch`, then `git worktree add -b <branch> ../klyro-<name> origin/main`, with no slash in `<name>`. A Klyro worker already has its own worktree and makes none.
 - Build and test only through Zuke: `./zuke` runs the full check CI runs. There are no npm scripts.

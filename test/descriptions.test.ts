@@ -17,7 +17,7 @@ import { runtimeDisplayNames } from "./runtime-names.js";
  */
 
 const TAGLINE = "An AI coding factory on your own machine, with the AI, the tracker and the code host as pluggable providers.";
-const INTRO = `Klyro is ${TAGLINE.replace(/^An/, "an")} Today it runs Claude Code sessions and takes GitHub issues from a brief to a merged pull request.`;
+const INTRO = `Klyro is ${TAGLINE.replace(/^An/, "an")} Today it runs Claude Code sessions and takes GitHub or Linear issues from a brief to a merged pull request.`;
 const DESCRIPTION = `${TAGLINE} It takes tickets from a brief to a merged change.`;
 const PLANNED = "Codex, Gemini CLI and local models are planned in [klyro-sh/klyro#272](https://github.com/klyro-sh/klyro/issues/272) and not supported yet.";
 
@@ -148,7 +148,7 @@ describe('the README\'s "Providers"', () => {
     ["rows", "| Tracker |", "| Tracker | x |\n| Other |"],
     ["AI runtime: docs/runtimes/claude-code.md", "| [Claude Code](docs/runtimes/claude-code.md) |", "| Claude Code |"],
     ["AI runtime: docs/runtimes.md", "| [docs/runtimes.md](docs/runtimes.md) |\n| Tracker", "| docs/runtimes.md |\n| Tracker"],
-    ["Tracker: docs/providers.md", "| GitHub Issues | [docs/providers.md](docs/providers.md) |", "| GitHub Issues | docs/providers.md |"],
+    ["Tracker: docs/providers.md", "(optional) | [docs/providers.md](docs/providers.md) |", "(optional) | docs/providers.md |"],
     ["Code host: docs/providers.md", "| GitHub | [docs/providers.md](docs/providers.md) |", "| GitHub | docs/providers.md |"],
     ["SPEC.md#providers", "(SPEC.md#providers)", "(SPEC.md)"],
     ["planned sentence", "and not supported yet.", "and supported."],
