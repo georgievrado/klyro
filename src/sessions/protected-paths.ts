@@ -16,6 +16,7 @@ import { codeOf, nodeSafeFileSystem, readVerified, type SafeFileHandle, type Saf
  * it.
  */
 
+/** Files a worker may read but must never change: a token in them reaches every later build. */
 export const PROTECTED_WRITES: readonly string[] = ["~/.npmrc", "~/.yarnrc.yml", "~/.gitconfig", "~/.config/git"];
 
 /**

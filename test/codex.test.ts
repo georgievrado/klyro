@@ -1,8 +1,8 @@
 import { link, mkdir, realpath, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { parseConfig } from "../src/config.js";
-import { codexProbe } from "../src/runtimes/codex/cli.js";
+import { codexProbe, MIN_CODEX_VERSION } from "../src/runtimes/codex/cli.js";
 import { resolveRuntime } from "../src/runtimes/index.js";
 import { codexTranscripts, usageLines } from "../src/runtimes/codex/transcripts.js";
 import { tempDir } from "./helpers.js";
@@ -20,9 +20,9 @@ it("denies Codex credentials in the shared runtime renderer", () => {
   expect(settings.argv).toEqual(expect.arrayContaining([expect.stringContaining('.codex/auth.json"="deny"')]));
 });
 
-it("uses the role rules, lifecycle hooks and native approval policy", async () => {
+it("launches with the owner additions, lifecycle hooks and native approval policy", () => {
   const runtime = resolveRuntime(parseConfig({ runtimes: { cx: { kind: "codex" } } }), "cx");
-  const input = { name: "klyro-worker-test", settingsFile: "/data/settings", pluginDir: join(import.meta.dirname, "../plugin"), model: null, effort: "high", appendSystemPrompt: "owner additions" };
+  const input = { name: "klyro-worker-test", settingsFile: "/data/settings", pluginDir: null, model: null, effort: "high", appendSystemPrompt: "owner additions" };
   const args = runtime.launchArgs(input);
   expect(runtime.parseLaunchArgs(args)).toMatchObject(input);
   expect(runtime.parseLaunchArgs([...args, "--extra"])).toBeUndefined();
@@ -57,20 +57,6 @@ it("resumes only a thread with matching Codex session metadata and folder", asyn
   expect(await source.conversation(path, "/other")).toHaveProperty("fail");
 });
 
-it("requires enabled, trusted hooks for the actual Klyro executable", async () => {
-  const { pendingHooks } = await import("../src/runtimes/codex/trust.js");
-  const hooks = ["sessionStart", "userPromptSubmit", "preToolUse", "stop"].map((eventName, i) => ({
-    eventName, source: "sessionFlags", enabled: true, trustStatus: "trusted", matcher: null,
-    command: (eventName === "preToolUse" ? "" : "KLYRO_HOOK_RUNTIME=codex ") + "'node' 'bin' hook " + ["session-start", "prompt", "guard-codex", "stop"][i],
-  }));
-  expect(pendingHooks(hooks, "node", "bin")).toEqual([]);
-  expect(pendingHooks(hooks, "node", "other")).toHaveLength(4);
-  hooks[0]!.enabled = false;
-  hooks[1]!.trustStatus = "modified";
-  hooks[2]!.trustStatus = "untrusted";
-  expect(pendingHooks(hooks.slice(0, 3), "node", "bin")).toHaveLength(4);
-});
-
 it("reads incremental usage once and separates cached input", () => {
   const tokens = { input_tokens: 100, cached_input_tokens: 75, output_tokens: 10 };
   const line = JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: { last_token_usage: tokens, total_token_usage: tokens } } });
@@ -97,6 +83,54 @@ it("uses a separate read-only one-shot process and rejects any tool activity", a
   expect(await ask(false)).toEqual({ ok: true, reply: "answer" });
   expect(await ask(true)).toMatchObject({ ok: false });
   for (const variant of ["missing", "multiple", "empty", "invalid"]) expect(await ask(false, variant)).toMatchObject({ ok: false });
+});
+
+describe("the one-shot answer", () => {
+  const started = [{ type: "thread.started" }, { type: "turn.started" }];
+  const completed = { type: "turn.completed" };
+  const item = (type: string, rest: object = {}) => ({ type: "item.completed", item: { type, ...rest } });
+  const message = (text: string, phase?: string) => item("agent_message", { text, ...(phase === undefined ? {} : { phase }) });
+  const ask = (events: readonly object[], result: { code?: number; stderr?: string } = {}) => {
+    const runtime = resolveRuntime(parseConfig({ runtimes: { cx: { kind: "codex" } } }), "cx");
+    const stdout = events.map((event) => JSON.stringify(event) + "\n").join("");
+    return runtime.ask(async () => ({ code: 0, stderr: "", ...result, stdout }), { prompt: "question", model: null, env: {}, timeoutMs: 2000 });
+  };
+  const refused = { ok: false, error: "Incomplete Codex reply or unexpected tool activity" };
+
+  it("takes one message without a phase, as Codex before 0.176.0 prints it", async () => {
+    expect(await ask([...started, item("reasoning", { text: "hm" }), message("answer"), completed])).toEqual({ ok: true, reply: "answer" });
+    expect(await ask([...started, message("looking", "commentary"), message("answer"), completed])).toEqual({ ok: true, reply: "answer" });
+  });
+
+  it("takes the message marked final over one without a phase", async () => {
+    expect(await ask([...started, message("looking"), message("answer", "final_answer"), completed])).toEqual({ ok: true, reply: "answer" });
+  });
+
+  it("refuses two messages without a phase, only commentary, and an answer that is not last", async () => {
+    expect(await ask([...started, message("one"), message("two"), completed])).toEqual(refused);
+    expect(await ask([...started, message("looking", "commentary"), completed])).toEqual(refused);
+    expect(await ask([...started, message("answer"), item("reasoning", { text: "hm" }), completed])).toEqual(refused);
+  });
+
+  it("ignores a warning, a deprecation, a reroute and a retried request, wherever they come", async () => {
+    const warning = item("error", { message: "model rerouted" });
+    const retried = { type: "error", message: "stream disconnected, retrying" };
+    const events = [warning, started[0]!, warning, started[1]!, warning, retried, message("answer", "final_answer"), warning, completed, warning];
+    expect(await ask(events)).toEqual({ ok: true, reply: "answer" });
+  });
+
+  it.each(["command_execution", "file_change", "mcp_tool_call", "collab_tool_call", "web_search", "todo_list"])("refuses a turn with %s, also beside a warning", async (tool) => {
+    expect(await ask([...started, item("error", { message: "w" }), item(tool), message("answer", "final_answer"), completed])).toEqual(refused);
+  });
+
+  it("refuses a turn that failed, and one that only reported an error", async () => {
+    expect(await ask([...started, message("answer"), { type: "turn.failed", error: { message: "x" } }])).toEqual(refused);
+    expect(await ask([...started, { type: "error", message: "x" }, completed])).toEqual(refused);
+  });
+
+  it("names the exit code and the last line of stderr", async () => {
+    expect(await ask([], { code: 2, stderr: "first\nunexpected argument\n" })).toEqual({ ok: false, error: "codex exited 2: unexpected argument" });
+  });
 });
 
 it("recognizes trust and permission prompts without granting trust", () => {
@@ -197,10 +231,20 @@ it("reports parsed readiness without returning account details or inferring sign
     code: 0, stdout: args[0] === "--version" ? "codex-cli 0.177.4" : "", stderr: args[0] === "login" ? message : "",
   }));
   expect(await probe("Logged in using ChatGPT alice@example.org")).toEqual({
-    installed: true, version: "0.177.4", versionOk: true, requirement: null, signedIn: true,
+    installed: true, version: "0.177.4", versionOk: true, requirement: `${MIN_CODEX_VERSION} or newer`, signedIn: true,
   });
   expect((await probe("unrecognized")).signedIn).toBeNull();
   expect((await probe("Not logged in")).signedIn).toBe(false);
+});
+
+it("calls a CLI below the minimum version too old, comparing numbers, not text", async () => {
+  const versionOk = async (version: string) => (await codexProbe("codex", async (_, args) => ({ code: 0, stdout: args[0] === "--version" ? `codex-cli ${version}` : "Logged in", stderr: "" }))).versionOk;
+  const [major, minor] = MIN_CODEX_VERSION.split(".").map(Number) as [number, number];
+  expect(await versionOk(MIN_CODEX_VERSION)).toBe(true);
+  expect(await versionOk(`${major + 1}.0.0`)).toBe(true);
+  expect(await versionOk(`${major}.${minor - 1}.9`)).toBe(false);
+  expect(await versionOk(`${major}.99.0`)).toBe(false);
+  expect(await versionOk("unknown")).toBeNull();
 });
 
 it("keeps one-shots offline and requires the native proxy for an explicit host list", async () => {

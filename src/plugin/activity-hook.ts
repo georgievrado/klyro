@@ -13,6 +13,7 @@ import { onStop, updateWait, waitLock } from "../sessions/wait.js";
  */
 export const ACTIVITY_HOOKS: ReadonlySet<string> = new Set(["notification", "stop", "session-end"]);
 
+/** The adapter of the runtime that runs the hook. Codex's launch command names itself in `KLYRO_HOOK_RUNTIME`; Claude Code's plugin sets nothing. */
 export function lifecycleHooks(env: Env) {
   return env.KLYRO_HOOK_RUNTIME === "codex" ? codexHooksAdapter : CLAUDE_CODE_HOOKS;
 }

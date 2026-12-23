@@ -1,6 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { join } from "node:path";
-import { CLONE_ROOT } from "../src/root.js";
 import { parseConfig } from "../src/config.js";
 import { type AgentRuntime, type LaunchInput, resolveRuntime } from "../src/runtimes/index.js";
 
@@ -94,8 +92,8 @@ launchContract({
 });
 
 const codex = resolveRuntime(parseConfig({ runtimes: { cx: { kind: "codex" } } }), "cx");
-const codexInput = { ...input, pluginDir: join(CLONE_ROOT, "plugin"), model: "test-model" };
-// Paths, role files and the native profile depend on the host. Pin the protocol
+const codexInput = { ...input, pluginDir: null, model: "test-model" };
+// Paths and the native profile depend on the host. Pin the protocol
 // separately and check the full saved command survives resume unchanged.
 const saved = codex.launchArgs(codexInput);
 it("launches Codex with the native workspace profile, explicit approval mode and all four session hooks", () => {
@@ -105,7 +103,7 @@ it("launches Codex with the native workspace profile, explicit approval mode and
     "--ask-for-approval", "on-request", "--model", "test-model",
     "-c", 'model_reasoning_effort="high"',
     "-c", "project_doc_max_bytes=131072", "-c", 'project_doc_fallback_filenames=["CLAUDE.md","CLAUDE.MD"]',
-    "-c", expect.stringMatching(/^developer_instructions="# Klyro rules/),
+    "-c", expect.stringMatching(/^developer_instructions="-- owner's instructions/),
     "-c", expect.stringMatching(/^klyro_launch=/),
     "-c", expect.stringMatching(/^hooks\.SessionStart=/),
     "-c", expect.stringMatching(/^hooks\.UserPromptSubmit=/),

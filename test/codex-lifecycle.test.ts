@@ -1,7 +1,9 @@
+import { join } from "node:path";
 import { expect, it } from "vitest";
 import { lifecycleHooks } from "../src/plugin/activity-hook.js";
-import { hookCommands } from "../src/runtimes/codex/cli.js";
+import { HOOK_COMMANDS } from "../src/runtimes/codex/cli.js";
 import { codexHooksAdapter as hooks } from "../src/runtimes/codex/hooks.js";
+import { CLONE_ROOT } from "../src/root.js";
 
 const transcriptPath = "/work/session.jsonl";
 const prompt = "  first line\nsecond line  ";
@@ -11,9 +13,7 @@ it.each([
   ["UserPromptSubmit", "prompt", { kind: "prompt", text: prompt }],
   ["Stop", "stop", { kind: "stop" }],
 ] as const)("maps %s to the registered activity and reply", (event, name, expected) => {
-  expect(hookCommands("node", "bin").filter((entry) => entry.event === event)).toEqual([
-    { event, command: "KLYRO_HOOK_RUNTIME=codex 'node' 'bin' hook " + name, matcher: undefined },
-  ]);
+  expect(HOOK_COMMANDS[event]).toBe(`KLYRO_HOOK_RUNTIME=codex '${join(CLONE_ROOT, "plugin", "bin", "klyro")}' hook ${name}`);
   const stdin = JSON.stringify({ hook_event_name: event, transcript_path: transcriptPath, source: "resume", prompt });
   expect(lifecycleHooks({ KLYRO_HOOK_RUNTIME: "codex" })).toBe(hooks);
   expect(lifecycleHooks({})).not.toBe(hooks);

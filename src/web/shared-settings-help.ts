@@ -348,8 +348,8 @@ const CONFIG_HELP: SettingsHelp = {
   },
   runtimes: {
     title: "Runtimes",
-    what: "The AI runtimes Klyro may run, by id, such as { \"claude-code\": { \"kind\": \"claude-code\", \"command\": \"/opt/claude\" } }. Each has a kind (today only claude-code) and that kind's settings. The id claude-code exists without an entry, with Claude Code's defaults.",
-    when: "Add an entry to change how Claude Code runs, or to configure a second install under another id.",
+    what: "The AI runtimes Klyro may run, by id, such as { \"claude-code\": { \"kind\": \"claude-code\", \"command\": \"/opt/claude\" } }. Each has a kind, claude-code or codex, and that kind's settings: codex has only command, and can answer only the decision inbox's blind pick. The id claude-code exists without an entry, with Claude Code's defaults.",
+    when: "Add an entry to change how Claude Code runs, to configure a second install under another id, or to add Codex for the blind pick.",
     default: "{}: only claude-code, with its defaults.",
     risk: "high",
     confirm: { text: "This changes which program every session on these runtimes runs and with what permissions, and it can turn Klyro's guard off. Change the runtimes?" },

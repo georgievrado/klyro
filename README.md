@@ -83,15 +83,28 @@ flowchart LR
 
 ## Providers
 
-Klyro works through three providers. Each has one implementation today, and only that one is supported.
+Klyro works through three providers. Claude Code, GitHub Issues and GitHub are the defaults. Codex CLI is in preview, for the decision inbox's blind pick only.
 
 | Provider | What it does | Ships today | Add one |
 | --- | --- | --- | --- |
-| AI runtime | Runs the sessions, their helper agents and one-shot model calls. | [Claude Code](docs/runtimes/claude-code.md) | [docs/runtimes.md](docs/runtimes.md) |
+| AI runtime | Runs the sessions, their helper agents and one-shot model calls. | [Claude Code](docs/runtimes/claude-code.md); [Codex CLI](docs/runtimes/codex.md) for the blind pick | [docs/runtimes.md](docs/runtimes.md) |
 | Tracker | Holds the tracks and their tickets. | GitHub Issues | [docs/providers.md](docs/providers.md) |
 | Code host | Holds the branches, changes, checks and reviews. | GitHub | [docs/providers.md](docs/providers.md) |
 
-A role can run on its own runtime: set `sessions.<role>.runtime`. Codex, Gemini CLI and local models are planned in [klyro-sh/klyro#272](https://github.com/klyro-sh/klyro/issues/272) and not supported yet.
+A role can run on its own runtime: set `sessions.<role>.runtime`. Today every role needs Claude Code. Sessions on Codex, Gemini CLI and local models are planned in [klyro-sh/klyro#272](https://github.com/klyro-sh/klyro/issues/272) and not supported yet.
+
+### Codex CLI preview
+
+Codex CLI can give the second opinion on a decision, the blind pick. Sign in to it, add these keys to `~/.config/klyro/config.json`, and run `klyro doctor`:
+
+```json
+{
+  "runtimes": { "cx": { "kind": "codex", "command": "codex" } },
+  "inbox": { "blindPickRuntime": "cx", "blindPickModel": null }
+}
+```
+
+Managers, workers, the triage and helpers do not run on Codex: Klyro refuses to start them. [The Codex page](docs/runtimes/codex.md) says what Codex receives and how to go back.
 
 [SPEC.md "Providers"](SPEC.md#providers) describes what each provider does and where it is chosen.
 
@@ -312,6 +325,7 @@ Before you open a pull request:
 | [AGENTS.md](AGENTS.md) | The architecture, the code map, and the conventions for people and agents working on Klyro. |
 | [docs/runtimes.md](docs/runtimes.md) | How to add an AI runtime. |
 | [docs/runtimes/claude-code.md](docs/runtimes/claude-code.md) | The Claude Code runtime: what it needs, its settings, and how to run a second install. |
+| [docs/runtimes/codex.md](docs/runtimes/codex.md) | The Codex CLI preview: how to let it answer the blind pick, what it can see, and how to go back. |
 | [`plugin/rules/KLYRO-RULES.md`](plugin/rules/KLYRO-RULES.md) | The rules every Klyro session starts with. |
 | [`api/openapi.json`](api/openapi.json) | The HTTP API, generated from the server's routes and schemas. |
 | [`changes/`](changes/README.md) | One changelog entry per pull request, shown on the Updates page. |
@@ -323,18 +337,3 @@ Klyro is heavily influenced by Devflow, an internal project at Payhawk created b
 ## License
 
 Klyro is released under the [MIT License](LICENSE).
-
-### Codex CLI preview
-
-See the [Codex setup guide](docs/runtimes/codex.md) for verification, troubleshooting and rollback.
-
-Claude Code remains the default. To try the existing one-shot blind pick with a signed-in Codex CLI, merge these keys into your configuration and run `klyro doctor`.
-
-```json
-{
-  "runtimes": { "cx": { "kind": "codex", "command": "codex" } },
-  "inbox": { "blindPickRuntime": "cx", "blindPickModel": null }
-}
-```
-
-Doctor checks the CLI, sign-in and native file isolation using disposable files. The Codex profile denies protected reads and disables direct command network access. The preview guard checks shell commands and all file paths in a Codex patch. Unrecognized tools are refused. Interactive manager, worker, triage and helper sessions remain unavailable pending full policy enforcement and the shared runtime suite. No hook or folder trust is granted automatically. Codex does not load Claude plugins or accept Claude permission modes. Keep the existing independent review and security gates.

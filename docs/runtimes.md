@@ -1,6 +1,6 @@
 # Adding an AI runtime
 
-Klyro runs every session, helper agent and one-shot model call through one interface, and adding a runtime means implementing it, registering its kind and passing the contract suite. [Claude Code](runtimes/claude-code.md) is the only implementation today. [SPEC.md "AI runtime"](../SPEC.md#ai-runtime) is the reference for what each operation does; trackers and code hosts have [a guide of their own](providers.md).
+Klyro runs every session, helper agent and one-shot model call through one interface, and adding a runtime means implementing it, registering its kind and passing the contract suite. [Claude Code](runtimes/claude-code.md) is the default. [Codex CLI](runtimes/codex.md) is a first version that answers only the blind pick. [SPEC.md "AI runtime"](../SPEC.md#ai-runtime) is the reference for what each operation does; trackers and code hosts have [a guide of their own](providers.md).
 
 ## The interface
 
@@ -61,14 +61,14 @@ Change these by hand too:
 - `KnownRuntime` in `src/runtimes/index.ts`: add the kind's runtime type to the union.
 - `runtimeEntry`, `RuntimeEntry` and `runtimeEntries` in `src/config.ts`: the kind's settings in the config file, their resolved type and their defaults.
 - `CREDENTIAL_SEGMENT` in `src/plugin/hooks.ts`: the guard's own credential pattern. Add the kind's credential files.
-- `PASSED_ENV` in `src/platform/index.ts`: only for a CLI whose config folder a variable names, as `CLAUDE_CONFIG_DIR` does for Claude Code.
+- `PASSED_ENV` in `src/platform/index.ts`: only for a CLI whose config folder a variable names, as `CLAUDE_CONFIG_DIR` does for Claude Code and `CODEX_HOME` for Codex.
 - The `runtimes` help in `src/web/shared-settings-help.ts`: it names the kinds and their settings.
 
 No compile error catches a missing entry in `CREDENTIAL_SEGMENT`. Check it yourself and name it in the PR.
 
 Every file under `src/runtimes/` is already on the `KLYRO_EXTRAS` list in `src/pipeline/sensitive-paths.ts`, so the clerk asks the owner before it merges a new runtime.
 
-The config entry and the `RUNTIMES` constructors take Claude Code's settings today, so the first other kind must also change those types.
+`runtimeEntry` lists every kind's settings, and a refinement beside it refuses the ones a kind does not have. `RuntimeEntry` and `RUNTIMES` give each kind its own settings type.
 
 ## Not behind the interface yet
 
@@ -89,7 +89,7 @@ Two more files are Claude-only without such an import, or inside `src/runtimes/`
 - `src/runtimes/default-screen.ts`: the screen reader used when a caller passes none is Claude Code's.
 - `src/pipeline/trust.ts`: its texts quote Claude Code's trust option.
 
-`klyro hook` reads every call with Claude Code's adapter, whichever runtime sent it, and `guard-bash` and `guard-file` allow a call they cannot read. A runtime with another hook format would therefore look guarded while its guard refuses nothing.
+`klyro hook` reads a call with Claude Code's adapter, except `guard-codex` and the start, prompt and stop hooks Codex's launch command marks with `KLYRO_HOOK_RUNTIME`. `guard-bash` and `guard-file` allow a call they cannot read. A runtime with another hook format and no adapter of its own would therefore look guarded while its guard refuses nothing.
 
 **The rule:** a new kind may declare `pre-tool-hook` only once its own hook calls reach the guard through its own adapter, and a test shows a refused command and a refused file path in that runtime's own format.
 
@@ -99,10 +99,11 @@ Two more files are Claude-only without such an import, or inside `src/runtimes/`
 
 Each case runs isolated: one that starts a process, calls the network or leaves a file in the home or temp folder fails. Only a test file can mock a module, so each one needs its own `vi.mock` of `node:child_process` with functions that throw. Without it every case fails.
 
-Copy one of the two existing runs:
+Copy one of the existing runs:
 
 - `test/runtime-contract.test.ts`: Claude Code. It also shows that broken runtimes fail.
 - `test/fake-runtime.test.ts`: a made-up runtime with its own formats, in `test/fake-runtime.ts`, also run with only its guard and deny rules.
+- `test/codex-contract.test.ts`: Codex, a kind that declares two capabilities.
 
 Keep recorded screens in a folder of the kind's own beside `test/fixtures/claude-code/`, with the CLI's version in the file name. A fixture holds no real account name, email, token or home folder: replace them before you commit.
 

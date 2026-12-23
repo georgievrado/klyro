@@ -1,5 +1,5 @@
-import { CODEX_CREDENTIAL_PATHS } from "./codex/credentials.js";
 import { CLAUDE_CODE_CREDENTIAL_PATHS } from "./claude-code/credentials.js";
+import { CODEX_CREDENTIAL_PATHS } from "./codex/credentials.js";
 import type { RuntimeKind } from "./types.js";
 
 /**

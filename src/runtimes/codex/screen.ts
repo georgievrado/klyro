@@ -1,5 +1,5 @@
 import { plainScreen, printable, screenRows } from "../../sessions/screen-redact.js";
-import type { ScreenReader } from "../types.js";
+import type { ScreenReader, TrustProblem } from "../types.js";
 
 const prompt = /^\s*›(?:\s|$)/;
 const trust = /^\s*(?:do you trust|trust (?:the files|this folder)|would you like to trust|1\. yes, trust this folder)/i;
@@ -31,6 +31,9 @@ function emptyComposer(screen: string) {
     plainScreen(styled[i+3]!).trimStart().startsWith("← for agents · ? for shortcuts");
 }
 
+/** Check (d) is the one that reads the prompt itself. It always fails, so Klyro never answers Codex's trust prompt. */
+const TRUST_IS_THE_OWNERS: TrustProblem = { check: "d", text: "(d) Codex's folder-trust prompt is the owner's to answer" };
+
 export const codexScreen: ScreenReader = {
   state(screen) {
     const bottom = dialog(screen);
@@ -53,7 +56,7 @@ export const codexScreen: ScreenReader = {
   compactAsk: s => /compact (this )?conversation/i.test(s),
   statusLine: s => /esc to interrupt/i.test(s),
   trust: {
-    read: () => [{ check: "d", text: "Review Codex folder trust manually" }],
+    read: () => [TRUST_IS_THE_OWNERS],
     option: "Trust", noOption: "Exit", keys: { toTrust: "Down", confirm: "Enter" },
   },
 };

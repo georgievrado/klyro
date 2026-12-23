@@ -15,7 +15,7 @@ This document records what v1 is and why. It is the source of truth for scope. A
 
 - Deploys, release sessions, QA sessions, staging review, production checks. A ticket is done when its PR merges.
 - A tracker or code host other than GitHub. The provider interfaces are in scope; implementations other than GitHub Issues and GitHub are not.
-- An AI runtime other than Claude Code. Other runtimes are planned in klyro-sh/klyro#272 but not supported in v1; the AI runtime interface is in scope.
+- Sessions and helper agents on an AI runtime other than Claude Code. They are planned in klyro-sh/klyro#272 but not supported in v1. The AI runtime interface is in scope, and so is Codex CLI for the decision inbox's blind pick (see "Codex CLI").
 - GitHub Projects v2. Status lives in labels.
 - Several Claude organizations, session sync between organizations.
 - A user-programmable flow engine. Klyro has one fixed pipeline with per-track switches.
@@ -42,7 +42,7 @@ Klyro reaches the outside world through three providers. The rest of this docume
 
 - **Tracker:** where tracks and tickets live. GitHub Issues is the only implementation.
 - **Code host:** where branches, changes, checks, reviews and branch protection live. GitHub is the only implementation.
-- **AI runtime** ("runtime" for short): what runs every manager, worker and triage session, every helper agent and every one-shot model call. Claude Code is the default implementation. "Agent" stays the word for the manager and worker roles, and "helper agent" for `plugin/agents/*.md`.
+- **AI runtime** ("runtime" for short): what runs every manager, worker and triage session, every helper agent and every one-shot model call. Claude Code is the default implementation; Codex CLI can answer the decision inbox's blind pick. "Agent" stays the word for the manager and worker roles, and "helper agent" for `plugin/agents/*.md`.
 
 **Where each is chosen.** The tracker is chosen per track: a track lives in exactly one tracker, and all its tickets live there too. The code host is chosen per repo: each repo Klyro works in has exactly one code host. Config names them. `providers.tracker` is the tracker of every track (default `github`). `providers.codeHost` is the code host of every repo (default `github`). `providers.repoCodeHosts` maps a repo, as lowercase owner/repo, to its own code host, so one track may hold repos on different code hosts. An id Klyro has no provider for is refused when the config loads. `klyro doctor` and the Health page show a `providers` check that names each provider in use. Each provider's own check (today `github`) says whether it is reachable and signed in. Unless the API points are low, the `github` check also reads up to 10 track repos with `GET /repos/{owner}/{repo}` and warns, naming the repo, when a classic token (one GitHub answers with an `X-OAuth-Scopes` header) lacks the `repo` scope (`public_repo` is enough for a public repo), when the token cannot push to the repo, or when the read is refused or rate limited; it never prints the token, the header or GitHub's error text. The AI runtime is chosen per role, with an install-wide default for every role that names none (see "AI runtime", Binding).
 
@@ -102,7 +102,7 @@ Guarantees Klyro relies on:
 
 ### AI runtime
 
-The AI runtime runs every model step Klyro takes: each manager, worker and triage session, each helper agent and each one-shot model call. Claude Code is the default implementation; "Today: …" below says what it does.
+The AI runtime runs every model step Klyro takes: each manager, worker and triage session, each helper agent and each one-shot model call. Claude Code is the default implementation; "Today: …" below says what it does. "Codex CLI" at the end of this section says what the second one does.
 
 | Operation | Semantics |
 | --- | --- |
@@ -126,7 +126,7 @@ The AI runtime runs every model step Klyro takes: each manager, worker and triag
 The configuration (src/config.ts; the registry in src/runtimes/):
 
 - `defaultRuntime`: the install-wide default runtime id, `claude-code` unless set.
-- `runtimes.<id>`: a configured runtime, keyed by an id of a lowercase letter and up to 31 lowercase letters, digits or `-`, holding its `kind` and that kind's settings. The default kind is `claude-code`, whose optional settings are `command` (the CLI to run, default `claude` on PATH), `permissionMode` (passed as `--permission-mode`, default none) and `plugin` (load Klyro's plugin, default on). The id `claude-code` always exists: with no entry it is `{ "kind": "claude-code" }`. A kind Klyro has no runtime for is refused when the config loads.
+- `runtimes.<id>`: a configured runtime, keyed by an id of a lowercase letter and up to 31 lowercase letters, digits or `-`, holding its `kind` and that kind's settings. The default kind is `claude-code`, whose optional settings are `command` (the CLI to run, default `claude` on PATH), `permissionMode` (passed as `--permission-mode`, default none) and `plugin` (load Klyro's plugin, default on). The id `claude-code` always exists: with no entry it is `{ "kind": "claude-code" }`. The kind `codex` has one setting, `command` (default `codex` on PATH); `permissionMode`, `plugin` and the id `claude-code` are refused for it. A kind Klyro has no runtime for is refused when the config loads.
 - `sessions.manager.runtime`, `sessions.worker.runtime` and `sessions.triage.runtime`: a session role's runtime id, or null for `defaultRuntime`. The triage's null uses the manager's runtime, as its null model and effort use the manager's. A small worker runs on the worker's runtime.
 - `inbox.blindPickRuntime`: the blind pick's runtime id, or null for `defaultRuntime`.
 
@@ -172,6 +172,16 @@ Guarantees Klyro relies on:
 - A one-shot ask has no tools.
 - The runtime never sends Klyro's state or config folders anywhere Klyro did not ask.
 - The runtime's credentials are covered by the "Session sandbox" deny rules, and never reach a session's prompt, a log or the web page.
+
+#### Codex CLI
+
+The kind `codex` (`src/runtimes/codex/`) runs OpenAI's Codex CLI. It answers the decision inbox's blind pick, and nothing else.
+
+- **Roles.** It declares `resume` and `transcripts-with-usage` only. It lacks `pre-tool-hook`, so the capability gate above refuses every session role on it, at start and on restore, with the sandbox on or off, and `klyro doctor` fails for a role bound to it. `klyro helper` refuses it too.
+- **One-shot ask.** `codex exec` runs once, without a saved session, in an empty temporary folder, with the owner's `config.toml` ignored and with a read-only permission profile that denies the "Session sandbox" credential and Klyro paths and turns command network access off. Shell tools, apps, memories, subagents and web search are off. The answer is the one message Codex marks as final or, where it marks none, the one message without a phase, as every version before 0.176.0 prints it. Warnings and retried requests are skipped. A tool call of any kind, a failed or unfinished turn, or no single answer is an error, and the blind pick then has no pick.
+- **What still reaches it.** Codex always adds the owner's own `AGENTS.override.md` or `AGENTS.md` in its home folder (`$CODEX_HOME`, else `~/.codex`) to the prompt, and had no setting that stops it as of 0.180.0. Another home folder would lose the sign-in, so Klyro leaves it as it is.
+- **Probe.** `codex --version` must be 0.137.0 or newer, the oldest version known to have every flag, feature name and permission-profile key above; `codex login status` says whether it is signed in. For a runtime in use, `klyro doctor` also runs `codex sandbox` on disposable files: both profiles must read an ordinary file and refuse a protected read and a protected write, and only the workspace profile may write in its folder. A failed check fails the runtime.
+- **Session members.** The adapter also has launch and resume arguments, a screen reader, transcripts and hooks, because the interface requires them; no session uses them yet. The guard hook `guard-codex` checks a shell command and every path a patch names, and refuses a tool or a payload it does not know. The folder-trust prompt is always the owner's to answer. Roles on Codex need its hooks to carry the whole guard and its profile to hold every deny rule first (klyro-sh/klyro#264, klyro-sh/klyro#265).
 
 ## GitHub model
 
@@ -465,7 +475,7 @@ The session keeps working on other things and picks up the answer when it arrive
 - A `finding-` decision asks the owner whether to accept a held AI review finding (see "Held review findings"). Only Klyro's clerk posts and acts on one (`Inbox.post` refuses the prefix from anyone else), and its answer always needs a passkey signature, whatever `require_signature` says.
 - A `repo-trust-` decision is a standing folder-trust approval for one repository: the owner's signed permission for the clerk to answer the folder-trust prompt in that repository's new worker folders. Its id is `repo-trust-` and the first 16 hex characters of the sha256 of `owner/repo` in lower case, and its `repoTrust` field names the repository and `expiresAt`, 30 days after posting. Only `klyro repo-trust ask <owner/repo>` posts one (`askFirst: "loosen-access"`, `session: "clerk"`, no ticket or PR), run by the owner or a manager; `klyro decision post` refuses it, and a worker is denied the command. Its options are `standing` and `ask-each-time`. Its answer always needs the owner's passkey, whatever `require_signature` says, and a batch signature never counts on it. It is never marked acted on, so its answer stays changeable and it stays withdrawable. Only the latest decision under its id counts: it is active only while that one is answered `standing` with a valid signature, names the same repository, and `now` is before an `expiresAt` at most 30 days after its posting. `ask` refuses while one is open, active, or answered `ask-each-time`, and otherwise withdraws a stale one with the reason "asked again" and posts `<id>-2`, `<id>-3` and so on. The owner revokes it with `klyro repo-trust revoke <owner/repo>` (which leaves an `ask-each-time` answer as it is), `klyro decision withdraw <id>` (refused on an `ask-each-time` answer, on the page too), or a signed `ask-each-time` answer on the Decisions page; `klyro repo-trust list` shows each repository's state. Klyro writes no Claude Code file for it. The clerk uses it for worker folders as "Standing folder trust" (see "Session watch") says.
 - Several open trust decisions can be answered with one passkey signature, through `POST /api/v1/decision-batch/challenge` and `POST /api/v1/decision-batch/answer`: the owner selects them (at most 20, all trust decisions, one chosen option, no note) and signs once over the list of each one's id, digest and the chosen option, sorted by id. Every decision of the batch stores the signature, its nonce and the whole list, and counts as signed only when the list names its own id, its current digest and its recorded answer; the other entries count for nothing on it. The answer is recorded for all of them or, when one was withdrawn, acted on or changed, for none. The clerk checks and acts on each decision alone.
-- The blind pick runs `claude -p` with no tools, MCP servers, skills or saved session. It gets the question, evidence and options in id order, never the recommendation.
+- The blind pick runs `claude -p` with no tools, MCP servers, skills or saved session, or Codex CLI where `inbox.blindPickRuntime` names one (see "AI runtime", Codex CLI). It gets the question, evidence and options in id order, never the recommendation.
 - The page accepts requests only for the Host `localhost`, `127.0.0.1` or `[::1]` on its port. Every API call needs an `X-Klyro: 1` header, and every POST needs the page's own origin and a JSON body. Content Security Policy and no-framing headers are always sent.
 - The first passkey is registered on the page. The Settings page replaces it (the current passkey signs the replacement, then the new one is registered in its place); only `klyro passkey remove`, in a terminal, removes it, which is the way back when the passkey is lost. Accepted edge cases: while sign-in is off (`identity.signIn`, the default), the very first local registration is not authenticated, since the owner does it during setup before any passkey exists, and while it is on that registration needs a one-time code from `klyro identity code` (see "Enrolling and recovery"); and with no passkey an enrollment code cannot be generated. Devices that answer over Tailscale register their own passkeys there (see "Remote signing").
 
@@ -1006,17 +1016,3 @@ Each phase ends with something that works end to end on a real repo.
 7. **Web UI.** Now, Decisions, Shipped, Settings.
 8. **Extras.** Away and night mode, remote access over Tailscale, self-improvement loop, snapshots.
 9. **Linux.** systemd adapter and install path.
-
-### Codex CLI adapter
-
-Doctor checks workspace and read-only profiles in separate disposable directories. Both must read an ordinary file and refuse a protected read. Only the workspace profile may create a file. A failed check prevents a successful readiness report.
-
-The optional `codex` kind takes a command on PATH or an absolute path. Its one-shot operation uses an ephemeral read-only process in a fresh directory, disables shell tools, apps, memories, subagents and web search, and requires one final answer without tool events. It uses the existing blind-pick trigger, timeout and stop rule. There is no additional scheduled model call.
-
-The adapter also defines launch and resume arguments, terminal observations, lifecycle hooks and usage records. Native workspace-write and tool hooks alone do not cover the complete Klyro file-deny policy or every tool. Session start and restore therefore refuse this runtime, including when sandbox fallback is configured. Folder trust requires the owner. Enabling interactive roles requires the security and runtime contract work in #260, #390 and #264.
-
-The Codex adapter records SessionStart, UserPromptSubmit and Stop with the transcript path when available. It keeps recognized start sources and prompt text. Only SessionStart and UserPromptSubmit accept additional context.
-
-Codex registers a single unfiltered PreToolUse hook for the session. Klyro applies its command guard to Bash and checks every patch path, including move destinations, against the session folder and file guard. Unknown tools and unreadable payloads receive a denial. This hook cannot substitute for OS enforcement of the session policy.
-
-The Codex launch and resume arguments select a native permission profile derived from the built-in workspace profile. Blind picks extend the read-only profile. Both disable direct command network access and apply protected paths by their configured and resolved names. Protected clone metadata stays read-only. Doctor runs a disposable filesystem check with synthetic files before reporting sandbox readiness. This check does not establish parity with worker network allowlists or privileged commands.

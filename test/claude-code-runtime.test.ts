@@ -100,6 +100,6 @@ describe("claude-code ask", () => {
 
 describe("INHERITED_ENV_PREFIXES", () => {
   it("collects prefixes from both runtime kinds", () => {
-    expect(INHERITED_ENV_PREFIXES).toEqual(["CLAUDE", "CODEX_", "OPENAI_"]);
+    expect(INHERITED_ENV_PREFIXES).toEqual(["CLAUDE", "CODEX_"]);
   });
 });

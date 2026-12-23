@@ -1,6 +1,6 @@
-import { codexRuntime, type CodexRuntime } from "./codex/index.js";
 import { type KlyroConfig, runtimeEntries } from "../config.js";
 import { CLAUDE_CODE_INHERITED_ENV_PREFIXES, type ClaudeCodeRuntime, type ClaudeCodeSettings, claudeCodeRuntime } from "./claude-code/index.js";
+import { CODEX_INHERITED_ENV_PREFIXES, type CodexRuntime, codexRuntime, type CodexSettings } from "./codex/index.js";
 import { inboxBlindPickRuntime, sessionRoleRuntime } from "./catalog.js";
 import type { Env } from "../paths.js";
 import type { AgentRuntime, RuntimeKind, RuntimeScreen, ScreenReader, TranscriptSource } from "./types.js";
@@ -38,7 +38,10 @@ export type { DenyRule, RuntimeSecurity, SandboxPolicy, SecurityPolicy } from ".
 export type KnownRuntime = ClaudeCodeRuntime | CodexRuntime;
 
 /** Each runtime kind's constructor, keyed by kind, as `CODECS` keys ref codecs by provider (src/refs.ts). */
-export const RUNTIMES: Readonly<Record<RuntimeKind, (id: string, settings: ClaudeCodeSettings) => KnownRuntime>> = {
+export const RUNTIMES: {
+  readonly "claude-code": (id: string, settings: ClaudeCodeSettings) => ClaudeCodeRuntime;
+  readonly codex: (id: string, settings: CodexSettings) => CodexRuntime;
+} = {
   "claude-code": claudeCodeRuntime,
   codex: codexRuntime,
 };
@@ -46,7 +49,7 @@ export const RUNTIMES: Readonly<Record<RuntimeKind, (id: string, settings: Claud
 /** Each runtime kind's variable-name prefixes a session must not inherit, keyed as `RUNTIMES` is. */
 const INHERITED_ENV_BY_KIND: Readonly<Record<RuntimeKind, readonly string[]>> = {
   "claude-code": CLAUDE_CODE_INHERITED_ENV_PREFIXES,
-  codex: ["CODEX_", "OPENAI_"],
+  codex: CODEX_INHERITED_ENV_PREFIXES,
 };
 
 /** The prefixes no session inherits: the union over every kind Klyro has, whatever the config names. */
@@ -61,8 +64,7 @@ export const INHERITED_ENV_PREFIXES: readonly string[] = [
 export function resolveRuntime(config: KlyroConfig, id: string): KnownRuntime {
   const entry = runtimeEntries(config)[id];
   if (entry === undefined) throw new Error(`unknown runtime "${id}"`);
-  const { kind, ...settings } = entry;
-  return RUNTIMES[kind](id, settings);
+  return entry.kind === "codex" ? RUNTIMES.codex(id, entry) : RUNTIMES["claude-code"](id, entry);
 }
 
 /**
@@ -151,9 +153,4 @@ export { DEFAULT_SCREEN_READER } from "./default-screen.js";
 export function runtimesInUse(config: KlyroConfig): string[] {
   const roles = (["manager", "worker", "triage"] as const).map((role) => roleRuntime(config, role));
   return [...new Set([...roles, blindPickRuntime(config)])].sort();
-}
-
-/** Temporary Codex-only refusal pending #264 and #390. */
-export function codexSessionRefusal(runtime: KnownRuntime, role: string) {
-  if (runtime.kind === "codex") return `${role} cannot run on runtime ${runtime.id}: select Claude Code for interactive sessions. Codex supports blind picks only.`;
 }

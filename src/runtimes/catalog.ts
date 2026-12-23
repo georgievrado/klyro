@@ -1,4 +1,3 @@
-import { CODEX_CAPABILITIES, CODEX_CATALOG } from "./codex/index.js";
 /**
  * Each runtime kind's models, effort levels and capabilities, and the checks
  * that keep a config within them (SPEC "AI runtime", Binding). It imports
@@ -6,6 +5,7 @@ import { CODEX_CAPABILITIES, CODEX_CATALOG } from "./codex/index.js";
  * shapes, written out here.
  */
 import { CLAUDE_CODE_CAPABILITIES, CLAUDE_CODE_CATALOG } from "./claude-code/index.js";
+import { CODEX_CAPABILITIES, CODEX_CATALOG } from "./codex/index.js";
 import type { RoleChoices } from "./choices.js";
 import { DEFAULT_RUNTIME_ID, type RuntimeCapability, type RuntimeCatalog, type RuntimeKind } from "./types.js";
 
