@@ -34,10 +34,14 @@ function seamHits(path: string, text: string): string[] {
 /** Claude Code's own session and one-shot flags, as quoted literals; only src/runtimes/claude-code/ names them. */
 const FLAG = /(["'])--(append-system-prompt|plugin-dir|permission-mode|strict-mcp-config|disable-slash-commands|no-session-persistence|setting-sources)\1/;
 
+/** The one flag Pi has under the same name, which src/runtimes/local-pi/ may quote too. */
+const PI_SHARED_FLAG = /(["'])--append-system-prompt\1/g;
+
 /** The non-comment lines of `text` that quote one of Claude Code's flags, as `<path>:<line>`, outside its own folder. */
 function flagHits(path: string, text: string): string[] {
   if (path.startsWith(OWN_FOLDER)) return [];
-  return text.split("\n").flatMap((line, i) => (!isComment(line) && FLAG.test(line) ? [`${path}:${i + 1}`] : []));
+  const checked = path.startsWith("src/runtimes/local-pi/") ? text.replace(PI_SHARED_FLAG, "") : text;
+  return checked.split("\n").flatMap((line, i) => (!isComment(line) && FLAG.test(line) ? [`${path}:${i + 1}`] : []));
 }
 
 const ROOT = join(import.meta.dirname, "..");
@@ -192,6 +196,11 @@ describe("Claude Code's flags stay behind the runtime seam", () => {
       expect(flagHits("src/sessions/elsewhere.ts", `argv.indexOf("--${flag}")`), flag).toEqual(["src/sessions/elsewhere.ts:1"]);
       expect(flagHits("src/sessions/elsewhere.ts", `a\nconst f = '--${flag}';`), flag).toEqual(["src/sessions/elsewhere.ts:2"]);
     }
+  });
+
+  it("passes the flag Pi shares in Pi's folder, and no other flag there", () => {
+    expect(flagHits("src/runtimes/local-pi/index.ts", 'flags.push("--append-system-prompt", "");')).toEqual([]);
+    expect(flagHits("src/runtimes/local-pi/index.ts", 'flags.push("--append-system-prompt", "--plugin-dir");')).toEqual(["src/runtimes/local-pi/index.ts:1"]);
   });
 
   it("passes a comment line, the runtime's own folder, an unquoted mention and other flags", () => {

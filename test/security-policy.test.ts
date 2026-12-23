@@ -54,7 +54,7 @@ const sha256 = (text: string) => createHash("sha256").update(text).digest("hex")
 const expected = (name: string) => readFileSync(join(import.meta.dirname, "fixtures", "claude-settings", `${name}.json`), "utf8");
 
 /** Every credential file added to the deny rules since that commit, with the one it follows. */
-const ADDED_CREDENTIALS: ReadonlyArray<readonly [after: string, added: string]> = [["~/.claude/.credentials.json", "~/.pi/agent/auth.json"]];
+const ADDED_CREDENTIALS: ReadonlyArray<readonly [after: string, added: string]> = [["~/.claude/.credentials.json", "~/.pi/agent/auth.json"], ["~/.pi/agent/auth.json", "~/.local/share/rec/clients/pi/user/auth.json"]];
 
 /** `text` with the entry `added` put in after the entry `after`, which it must hold once. */
 function putAfter(text: string, after: string, added: string): string {
@@ -147,7 +147,7 @@ describe("Claude Code's rendered settings", () => {
 
 describe("credential paths", () => {
   it("end with each runtime kind's own credential files, Claude Code's first", () => {
-    expect(CREDENTIAL_PATHS.slice(-2)).toEqual(["~/.claude/.credentials.json", "~/.pi/agent/auth.json"]);
+    expect(CREDENTIAL_PATHS.slice(-3)).toEqual(["~/.claude/.credentials.json", "~/.pi/agent/auth.json", "~/.local/share/rec/clients/pi/user/auth.json"]);
   });
 
   it("are each ~/ and a path with no * and no trailing /", () => {

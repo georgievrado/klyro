@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Clock, systemClock } from "../../clock.js";
-import type { Runner } from "../../exec.js";
+import { type Runner, tooMuchOutput } from "../../exec.js";
 import { DEFAULT_SCREEN_READER } from "../default-screen.js";
 import type { AgentRuntime, AskInput } from "../types.js";
 import { LOCAL_PI_CREDENTIAL_PATHS } from "./credentials.js";
@@ -18,6 +18,13 @@ const MAX_PROMPT_BYTES = 160_000;
 const ASSUMED_CONTEXT_TOKENS = 80_000;
 /** A cautious share of the context for the prompt: English text has about four bytes a token. */
 const PROMPT_BYTES_PER_CONTEXT_TOKEN = 2;
+/**
+ * The most output read from one run. The Pi that Rec 0.1.3 pins (0.73.1) prints
+ * the whole reply so far twice for every token, so its output grows with the
+ * square of the reply: 64 MB holds about 3,900 tokens of four characters.
+ * Twice the reply would need four times the memory.
+ */
+const MAX_OUTPUT_BYTES = { rec: 64 * 1024 * 1024, "openai-compatible": 16 * 1024 * 1024 } as const;
 
 /** What a runtime takes from its caller, so a test passes a fake clock and server; the real ones when left out. */
 export interface LocalPiDeps {
@@ -52,6 +59,8 @@ export async function askLocal(run: Runner, local: LocalPiSettings, input: AskIn
       env.HOME = input.env.HOME;
       if (input.env.XDG_DATA_HOME) env.XDG_DATA_HOME = input.env.XDG_DATA_HOME;
       flags.unshift("launch", "pi", "--");
+      // Rec gives Pi the owner's own agent folder. An empty value keeps its SYSTEM.md and APPEND_SYSTEM.md out and Pi's default prompt in.
+      flags.push("--system-prompt", "", "--append-system-prompt", "");
     } else {
       env.HOME = cwd;
       env.PI_CODING_AGENT_DIR = cwd;
@@ -60,9 +69,13 @@ export async function askLocal(run: Runner, local: LocalPiSettings, input: AskIn
       flags.push("--provider", "local", "--model", local.model);
     }
     const command = commandOf(local);
-    const result = await run(command, flags, { cwd, env, input: prompt, timeoutMs: remaining() });
+    const maxOutputBytes = MAX_OUTPUT_BYTES[local.server];
+    const result = await run(command, flags, { cwd, env, input: prompt, timeoutMs: remaining(), maxOutputBytes });
     remaining();
     if (result.code === 124) throw timedOut();
+    if (result.code === 1 && result.stderr === tooMuchOutput(command, maxOutputBytes)) {
+      throw new LocalPiError(`the reply is too long: ${result.stderr}`);
+    }
     if (result.code !== 0) throw new LocalPiError(`${command} exited ${result.code} during the request`);
     try {
       return readReply(result.stdout, local, prompt);

@@ -9,7 +9,7 @@ import { FakeClock, tempDir } from "./helpers.js";
 import { askLocal, LOCAL_PI_SETTINGS } from "../src/runtimes/local-pi/index.js";
 import { localReadiness } from "../src/runtimes/local-pi/readiness.js";
 import { readReply } from "../src/runtimes/local-pi/reply.js";
-import type { Runner } from "../src/exec.js";
+import { type Runner, tooMuchOutput } from "../src/exec.js";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -122,6 +122,7 @@ it("checks Rec before launching a tool-free Pi in a disposable directory", async
     expect(command).toBe("rec");
     if (args[0] === "status") return ok(status);
     expect(args).toEqual(expect.arrayContaining(["launch", "pi", "--offline", "--no-tools", "--no-extensions", "--no-context-files", "--no-session"]));
+    expect(args.slice(-4)).toEqual(["--system-prompt", "", "--append-system-prompt", ""]);
     expect(options?.input).toBe(input.prompt);
     expect(options?.env?.GH_TOKEN).toBeUndefined();
     directory = options!.cwd!;
@@ -176,6 +177,84 @@ it("checks the exact loopback model and forbids redirects", async () => {
   }
   for (const baseUrl of ["https://example.com/v1", "http://127.0.0.1:99999/v1", "http://127.0.0.1:1234/v1?token=x"])
     expect(LOCAL_PI_SETTINGS.safeParse({ ...config, baseUrl }).success).toBe(false);
+});
+
+const started = { type: "compaction_start", reason: "threshold" };
+const ended = { type: "compaction_end", reason: "threshold", aborted: false, willRetry: false };
+
+it.each([
+  // Pi 0.73.1 exits before it prints how the compaction ended.
+  { after: "a compaction still running at exit", events: [started] },
+  { after: "a finished compaction", events: [started, { ...ended, result: { summary: "private", firstKeptEntryId: "1", tokensBefore: 6 } }] },
+  { after: "a failed compaction", events: [started, { ...ended, errorMessage: "private" }] },
+  { after: "a compaction and settlement", events: [started, ended, { type: "agent_settled", aborted: false }] },
+])("reads the reply before $after", ({ events }) => {
+  expect(readReply(encode([...stream, ...events]), local, input.prompt).reply).toBe("answer");
+});
+
+it("rejects a compaction before the end, for an overflow or in the wrong order, and anything after it", () => {
+  for (const at of stream.keys()) {
+    expect(() => readReply(encode([...stream.slice(0, at), started, ended, ...stream.slice(at)]), local, input.prompt)).toThrow();
+  }
+  for (const events of [
+    [{ ...started, reason: "overflow" }],
+    [started, { ...ended, reason: "overflow" }],
+    [started, { ...ended, willRetry: true }],
+    [ended],
+    [ended, started],
+    [started, started],
+    [started, ended, { type: "agent_start" }],
+    [{ type: "agent_settled" }, started],
+    [{ ...started, toolResults: [{}] }],
+  ]) expect(() => readReply(encode([...stream, ...events]), local, input.prompt)).toThrow();
+});
+
+it("accepts a system message, but not one that declares tools", () => {
+  const withSystem = (system: object) => encode([
+    ...stream.slice(0, 3), { type: "message_start", message: system }, { type: "message_end", message: system },
+    ...stream.slice(3, -1), { type: "agent_end", messages: [system, user, message] },
+  ]);
+  const system = { role: "system", content: "Be brief." };
+  expect(readReply(withSystem(system), local, input.prompt).reply).toBe("answer");
+  expect(() => readReply(withSystem({ ...system, toolsAdded: [{ name: "bash" }] }), local, input.prompt)).toThrow();
+});
+
+/** What Pi 0.73.1 prints for a reply of `tokens` four-character tokens: every update holds the reply so far twice. */
+function oldPiOutput(tokens: number): string {
+  const reply = (count: number) => ({ ...message, content: [{ type: "text", text: "word".repeat(count) }] });
+  const updates = Array.from({ length: tokens }, (_, i) => JSON.stringify({
+    type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "word", partial: reply(i + 1) }, message: reply(i + 1),
+  }));
+  const done = reply(tokens);
+  return [encode(stream.slice(0, 5)), encode([{ type: "message_start", message: reply(0) }]), ...updates,
+    encode([{ type: "message_end", message: done }, { type: "turn_end", message: done }, { type: "agent_end", messages: [user, done] }])].join("\n");
+}
+
+it("allows Rec's repeated output the documented reply length", async () => {
+  let cap = 0;
+  const printed = oldPiOutput(3900);
+  const run: Runner = async (_, args, options) => {
+    if (args[0] === "status") return ok(status);
+    cap = options!.maxOutputBytes!;
+    return ok(printed);
+  };
+  expect((await askLocal(run, local, input)).reply).toHaveLength(3900 * 4);
+  expect(Buffer.byteLength(printed)).toBeGreaterThan(16 * 1024 * 1024);
+  expect(Buffer.byteLength(printed)).toBeLessThanOrEqual(cap);
+  expect(cap).toBe(64 * 1024 * 1024);
+});
+
+it.each([
+  { id: "offline", entries: runtimes, program: "rec", mb: 64 },
+  { id: "desk", entries: { desk: { kind: "local-pi", local: compatible } }, program: "pi", mb: 16 },
+])("names a reply over the output limit of $program", async ({ id, entries, program, mb }) => {
+  const runtime = resolveRuntime(parseConfig({ runtimes: entries }), id, { request: async () => Response.json({ data: [{ id: "fixture" }] }) });
+  const run: Runner = async (command, args, options) => {
+    if (args[0] === "status") return ok(status);
+    if (args[0] === "--version") return ok("1.10.0");
+    return { code: 1, stdout: "private", stderr: tooMuchOutput(command, options!.maxOutputBytes!) };
+  };
+  expect(await runtime.ask(run, input)).toEqual({ ok: false, error: `Local Pi (${id}): the reply is too long: ${program}: printed more than ${mb} MB` });
 });
 
 const UNREADABLE = "Pi's reply was incomplete or in a form Klyro cannot read (known to work with Pi 1.10.0)";

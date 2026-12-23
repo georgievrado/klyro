@@ -6,6 +6,8 @@ const count = z.number().int().nonnegative();
 const promptMessage = z.object({
   role: z.enum(["user", "system"]),
   content: z.union([z.string(), z.array(z.object({ type: z.literal("text"), text: z.string() }))]),
+  // Newer Pi versions declare the tools a model may call in the system message.
+  toolsAdded: z.never().optional(),
 });
 /** An assistant message at any point of its stream. A tool call in its content does not parse. */
 const partialMessage = z.object({
@@ -39,6 +41,10 @@ const piEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("message_end"), message: z.union([promptMessage, finishedMessage]), toolResults }),
   z.object({ type: z.literal("turn_end"), message: finishedMessage, toolResults }),
   z.object({ type: z.literal("agent_end"), messages: z.array(z.union([promptMessage, finishedMessage])), toolResults }),
+  // Pi shortens a session near its context limit once the reply is complete. The other reasons
+  // mean that the prompt did not fit, or that Pi asks again.
+  z.object({ type: z.literal("compaction_start"), reason: z.literal("threshold"), toolResults }),
+  z.object({ type: z.literal("compaction_end"), reason: z.literal("threshold"), willRetry: z.literal(false), toolResults }),
   z.strictObject({ type: z.literal("agent_settled"), aborted: z.literal(false).optional() }),
 ]);
 type PiEvent = z.infer<typeof piEvent>;
@@ -60,13 +66,21 @@ const textOf = (content: z.infer<typeof promptMessage>["content"]) => (typeof co
  * Throws for anything else; the error may quote the output, so callers never show it.
  */
 export function readReply(stdout: string, local: LocalPiSettings, prompt: string): LocalReply {
-  const events = stdout.trim().split("\n").map((line) => piEvent.parse(JSON.parse(line)));
+  const lines = stdout.trim().split("\n");
   const invalid = () => new Error("Expected one complete tool-free Pi response");
+  // One event is parsed at a time: Rec's Pi repeats the whole reply in every update, so all of them at once take much memory.
   let next = 0;
+  const parseNext = () => {
+    const line = lines[next++];
+    return line === undefined ? undefined : piEvent.parse(JSON.parse(line));
+  };
+  let event = parseNext();
+  const peek = () => event;
   function take<T extends PiEvent["type"]>(type: T): Extract<PiEvent, { type: T }> {
-    const event = events[next++];
-    if (event?.type !== type) throw invalid();
-    return event as Extract<PiEvent, { type: T }>;
+    const taken = event;
+    if (taken?.type !== type) throw invalid();
+    event = parseNext();
+    return taken as Extract<PiEvent, { type: T }>;
   }
   function takePrompt(role: "system" | "user") {
     const { message: start } = take("message_start");
@@ -81,7 +95,7 @@ export function readReply(stdout: string, local: LocalPiSettings, prompt: string
   take("session");
   take("agent_start");
   take("turn_start");
-  const first = events[next];
+  const first = peek();
   const prompts = first?.type === "message_start" && first.message.role === "system" ? [takePrompt("system")] : [];
   const user = takePrompt("user");
   if (textOf(user.content) !== prompt) throw invalid();
@@ -90,7 +104,7 @@ export function readReply(stdout: string, local: LocalPiSettings, prompt: string
   const { message: start } = take("message_start");
   if (start.role !== "assistant") throw invalid();
   checkModel(start);
-  while (events[next]?.type === "message_update") {
+  while (peek()?.type === "message_update") {
     const update = take("message_update");
     if (update.message !== undefined) checkModel(update.message);
     if (update.assistantMessageEvent.partial !== undefined) checkModel(update.assistantMessageEvent.partial);
@@ -100,9 +114,14 @@ export function readReply(stdout: string, local: LocalPiSettings, prompt: string
   checkModel(result);
   if (!isDeepStrictEqual(take("turn_end").message, result)) throw invalid();
   if (!isDeepStrictEqual(take("agent_end").messages, [...prompts, result])) throw invalid();
-  // Pi 1.10 prints a final settlement event after agent_end. Rec pins an earlier build.
-  if (events[next]?.type === "agent_settled") take("agent_settled");
-  if (next !== events.length) throw invalid();
+  // The reply is complete here. Rec's Pi exits without printing how a compaction ended.
+  if (peek()?.type === "compaction_start") {
+    take("compaction_start");
+    if (peek()?.type === "compaction_end") take("compaction_end");
+  }
+  // Pi 1.10 prints a final settlement event. Rec pins an earlier build.
+  if (peek()?.type === "agent_settled") take("agent_settled");
+  if (peek() !== undefined) throw invalid();
 
   const reply = result.content.map((part) => (part.type === "text" ? part.text : "")).join("").trim();
   if (reply === "") throw invalid();
