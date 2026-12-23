@@ -277,3 +277,9 @@ it("refuses local-ask on a runtime that is not local-pi, before it reads the pro
     await expect(program.parseAsync(["node", "klyro", "local-ask", id])).rejects.toThrow(`"${id}" is not a local-pi runtime; configured: offline`);
   }
 });
+
+it("says when Rec's status does not answer in time", async () => {
+  const runtime = resolveRuntime(parseConfig({ runtimes }), "offline");
+  const run: Runner = async () => ({ code: 124, stdout: "", stderr: "" });
+  expect(await runtime.ask(run, input)).toEqual({ ok: false, error: "Local Pi (offline): `rec status` did not answer in time; check Rec" });
+});

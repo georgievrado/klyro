@@ -366,3 +366,23 @@ describe("Claude Code's settings keys and rule syntax stay behind the runtime se
     expect(settingsHits("src/elsewhere.ts", "const allowWrites = read(x); const readme = Read(x);")).toEqual([]);
   });
 });
+
+/** Pi's own flags, its agent folder's variable and Rec's launch, which only src/runtimes/local-pi/ names. */
+const PI_TEXT = /--no-context-files|--no-prompt-templates|--no-extensions|PI_CODING_AGENT_DIR|(["'])rec\1,/;
+const piHits = (path: string, text: string): string[] =>
+  path.startsWith("src/runtimes/local-pi/") ? [] : text.split("\n").flatMap((line, i) => (!isComment(line) && PI_TEXT.test(line) ? [`${path}:${i + 1}`] : []));
+
+describe("Pi's command line stays behind the runtime seam", () => {
+  it("is named in src/ only under src/runtimes/local-pi/", async () => {
+    const hits: string[] = [];
+    for (const file of await sources(join(ROOT, "src"))) hits.push(...piHits(relative(ROOT, file).split(sep).join("/"), await readFile(file, "utf8")));
+    expect(hits).toEqual([]);
+  });
+
+  it("fails on a flag, the variable or Rec outside it", () => {
+    for (const line of ['args.push("--no-extensions");', "env.PI_CODING_AGENT_DIR = dir;", 'await run("rec", ["status"]);']) {
+      expect(piHits("src/context.ts", line)).toEqual(["src/context.ts:1"]);
+      expect(piHits("src/runtimes/local-pi/index.ts", line)).toEqual([]);
+    }
+  });
+});

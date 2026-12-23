@@ -53,6 +53,7 @@ async function recReadiness(run: ProbeRun, timeoutMs: () => number): Promise<Loc
   const notReady = (problem: string): LocalReadiness => ({ state: "not-ready", version: null, problem });
   const status = await run("rec", ["status"], { timeoutMs: timeoutMs() });
   if (status.code === 127) return missing("rec", "rec");
+  if (status.code === 124) return notReady("`rec status` did not answer in time; check Rec");
   if (status.code !== 0) return notReady(`\`rec status\` exited ${status.code}; start Flint in Rec`);
   const answer = jsonOrUndefined(status.stdout);
   const server = RecStatus.safeParse(answer);
