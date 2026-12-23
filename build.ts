@@ -784,7 +784,7 @@ class KlyroBuild extends Build {
   openaiKey = parameter("OpenAI API key, the AI review's fallback").secret().env("OPENAI_API_KEY");
 
   /** A runaway guard shared by both reviewers, far above what a normal review spends. */
-  aiBudget = budget((b) => b.maxTokens(500_000));
+  aiBudget = budget((b) => b.maxTokens(800_000));
 
   /**
    * The klyro-worker-bee GitHub App the reviews post as. Absent locally and on a
