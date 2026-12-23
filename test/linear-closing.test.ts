@@ -47,6 +47,13 @@ describe("linearClosings", () => {
     }
   });
 
+  it("ignores a comment that starts within a line and goes on over others, and reads what follows it", () => {
+    expect(closes("Adds y. <!-- Fixes APP-42\nFixes APP-42\nFixes APP-42 -->")).toEqual([]);
+    expect(closes("Adds y. <!-- a\nb -->\nFixes APP-42")).toEqual(["APP-42"]);
+    expect(closes("Adds y. <!-- a --> Fixes APP-42")).toEqual(["APP-42"]);
+    expect(closes("Fixes <!-- a --> APP-42")).toEqual([]);
+  });
+
   it("does not read negation, as GitHub does not", () => {
     expect(closes("This does not close APP-42")).toEqual(["APP-42"]);
   });

@@ -17,15 +17,38 @@ const KEYWORD = /(?<![\p{L}\p{N}_-])(?:close[sd]?|closing|fix(?:e[sd]|ing)?|reso
 const ISSUE = /\[?(?:https:\/\/linear\.app\/([a-z0-9-]+)\/issue\/)?([A-Z][A-Z0-9]{0,19}-[1-9]\d{0,15})(?![\p{L}\p{N}_-])(?:\/[\w-]*)?(?:\]\([^\s()]*\))?/iuy;
 /** What stands between two issues of one list. */
 const SEPARATOR = /[ \t]*(?:[,&][ \t]*(?:and[ \t]+)?|[ \t]and[ \t]+)/iy;
-/** An escaped backtick, a code span (as many backticks at its end as at its start) or a comment. */
-const HIDDEN = /\\[\\`]|(?<!`)(`+)(?!`)[^]*?(?<!`)\1(?!`)|<!--.*?(?:-->|$)/gm;
+/** What may hide text: an escaped backtick, which hides none, a code span (as many backticks at its end as at its start) or the start of a comment. */
+const MARK = /\\[\\`]|(?<!`)(`+)(?!`)[^]*?(?<!`)\1(?!`)|<!--/g;
 /** A list item or a heading: like an empty line, it ends the paragraph before it, and no code span crosses it. */
 const NEW_BLOCK = /^$|^[ \t]*(?:[-*+]|\d{1,9}[.)]|#{1,6})[ \t]/;
 
-/** What stands in for a match of HIDDEN: an escaped backtick stays, and code or a comment leaves a mark no closing word reads past. */
-function withoutHidden(hidden: string): string {
-  if (hidden.startsWith("\\")) return hidden;
-  return hidden.startsWith("`") ? "`" : "\u0000";
+/** Where the comment that starts at `start` ends: after its `-->`, or at the end of its line, since `visibleLines` leaves out the lines it goes on over. */
+function commentEnd(text: string, start: number): number {
+  const inside = start + "<!--".length;
+  const newline = text.indexOf("\n", inside);
+  const lineEnd = newline === -1 ? text.length : newline;
+  const close = text.slice(inside, lineEnd).indexOf("-->");
+  return close === -1 ? lineEnd : inside + close + "-->".length;
+}
+
+/** `text` with a mark no closing word reads past in place of each code span and comment. */
+function withoutHidden(text: string): string {
+  let shown = "";
+  let at = 0;
+  for (;;) {
+    MARK.lastIndex = at;
+    const match = MARK.exec(text);
+    if (match === null) return shown + text.slice(at);
+    const [mark] = match;
+    shown += text.slice(at, match.index);
+    at = match.index + mark.length;
+    if (mark === "<!--") {
+      shown += "\u0000";
+      at = commentEnd(text, match.index);
+    } else {
+      shown += mark.startsWith("\\") ? mark : "`";
+    }
+  }
 }
 
 /** The paragraphs of `text` as Markdown shows them, without code and comments. */
@@ -35,7 +58,7 @@ function paragraphs(text: string): string[] {
     if (NEW_BLOCK.test(line)) found.push([]);
     found.at(-1)?.push(line);
   }
-  return found.map((lines) => lines.join("\n").replace(HIDDEN, withoutHidden));
+  return found.map((lines) => withoutHidden(lines.join("\n")));
 }
 
 /**
