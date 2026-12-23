@@ -6,7 +6,7 @@ This document records what v1 is and why. It is the source of truth for scope. A
 
 ## Goals
 
-- One person and their repos. Klyro works through three providers (see "Providers"): a tracker, where tracks and tickets live, a code host, where branches, changes, checks and reviews live, and an AI runtime, which runs every session, helper agent and one-shot model call. GitHub Issues is the default tracker, Linear a supported, optional one, GitHub the only code host implementation and Claude Code the only AI runtime implementation.
+- One person and their repos. Klyro works through three providers (see "Providers"): a tracker, where tracks and tickets live, a code host, where branches, changes, checks and reviews live, and an AI runtime, which runs every session, helper agent and one-shot model call. GitHub Issues is the default tracker, Linear a supported, optional one, GitHub the only code host implementation and Claude Code the default AI runtime implementation.
 - Written in TypeScript only. No Python, anywhere.
 - Runs on macOS or on a Linux box, through one platform adapter (see "Platform layer").
 - Cheap to leave running: shell-level waiting and checking, not model calls.
@@ -15,7 +15,7 @@ This document records what v1 is and why. It is the source of truth for scope. A
 
 - Deploys, release sessions, QA sessions, staging review, production checks. A ticket is done when its PR merges.
 - Trackers other than GitHub Issues and Linear, and code hosts other than GitHub. Linear is supported and optional: one mapped team and one repository, off until configured.
-- An AI runtime other than Claude Code. Other runtimes are planned in klyro-sh/klyro#272 but not supported in v1; the AI runtime interface is in scope.
+- Sessions and helper agents on an AI runtime other than Claude Code. They are planned in klyro-sh/klyro#272 but not supported in v1; the AI runtime interface is in scope, and so are one-shot prompts to a local model (see "AI runtime", Local Pi).
 - GitHub Projects v2. Status lives in labels.
 - Several Claude organizations, session sync between organizations.
 - A user-programmable flow engine. Klyro has one fixed pipeline with per-track switches.
@@ -38,11 +38,11 @@ This document records what v1 is and why. It is the source of truth for scope. A
 
 ## Providers
 
-Klyro reaches the outside world through three providers. The rest of this document describes what Klyro does in their terms; "GitHub model" describes the default tracker and code host, and "AI runtime" describes Claude Code, the only AI runtime implementation.
+Klyro reaches the outside world through three providers. The rest of this document describes what Klyro does in their terms; "GitHub model" describes the default tracker and code host, and "AI runtime" describes Claude Code, the default AI runtime implementation.
 
 - **Tracker:** where tracks and tickets live. GitHub Issues is the default. Linear uses explicit workspace and repository keys, live reads, team workflow states, and a document revision receipt for brief review. GitHub supplies the head, checks, review and merge state. "Linear pull requests" below says which PR closes a Linear ticket.
 - **Code host:** where branches, changes, checks, reviews and branch protection live. GitHub is the only implementation.
-- **AI runtime** ("runtime" for short): what runs every manager, worker and triage session, every helper agent and every one-shot model call. Claude Code is the only implementation. "Agent" stays the word for the manager and worker roles, and "helper agent" for `plugin/agents/*.md`.
+- **AI runtime** ("runtime" for short): what runs every manager, worker and triage session, every helper agent and every one-shot model call. Claude Code is the default implementation. "Agent" stays the word for the manager and worker roles, and "helper agent" for `plugin/agents/*.md`.
 
 **Where each is chosen.** The tracker is chosen per track: a track lives in exactly one tracker, and all its tickets live there too. The code host is chosen per repo: each repo Klyro works in has exactly one code host. Config names them. `providers.tracker` enables the configured tracker (default `github`). Linear tracks use explicit keys. `providers.codeHost` is the code host of every repo (default `github`). `providers.repoCodeHosts` maps a repo, as lowercase owner/repo, to its own code host, so one track may hold repos on different code hosts. An id Klyro has no provider for is refused when the config loads. `klyro doctor` and the Health page show a `providers` check that names each provider in use. Each provider's own check says whether it is reachable and signed in. Unless the API points are low, the `github` check also reads up to 10 track repos with `GET /repos/{owner}/{repo}` and warns, naming the repo, when a classic token (one GitHub answers with an `X-OAuth-Scopes` header) lacks the `repo` scope (`public_repo` is enough for a public repo), when the token cannot push to the repo, or when the read is refused or rate limited; it never prints the token, the header or GitHub's error text. The AI runtime is chosen per role, with an install-wide default for every role that names none (see "AI runtime", Binding).
 
@@ -64,7 +64,7 @@ When Linear answers HTTP 429 or its `RATELIMITED` error, Klyro says its rate lim
 
 A Linear ticket's worktree is at `<owner>/<repo>/<workspace>/<ID>` and its branch is `klyro/<ID>`. The id does not name its workspace, so the janitor deletes the branch only when exactly one ticket the clerk read in that repo has the id.
 
-**No speculation.** This document specifies no field, API, auth scheme or setting of any provider other than Linear, GitHub Issues, GitHub and Claude Code until an implementation of it exists. Jira, GitLab and Azure DevOps are named here only as examples of what the interfaces make possible, and so are other AI runtimes such as Codex, Gemini, LM Studio and Ollama.
+**No speculation.** This document specifies no field, API, auth scheme or setting of any provider other than Linear, GitHub Issues, GitHub, local Pi and Claude Code until an implementation of it exists. Jira, GitLab and Azure DevOps are named here only as examples of what the interfaces make possible, and so are other AI runtimes such as Codex and Gemini.
 
 ### Tracker
 
@@ -116,12 +116,12 @@ Guarantees Klyro relies on:
 
 ### AI runtime
 
-The AI runtime runs every model step Klyro takes: each manager, worker and triage session, each helper agent and each one-shot model call. Claude Code is the only implementation; "Today: …" below says what it does.
+The AI runtime runs every model step Klyro takes: each manager, worker and triage session, each helper agent and each one-shot model call. Claude Code is the default implementation; "Today: …" below says what it does.
 
 | Operation | Semantics |
 | --- | --- |
-| Obtain credentials | How the runtime signs in. Today: Claude Code's own login, in the macOS Keychain or in `~/.claude/.credentials.json`, a file every session's `Read` and `Edit` deny rules cover (`src/sessions/protected-paths.ts`). |
-| Probe | Says whether the runtime is installed, its version, and whether it is signed in. Today: `<command> --version` (code 127 or any failure is not installed; the parsed `x.y.z` against 2.1.314, see "Session sandbox") and `<command> auth status --json` (only its boolean `loggedIn` is read; other output, such as an older CLI without `auth`, means it cannot say), each with a 15-second timeout, run as argv, never through a shell. Nothing else the CLI prints (its account email, organisation or plan, a parse error) is kept, shown or logged. `klyro doctor` and the Health page show one `runtime <id>` check per runtime a role or the blind pick uses, after `tmux`: not installed and signed out fail (the latter with `<command> auth login` to copy; doctor never runs it), too old, a version it cannot read, and cannot say warn. An `ok` answer is kept 10 minutes in `<cache>/runtime-probe.json` per id and command; any other is probed again next run. The setup wizard runs the same probe and offers the sign-in, on the owner's yes. |
+| Obtain credentials | How the runtime signs in. Today: Claude Code's own login, in the macOS Keychain or in `~/.claude/.credentials.json`, a file every session's `Read` and `Edit` deny rules cover (`src/sessions/protected-paths.ts`), as they do Pi's own `~/.pi/agent/auth.json` and the login of the Pi that Rec runs, `~/.local/share/rec/clients/pi/user/auth.json`. |
+| Probe | Says whether the runtime is installed, its version, and whether it is signed in. Today: `<command> --version` (code 127 or any failure is not installed; the parsed `x.y.z` against 2.1.314, see "Session sandbox") and `<command> auth status --json` (only its boolean `loggedIn` is read; other output, such as an older CLI without `auth`, means it cannot say), each with a 15-second timeout, run as argv, never through a shell. Nothing else the CLI prints (its account email, organisation or plan, a parse error) is kept, shown or logged. `klyro doctor` and the Health page show one `runtime <id>` check per runtime a role or the blind pick uses, after `tmux`: not installed and signed out fail (the latter with `<command> auth login` to copy; doctor never runs it), too old, a version it cannot read, and cannot say warn. An `ok` answer is kept 10 minutes in `<cache>/runtime-probe.json` per id and command; any other is probed again next run. A runtime with no sign-in (`signInArgs` null) is `ok` without one and is never kept. An installed runtime that cannot answer now, such as one whose model server is stopped, fails with the reason. A `local-pi` runtime nothing uses gets the same check, after the others, but always `ok`: it is for information. The setup wizard runs the same probe and offers the sign-in, on the owner's yes. |
 | Launch a session | Starts a session for a role in its folder, under tmux, with the role's model, effort, rules and security policy. Today: `claude` with `--settings`, `--plugin-dir` and `--append-system-prompt` (see "Roles"). |
 | Resume a session | Starts a session again where it left off, such as after a reboot (see "Restoring sessions"). |
 | One-shot ask | Sends one prompt and returns one reply, with no tools, MCP servers, skills or saved session. Today: the decision inbox's blind pick, `claude -p` (see "Decision inbox"). |
@@ -133,14 +133,16 @@ The AI runtime runs every model step Klyro takes: each manager, worker and triag
 | Deliver the role's rules, skills, additions and helper agents | Gives the session Klyro's rules, its role's skills, the owner's additions and the helper agents (see "Roles", Delivery). Today: `AgentRuntime.delivery` (`src/runtimes/claude-code/plugin.ts`): the Klyro plugin, the shared rules followed by the `plugin/rules/claude-code.md` appendix, and `--append-system-prompt`. |
 | List its models and effort levels | Names the models and effort levels a role on it may use. Today: `CLAUDE_CODE_CATALOG` in `src/runtimes/claude-code/index.ts`: the models `haiku`, `sonnet`, `opus` and `fable` (any other model id also passes) and the effort levels `low` to `max`. |
 
-**Hard requirements.** A runtime that cannot probe, launch a session, run a one-shot ask, read a session's state from its screen, deliver the role's rules, or list its models cannot be configured at all. Every other operation is tied to a capability below.
+**Hard requirements.** Every runtime must support readiness checks, tool-free one-shot asks and a model catalog. A session runtime must also launch sessions, read their state from the screen and deliver the role's rules. Every other operation is tied to a capability below.
 
-**Binding.** Every role is bound to a runtime and a model, as two separate values, `runtime` and `model`, so the per-role `model` settings keep their meaning and an existing install needs no change. The roles are each session role (manager, worker, triage), each helper agent (`plugin/agents/*.md`) and each one-shot model call (today only the decision inbox's blind pick). An install-wide default runtime fills every role that names none, and is `claude-code`. One runtime kind may be configured more than once under different ids, such as two local model servers.
+A one-shot-only runtime (`local-pi`) may serve only an explicit `local-ask` or an explicitly configured inbox blind pick. Configuration rejects it as the default or as a manager, worker or triage runtime. Small workers inherit the worker runtime and helpers inherit their session, so neither can select it. Session launch and rule delivery also refuse direct calls. There is no fallback to another runtime. The Settings page offers a runtime without `pre-tool-hook` for the blind pick only.
+
+**Binding.** Every role is bound to a runtime and a model, as two separate values, `runtime` and `model`, so the per-role `model` settings keep their meaning and an existing install needs no change. The roles are each session role (manager, worker, triage), each helper agent (`plugin/agents/*.md`) and the decision inbox's blind pick. An install-wide default runtime fills every role that names none, and is `claude-code`. The separate `local-ask` command requires an explicit local runtime id and uses its configured model. One runtime kind may be configured more than once under different ids, such as two local model servers.
 
 The configuration (src/config.ts; the registry in src/runtimes/):
 
 - `defaultRuntime`: the install-wide default runtime id, `claude-code` unless set.
-- `runtimes.<id>`: a configured runtime, keyed by an id of a lowercase letter and up to 31 lowercase letters, digits or `-`, holding its `kind` and that kind's settings. The only kind is `claude-code`, whose optional settings are `command` (the CLI to run, default `claude` on PATH), `permissionMode` (passed as `--permission-mode`, default none) and `plugin` (load Klyro's plugin, default on). The id `claude-code` always exists: with no entry it is `{ "kind": "claude-code" }`. A kind Klyro has no runtime for is refused when the config loads.
+- `runtimes.<id>`: a configured runtime, keyed by an id of a lowercase letter and up to 31 lowercase letters, digits or `-`, holding its `kind` and that kind's settings. The kinds are `claude-code` and `local-pi`. `claude-code` has the optional settings `command` (the CLI to run, default `claude` on PATH), `permissionMode` (passed as `--permission-mode`, default none) and `plugin` (load Klyro's plugin, default on). `local-pi` has one required setting, `local` (its server and model, see "Local Pi" below), and takes no other. The id `claude-code` always exists: with no entry it is `{ "kind": "claude-code" }`. A kind Klyro has no runtime for is refused when the config loads.
 - `sessions.manager.runtime`, `sessions.worker.runtime` and `sessions.triage.runtime`: a session role's runtime id, or null for `defaultRuntime`. The triage's null uses the manager's runtime, as its null model and effort use the manager's. A small worker runs on the worker's runtime.
 - `inbox.blindPickRuntime`: the blind pick's runtime id, or null for `defaultRuntime`.
 
@@ -181,12 +183,22 @@ Before it starts a session, Klyro checks the role's needs against its runtime's 
 
 Guarantees Klyro relies on:
 
-- The hard requirements: probe, launch a session, one-shot ask, read a session's state from its screen, deliver the role's rules, and list its models.
+- The hard requirements above apply according to whether the runtime can host sessions or only answer one-shot requests.
 - A declared capability is enforced as "Session sandbox" describes for it. `pre-tool-hook` may fail open, as "Not covered" there says, so the sandbox and the deny rules stay the boundary.
 - A session's state is readable from its screen without a model call.
 - A one-shot ask has no tools.
 - The runtime never sends Klyro's state or config folders anywhere Klyro did not ask.
 - The runtime's credentials are covered by the "Session sandbox" deny rules, and never reach a session's prompt, a log or the web page.
+
+**Local Pi.** The optional `local-pi` kind (`src/runtimes/local-pi/`) sends one tool-free prompt through Pi to a model on this machine. `local` names either an existing Rec server with Flint, or a model at an OpenAI-compatible `/v1` endpoint on the loopback, with its port. It serves an inbox blind pick bound to it, or one explicit `klyro local-ask <id>` that reads the prompt from standard input and prints the reply, its token use and a billed cost of zero as JSON. No timer starts inference.
+
+- **Isolation.** Each request runs a fresh Pi in a temporary folder that is removed afterwards, with tools, extensions, skills, context files, prompt templates and the saved session off, and an environment of `PATH`, a home folder, the temp folder and, for Rec, `XDG_DATA_HOME`. Rec's Pi uses the agent folder Rec keeps for the owner; Klyro passes empty system prompt flags, so that folder's `SYSTEM.md` and `APPEND_SYSTEM.md` stay out.
+- **Trust in the server.** The owner supplies a trusted local server and Pi. Klyro refuses redirects when it reads the model list and passes the same base URL to Pi. Rec manages its own Pi provider. Klyro cannot enforce either client's redirect policy during inference or stop a server from forwarding prompts.
+- **The reply.** Pi trims outer whitespace on standard input, so Klyro does so first and requires the echoed prompt to match exactly. It reads the output only once Pi has exited, and accepts exactly one complete turn: only the events a tool-free run prints, no declared tools or tool results, the configured model and provider throughout, and a final transcript equal to the messages before it. After that transcript Pi may report that it shortens its session because the context is nearly full; a compaction before it, or one because the prompt did not fit, fails the request like anything else.
+- **Length.** Klyro reads at most 64 MB of output from Rec's Pi, which repeats the whole reply for every token, and 16 MB from a compatible server's. With Rec that is a reply of about 3,900 tokens.
+- **Time.** Readiness and inference share one 5-minute limit. When readiness uses it up, Klyro starts no inference.
+- **Errors** name the step that failed: Pi or Rec missing, the server unreachable, the model not listed, a timeout, too much output, an exit code, or a reply that cannot be read. They never hold model output or a program's own text.
+- **Versions.** Pi 1.10.0 is known to work with a compatible server; Rec picks its own version. Doctor reports the version it found with the known ones, and an unknown version is not a failure.
 
 ## GitHub model
 

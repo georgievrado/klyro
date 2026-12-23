@@ -84,15 +84,15 @@ flowchart LR
 
 ## Providers
 
-Klyro works through three providers, and only the implementations listed here are supported.
+Klyro works through three providers. GitHub Issues is the default tracker and Linear an optional one. GitHub is the only code host today. Claude Code runs every session; a local model can answer one-shot prompts.
 
 | Provider | What it does | Ships today | Add one |
 | --- | --- | --- | --- |
-| AI runtime | Runs the sessions, their helper agents and one-shot model calls. | [Claude Code](docs/runtimes/claude-code.md) | [docs/runtimes.md](docs/runtimes.md) |
+| AI runtime | Runs the sessions, their helper agents and one-shot model calls. | [Claude Code](docs/runtimes/claude-code.md), and [Local Pi](docs/runtimes/local-pi.md) for one-shot prompts | [docs/runtimes.md](docs/runtimes.md) |
 | Tracker | Holds the tracks and their tickets. | GitHub Issues (default), [Linear](#linear-tracker-adapter) (optional) | [docs/providers.md](docs/providers.md) |
 | Code host | Holds the branches, changes, checks and reviews. | GitHub | [docs/providers.md](docs/providers.md) |
 
-A role can run on its own runtime: set `sessions.<role>.runtime`. Codex, Gemini CLI and local models are planned in [klyro-sh/klyro#272](https://github.com/klyro-sh/klyro/issues/272) and not supported yet.
+A role can run on its own runtime: set `sessions.<role>.runtime`. Codex, Gemini CLI and sessions on local models are planned in [klyro-sh/klyro#272](https://github.com/klyro-sh/klyro/issues/272) and not supported yet.
 
 [SPEC.md "Providers"](SPEC.md#providers) describes what each provider does and where it is chosen.
 
@@ -270,6 +270,27 @@ The Settings page changes the same files through the same service, under a lock,
 
 `providers.tracker` and `providers.codeHost` choose the tracker and the default code host. Both default to `github`. `providers.repoCodeHosts` gives a repo its own code host, keyed by lowercase owner/repo. `klyro doctor` lists the providers in use.
 
+### A local model for one-shot prompts
+
+Klyro can send one-shot prompts through [Pi](https://pi.dev) to a model on your own machine: Rec with Flint, or an OpenAI-compatible server such as Ollama or LM Studio. Add one or both of these to your configuration, with a model id your server lists:
+
+```json
+{
+  "runtimes": {
+    "flint": { "kind": "local-pi", "local": { "server": "rec", "model": "flint" } },
+    "desk": { "kind": "local-pi", "local": { "server": "openai-compatible", "baseUrl": "http://127.0.0.1:11434/v1", "model": "qwen2.5-coder:7b" } }
+  }
+}
+```
+
+Start the server, run `klyro doctor`, then ask:
+
+```bash
+printf '%s\n' 'Summarize this test failure ...' | klyro local-ask flint
+```
+
+`inbox.blindPickRuntime` can name such a runtime too. Sessions and helper agents cannot run on one. [docs/runtimes/local-pi.md](docs/runtimes/local-pi.md) has the setup, the limits and what each error means.
+
 ## Update
 
 ```bash
@@ -325,6 +346,7 @@ Before you open a pull request:
 | [AGENTS.md](AGENTS.md) | The architecture, the code map, and the conventions for people and agents working on Klyro. |
 | [docs/runtimes.md](docs/runtimes.md) | How to add an AI runtime. |
 | [docs/runtimes/claude-code.md](docs/runtimes/claude-code.md) | The Claude Code runtime: what it needs, its settings, and how to run a second install. |
+| [docs/runtimes/local-pi.md](docs/runtimes/local-pi.md) | The local model runtime for one-shot prompts: its settings, checks, limits and errors. |
 | [`plugin/rules/KLYRO-RULES.md`](plugin/rules/KLYRO-RULES.md) | The rules every Klyro session starts with. |
 | [`api/openapi.json`](api/openapi.json) | The HTTP API, generated from the server's routes and schemas. |
 | [`changes/`](changes/README.md) | One changelog entry per pull request, shown on the Updates page. |

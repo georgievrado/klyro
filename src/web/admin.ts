@@ -600,7 +600,7 @@ export function configFields(config: KlyroConfig, raw: RawConfig, runtimeOf: Run
 
 /**
  * The built-in runtime's settings, every one its entry's schema has but the
- * `kind`: they lie under the `runtimes` record, so the schema walk does not
+ * `kind` and other kinds' own: they lie under the `runtimes` record, so the schema walk does not
  * reach them. Each shows the value in use, whichever key sets it: its own,
  * else the old key it replaced, else the default.
  */
@@ -609,7 +609,7 @@ function defaultRuntimeFields(runtimes: JsonSchema, config: KlyroConfig, raw: Ra
   const used = runtimeEntries(config);
   const defaults = runtimeEntries(parseConfig({}));
   return Object.entries(entry)
-    .filter(([setting]) => setting !== "kind")
+    .filter(([setting]) => setting !== "kind" && Object.hasOwn(defaults[DEFAULT_RUNTIME_ID] ?? {}, setting))
     .map(([setting, schema]) => {
       const path = ["runtimes", DEFAULT_RUNTIME_ID, setting];
       const key = path.join(".");
