@@ -783,7 +783,11 @@ class KlyroBuild extends Build {
 
   openaiKey = parameter("OpenAI API key, the AI review's fallback").secret().env("OPENAI_API_KEY");
 
-  /** A runaway guard shared by both reviewers, far above what a normal review spends. */
+  /**
+   * A runaway guard shared by both reviewers. Reviews of a diff near 60,000
+   * tokens have spent up to 521,000, so it leaves room for one at the
+   * `maxDiffTokens` below. Most reviews spend far less.
+   */
   aiBudget = budget((b) => b.maxTokens(800_000));
 
   /**

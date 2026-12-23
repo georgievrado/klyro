@@ -41,42 +41,42 @@ type Detail = z.infer<typeof detail>;
 const fields = "id identifier title updatedAt state { name } parent { identifier } team { id }";
 const page = "pageInfo { hasNextPage endCursor }";
 const details = `${fields} labels(first: 50) { nodes { id name } ${page} } inverseRelations(first: 25) { nodes { type issue { identifier state { type } } } ${page} }`;
-const full = `${details} description creator { id } documentContent { id updatedAt } history(first:50) { nodes { descriptionUpdatedBy { id } } ${page} }`;
+const full = `${details} description creator { id } documentContent { id updatedAt } history(first: 50) { nodes { descriptionUpdatedBy { id } } ${page} }`;
 export const queries = {
   viewer: {
     query: "query Owner { viewer { id } }",
     schema: z.object({ viewer: user }),
   },
   children: {
-    query: `query Children($id:String!, $after:String) { issue(id:$id) { children(first:25, after:$after) { nodes { ${details} subIssueSortOrder } ${page} } } }`,
+    query: `query Children($id: String!, $after: String) { issue(id: $id) { children(first: 25, after: $after) { nodes { ${details} subIssueSortOrder } ${page} } } }`,
     schema: z.object({ issue: z.object({ children: pageOf(child.extend({ subIssueSortOrder: z.number() })) }) }),
   },
   labels: {
-    query: `query Labels($id:String!) { team(id:$id) { labels(first:250) { nodes { id name } ${page} } } }`,
+    query: `query Labels($id: String!) { team(id: $id) { labels(first: 250) { nodes { id name } ${page} } } }`,
     schema: z.object({ team: z.object({ labels: pageOf(named) }) }),
   },
   label: {
-    query: "mutation Label($input:IssueLabelCreateInput!) { issueLabelCreate(input:$input) { success issueLabel { id } } }",
+    query: "mutation Label($input: IssueLabelCreateInput!) { issueLabelCreate(input: $input) { success issueLabel { id } } }",
     schema: z.object({ issueLabelCreate: z.object({ success: z.literal(true), issueLabel: user }) }),
   },
   create: {
-    query: `mutation Create($input:IssueCreateInput!) { issueCreate(input:$input) { success issue { ${fields} } } }`,
+    query: `mutation Create($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { ${fields} } } }`,
     schema: z.object({ issueCreate: z.object({ success: z.literal(true), issue: node }) }),
   },
   comment: {
-    query: "mutation Comment($input:CommentCreateInput!) { commentCreate(input:$input) { success comment { id url } } }",
+    query: "mutation Comment($input: CommentCreateInput!) { commentCreate(input: $input) { success comment { id url } } }",
     schema: z.object({ commentCreate: z.object({ success: z.literal(true), comment: user.extend({ url: z.url() }) }) }),
   },
   comments: {
-    query: `query Results($id:String!, $after:String) { issue(id:$id) { comments(first:50, after:$after) { nodes { id url body createdAt editedAt user { id } } ${page} } } }`,
+    query: `query Results($id: String!, $after: String) { issue(id: $id) { comments(first: 50, after: $after) { nodes { id url body createdAt editedAt user { id } } ${page} } } }`,
     schema: z.object({ issue: z.object({ comments: pageOf(comment) }) }),
   },
   open: {
-    query: `query Open($filter:IssueFilter!, $after:String) { issues(first:100, filter:$filter, after:$after) { nodes { ${fields} createdAt description } ${page} } }`,
+    query: `query Open($filter: IssueFilter!, $after: String) { issues(first: 100, filter: $filter, after: $after) { nodes { ${fields} createdAt description } ${page} } }`,
     schema: z.object({ issues: pageOf(node.extend({ createdAt: z.iso.datetime(), description: z.string().nullable() })) }),
   },
   detail: {
-    query: `query Detail($id:String!) { issue(id:$id) { ${full} } }`,
+    query: `query Detail($id: String!) { issue(id: $id) { ${full} } }`,
     schema: z.object({ issue: detail.nullable() }),
   },
   states: {
@@ -84,7 +84,7 @@ export const queries = {
     schema: z.object({ team: z.object({ states: z.object({ nodes: z.array(named) }) }) }),
   },
   update: {
-    query: `mutation Update($id:String!, $input:IssueUpdateInput!) { issueUpdate(id:$id, input:$input) { success issue { ${full} } } }`,
+    query: `mutation Update($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success issue { ${full} } } }`,
     schema: z.object({ issueUpdate: z.object({ success: z.literal(true), issue: detail }) }),
   },
 };
@@ -130,7 +130,10 @@ export class LinearTracker implements Tracker {
     for (const relation of detail.inverseRelations.nodes) {
       if (relation.type !== "blocks") continue;
       const { identifier, state: { type } } = relation.issue;
-      if (!identifier.startsWith(this.mapping.prefix + "-")) { blockersUnread++; continue; }
+      if (!identifier.startsWith(`${this.mapping.prefix}-`)) {
+        blockersUnread++;
+        continue;
+      }
       blockedBy.push({ ref: linearRef(this.mapping, identifier), closed: ["completed", "canceled", "duplicate"].includes(type) });
     }
     return { ref, url: ticketUrl(ref), title: detail.title, labels, blockedBy, blockersUnread,
@@ -269,7 +272,10 @@ export class LinearTracker implements Tracker {
         if (!z.string().regex(/^[a-f0-9]{64}$/).safeParse(digest).success) throw new Error("Invalid Linear review receipt. Review and save the brief again.");
         return digest;
       },
-      (error: unknown) => { if (!isNotFound(error)) throw error; return undefined; },
+      (error: unknown) => {
+        if (!isNotFound(error)) throw error;
+        return undefined;
+      },
     );
     const { closed, status } = this.ticket(d);
     const edit = d.history.nodes.find((h) => h.descriptionUpdatedBy?.length)?.descriptionUpdatedBy;
