@@ -1,120 +1,32 @@
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { buildProgram } from "../src/cli.js";
 import { blindPrompt, parseBlindReply, runBlindPick } from "../src/decisions/blind.js";
-import { Inbox } from "../src/decisions/inbox.js";
 import { PasskeyStore, Signer } from "../src/decisions/passkey.js";
 import { decisionSchema } from "../src/decisions/model.js";
 import { trackRegistry } from "../src/context.js";
 import { DecisionStore } from "../src/decisions/store.js";
-import { EventBus } from "../src/events/bus.js";
 import type { RunOptions } from "../src/exec.js";
 import { guardBash } from "../src/plugin/hooks.js";
 import { parseChangeRef, parseTicketRef } from "../src/refs.js";
 import { findingQuestion, findingQuestionId, type HeldFinding } from "../src/pipeline/held-findings.js";
-import { DEFAULT_SWITCHES, TrackRegistry } from "../src/tracks/registry.js";
-import { loadConfig, parseConfig } from "../src/config.js";
+import { DEFAULT_SWITCHES } from "../src/tracks/registry.js";
+import { parseConfig, type RawConfig } from "../src/config.js";
 import { resolveRuntime } from "../src/runtimes/index.js";
-import { SettingsService } from "../src/settings.js";
-import { pluginDir } from "../src/plugin/hooks.js";
-import { rolesView } from "../src/roles.js";
-import { WebViews } from "../src/web/views.js";
-import { LiveFeed } from "../src/web/feed.js";
 import { decisionsSchema, settingsHelpSchema, settingsSchema, shippedSchema } from "../src/web/schemas.js";
 import { SETTINGS_HELP } from "../src/web/shared-settings-help.js";
-import { type RunningInboxServer, startInboxServer, withdraw } from "../src/web/server.js";
+import { withdraw } from "../src/web/server.js";
 import { UpdateRefused, type UpdatesService } from "../src/updates.js";
 import { sampleDecision, sampleTrustDecision } from "./decision-fixtures.js";
 import { SoftAuthenticator } from "./soft-authenticator.js";
-import { IdentityStore } from "../src/identity/store.js";
 import { FakeClock, tempDir, tempPaths } from "./helpers.js";
+import { serve } from "./serve-inbox.js";
 
 /** Makes the nth write of a decision file fail with "disk full", once armed. */
 const disk = vi.hoisted(() => ({ failOn: 0, writes: 0 }));
 vi.mock("../src/fsutil.js", async (importOriginal) => (await import("./disk-fault.js")).failingDecisionWrites(disk, importOriginal));
-
-const servers: RunningInboxServer[] = [];
-afterEach(async () => {
-  for (const s of servers.splice(0)) await s.close();
-});
-
-async function serve(options: { onAnswered?: (id: string) => void; ui?: boolean; updates?: UpdatesService; feed?: boolean; identity?: boolean } = {}) {
-  const dir = await tempDir();
-  const uiDir = join(dir, "ui");
-  if (options.ui !== false) {
-    await mkdir(join(uiDir, "assets"), { recursive: true });
-    await writeFile(join(uiDir, "index.html"), '<!doctype html><script type="module" src="/assets/app-1a2b.js"></script>');
-    await writeFile(join(uiDir, "assets", "app-1a2b.js"), "console.log(1)");
-    await writeFile(join(uiDir, "favicon.svg"), "<svg/>");
-    // Beside the app's folder: a request must never reach it.
-    await writeFile(join(dir, "secret.js"), "secret");
-  }
-  const clock = new FakeClock();
-  const registry = new TrackRegistry(join(dir, "tracks.json"));
-  await registry.add(parseTicketRef("o/r#1"), new Date(0));
-  const events = new EventBus({ dir: join(dir, "events"), clock, waitForChange: async () => {} });
-  const passkeys = new PasskeyStore(join(dir, "passkey.json"));
-  const inbox = new Inbox({
-    store: new DecisionStore({ dir: join(dir, "decisions"), clock }),
-    passkeys,
-    registry,
-    events,
-    blindPick: async () => ({ state: "failed", error: "off" }),
-    url: "http://localhost/inbox",
-    now: () => clock.now(),
-  });
-  const configFile = join(dir, "config.json");
-  await writeFile(configFile, JSON.stringify({ timeZone: "UTC" }));
-  const configDir = join(dir, "config");
-  const settings = new SettingsService({ configFile, registry, logFile: join(dir, "settings.log"), clock, configDir, pluginDir: pluginDir() });
-  const roles = {
-    view: async () => rolesView({ pluginDir: pluginDir(), configDir, config: (await loadConfig(configFile)).config, passkey: (await passkeys.read()) !== undefined }),
-  };
-  const views = new WebViews({
-    registry,
-    tracks: async () => {
-      throw new Error("not signed in to GitHub");
-    },
-    sessions: async () => ({ list: async () => [] }),
-    store: inbox.store,
-    settled: async () => false,
-    events,
-    doctor: async () => [{ name: "config", status: "ok", detail: "valid" }],
-    config: async () => (await loadConfig(configFile)).config,
-    settings,
-    clock,
-  });
-  const feed = options.feed === true ? new LiveFeed({ store: inbox.store, registry, events, clock, every: () => () => {} }) : undefined;
-  const identity = options.identity === true ? new IdentityStore(dir, clock) : undefined;
-  const server = await startInboxServer({
-    inbox,
-    passkeys,
-    clock,
-    port: 0,
-    views,
-    settings,
-    roles,
-    uiDir,
-    onAnswered: (d) => options.onAnswered?.(d.posted.id),
-    ...(options.updates !== undefined ? { updates: options.updates } : {}),
-    ...(feed !== undefined ? { feed } : {}),
-    // The passkey replace route is an admin route; it calls no admin service.
-    ...(identity !== undefined ? { identity, admin: {} as never } : {}),
-  });
-  servers.push(server);
-  const origin = `http://localhost:${server.port}`;
-  const api = async (path: string, body?: unknown, headers: Record<string, string> = {}) => {
-    const response = await fetch(`${origin}${path}`, {
-      method: body === undefined ? "GET" : "POST",
-      headers: { "X-Klyro": "1", Origin: origin, ...(body === undefined ? {} : { "Content-Type": "application/json" }), ...headers },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    });
-    return { status: response.status, body: (await response.json().catch(() => ({}))) as Record<string, unknown>, headers: response.headers };
-  };
-  return { server, origin, api, inbox, events, dir, configFile, configDir, passkeys, identity };
-}
 
 /** A raw request, for headers fetch will not let a page set. */
 function raw(port: number, path: string, headers: Record<string, string>): Promise<{ status: number; location?: string }> {
@@ -166,8 +78,7 @@ describe("inbox server", () => {
   });
 
   it("moves the sign-in devices to the new passkey when the passkey is replaced", async () => {
-    const { api, origin, passkeys, identity, dir } = await serve({ identity: true });
-    if (identity === undefined) throw new Error("no identity store");
+    const { api, origin, passkeys, identity, dir } = await serve({ admin: true });
     const old = new SoftAuthenticator(origin);
     const first = await api("/api/passkey/options", {});
     expect((await api("/api/passkey/register", { response: old.register(first.body as { challenge: string }) })).body).toEqual({ registered: true });
@@ -192,8 +103,7 @@ describe("inbox server", () => {
   });
 
   it("still reports a replaced passkey as registered when the sign-in devices cannot be moved", async () => {
-    const { api, origin, passkeys, identity, dir } = await serve({ identity: true });
-    if (identity === undefined) throw new Error("no identity store");
+    const { api, origin, passkeys, identity, dir } = await serve({ admin: true });
     const old = new SoftAuthenticator(origin);
     const first = await api("/api/passkey/options", {});
     await api("/api/passkey/register", { response: old.register(first.body as { challenge: string }) });
@@ -209,6 +119,14 @@ describe("inbox server", () => {
     expect(registered).toMatchObject({ status: 200, body: { registered: true } });
     expect((await passkeys.read())?.id).toBe(next.id);
     expect((await identity.devices()).map((d) => d.credentialId)).toEqual([record.id]);
+  });
+
+  it("returns gateSkipped for an unsigned ask-first answer on a track with requireSignature off", async () => {
+    const { api, inbox, events } = await serve({ switches: { requireSignature: "false" } });
+    const { decision } = await inbox.post(sampleDecision({ id: "deploy", askFirst: "production" }));
+    const answered = await api("/api/v1/decisions/deploy/answer", { chosen: "disk", note: "", digest: decision.digest });
+    expect(answered).toMatchObject({ status: 200, body: { settled: true, told: true, gateSkipped: true, signature: { state: "unsigned" } } });
+    expect((await events.read(parseTicketRef("o/r#1"))).map((e) => e.type)).toEqual(["decision-answered", "gate-skipped"]);
   });
 
   it("registers a passkey, signs an ask-first answer, and tells the track's manager", async () => {
@@ -233,7 +151,7 @@ describe("inbox server", () => {
       assertion: key.sign(challenge.body as { challenge: string }),
     });
     expect(answered.status).toBe(200);
-    expect(answered.body).toMatchObject({ settled: true, told: true, signature: { state: "signed" } });
+    expect(answered.body).toMatchObject({ settled: true, told: true, gateSkipped: false, signature: { state: "signed" } });
     expect((await events.read(parseTicketRef("o/r#1"))).map((e) => e.type)).toEqual(["decision-answered"]);
 
     // A stale page, or a signature for another option, is refused.
@@ -388,6 +306,26 @@ describe("web app API", () => {
     expect((await api("/api/settings", { kind: "switch", track: "o/r#7", name: "paused", value: "true" })).status).toBe(400);
     expect((await api("/api/settings", { kind: "switch", track: "not a ref", name: "paused", value: "true" })).status).toBe(400);
     expect((await api("/api/settings", { kind: "config", key: "timeZone", value: "UTC" }, { Origin: "http://evil.example" })).status).toBe(403);
+  });
+
+  it.each([
+    ["true", {}, {}, { autoMerge: true }],
+    ["default", { autoMerge: "false" }, { gates: { autoMerge: true } }, {}],
+  ])("takes autoMerge %s unsigned only before a passkey is registered", async (value, switches: Record<string, string>, config: RawConfig, stored) => {
+    const change = { kind: "switch", track: "o/r#1", name: "autoMerge", value };
+    const open = await serve({ switches, config: JSON.stringify({ timeZone: "UTC", ...config }) });
+    const set = await open.api("/api/v1/settings", change);
+    expect(set.status).toBe(200);
+    expect(set.body.settings).toMatchObject({ tracks: [{ ref: "o/r#1", switches: { autoMerge: true } }] });
+    expect(JSON.parse(await readFile(join(open.dir, "tracks.json"), "utf8")).tracks[0].switches).toEqual(stored);
+
+    const locked = await serve({ switches, config: JSON.stringify({ timeZone: "UTC", ...config }) });
+    const key = new SoftAuthenticator(locked.origin);
+    const options = await locked.api("/api/passkey/options", {});
+    expect((await locked.api("/api/passkey/register", { response: key.register(options.body as { challenge: string }) })).status).toBe(200);
+    const before = await readFile(join(locked.dir, "tracks.json"), "utf8");
+    expect((await locked.api("/api/v1/settings", change)).status).toBe(403);
+    expect(await readFile(join(locked.dir, "tracks.json"), "utf8")).toBe(before);
   });
 
   it("refuses a switch on text that is no ref with 400 and the ref parser's message", async () => {
@@ -700,6 +638,26 @@ describe("batch answers to trust decisions on the page", () => {
     expect((await s.events.read(parseTicketRef("o/r#1"))).map((e) => e.type)).toEqual(["decision-answered", "decision-answered"]);
   });
 
+  it("refuses an assertion that cannot be read, for one answer, a batch and a role's prompt, and stores nothing", async () => {
+    const s = await batchServer();
+    const { decision } = await s.inbox.post(sampleDecision({ id: "deploy", askFirst: "production" }));
+    for (const assertion of [{}, { response: {} }]) {
+      for (const [path, body] of [
+        ["/api/v1/decisions/deploy/answer", { chosen: "disk", note: "", digest: decision.digest }],
+        ["/api/v1/decision-batch/answer", { entries: s.entries, chosen: "trust" }],
+        ["/api/v1/roles/prompt", { role: "worker", text: "Prefer small commits." }],
+      ] as const) {
+        expect(await s.api(path, { ...body, assertion }), `${path} ${JSON.stringify(assertion)}`).toMatchObject({ status: 403, body: { error: "the passkey response cannot be read" } });
+      }
+    }
+    for (const id of ["deploy", "trust-a", "trust-b"]) {
+      const stored = await s.inbox.store.get(id);
+      expect([stored.status, stored.answer], id).toEqual(["open", undefined]);
+    }
+    expect(s.recorded).toEqual([]);
+    await expect(readFile(join(s.configDir, "prompts", "worker.md"), "utf8")).rejects.toThrow("ENOENT");
+  });
+
   it("refuses an empty or too long list, and an id outside the decisions folder, before issuing a challenge", async () => {
     const s = await batchServer();
     const batchOptions = vi.spyOn(Signer.prototype, "batchOptions");
@@ -933,6 +891,7 @@ describe("API v1 on the localhost page", () => {
     await writeFile(configFile, JSON.stringify({ timeZone: "UTC", sessions: { worker: { model: "opus", small: { model: "haiku" } } } }));
     const body = settingsSchema.parse((await api("/api/v1/settings")).body);
     expect(body.settings.worker).toEqual({
+      runtime: null,
       model: "opus",
       effort: null,
       autoCompactPercent: null,
@@ -978,4 +937,3 @@ describe("API v1 on the localhost page", () => {
     expect(first).toEqual({ status: 200, type: "text/event-stream; charset=utf-8", text: "retry: 5000\n\n" });
   });
 });
-

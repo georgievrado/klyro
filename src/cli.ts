@@ -1,30 +1,35 @@
 import { writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, Option } from "commander";
 import { getConfigValue, loadConfig, parseConfig, saveConfig, setConfigValue } from "./config.js";
 import { formatReport, runDoctor } from "./doctor.js";
 import { registerBriefCommands } from "./commands/briefs.js";
+import { registerChangeCommands } from "./commands/changes.js";
 import { registerCheckCommands } from "./commands/checks.js";
 import { registerDecisionCommands } from "./commands/decisions.js";
 import { registerRepoTrustCommands } from "./commands/repo-trust.js";
 import { registerPipelineCommands } from "./commands/pipeline.js";
 import { registerSessionCommands, registerWorkerCommands } from "./commands/sessions.js";
 import { registerTrackCommands } from "./commands/tracks.js";
-import { type ContextDeps, localAsk, settingsService } from "./context.js";
+import { type ContextDeps, sessionRegistry, settingsService } from "./context.js";
 import { registerExtraCommands } from "./commands/extras.js";
 import { registerFindingCommands } from "./commands/findings.js";
 import { registerMemoryCommands } from "./commands/memory.js";
 import { registerOverlapCommands } from "./commands/overlaps.js";
 import { registerJanitorCommands } from "./commands/janitor.js";
 import { registerRoleCommands } from "./commands/roles.js";
+import { type HelperCommandDeps, registerHelperCommand } from "./commands/helper.js";
+import { registerLocalAskCommand } from "./commands/local-ask.js";
 import { registerRemoteCommands } from "./commands/remote.js";
 import { registerIdentityCommands } from "./commands/identity.js";
 import { type McpStdio, registerMcpCommands } from "./commands/mcp.js";
 import { openApiText } from "./web/api.js";
 import { runProcess } from "./exec.js";
+import { pluginDir } from "./plugin/hooks.js";
 import { resolvePaths } from "./paths.js";
 import { detectPlatform } from "./platform/index.js";
 import { type InstallDeps, JOBS } from "./install.js";
@@ -36,6 +41,10 @@ import { autoUpdateTick, recordRun, type RunRecord, runRecordFor } from "./autou
 import { CLONE_ROOT } from "./root.js";
 import { setBudgetCommand } from "./github/budget.js";
 import { explainSetting } from "./settings-explain.js";
+import { GATE_OWNER_ONLY, refuseInSession } from "./owner-only.js";
+
+const SIGN_IN_OWNER_ONLY = "Only the owner changes sign-in to Klyro's web app, in a terminal or on the Settings page; a Klyro session never does.";
+const OPEN_STREAMS_STAY = "Streams and terminals already open stay open until `klyro inbox serve` restarts.";
 
 function packageVersion(): string {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
@@ -44,6 +53,8 @@ function packageVersion(): string {
 
 export interface ProgramDeps extends ContextDeps {
   readonly out: (text: string) => void;
+  /** Writes to standard error; defaults to the process's. */
+  readonly err?: (text: string) => void;
   /** Marks the run as failed (exit code 1) without stopping it. */
   readonly fail: () => void;
   /** Runs a program attached to this terminal and resolves with its exit code. */
@@ -92,7 +103,7 @@ export function buildProgram(deps: ProgramDeps = defaultDeps()): Command {
   const root = deps.root ?? CLONE_ROOT;
   const program = new Command()
     .name("klyro")
-    .description("Takes GitHub issues from a brief to a merged pull request with Claude Code sessions.")
+    .description("An AI coding factory on your own machine, with the AI, the tracker and the code host as pluggable providers. It takes tickets from a brief to a merged change.")
     .version(packageVersion())
     // The GitHub budget record names the command that spent each call (src/github/budget.ts).
     .hook("preAction", (_program, action) => setBudgetCommand(commandPath(action)));
@@ -112,13 +123,6 @@ export function buildProgram(deps: ProgramDeps = defaultDeps()): Command {
       });
       deps.out(`${options.json ? JSON.stringify(results, null, 2) : formatReport(results)}\n`);
       if (results.some((r) => r.status === "fail")) deps.fail();
-    });
-
-  program.command("local-ask <runtime>")
-    .description("Send one prompt from stdin to a configured local Pi model and report token usage")
-    .action(async (id: string) => {
-      const result = await localAsk(deps, id, await (deps.stdin ?? readStdin)());
-      deps.out(JSON.stringify(result) + "\n");
     });
 
   const config = program.command("config").description("Read and change Klyro's settings");
@@ -159,13 +163,22 @@ export function buildProgram(deps: ProgramDeps = defaultDeps()): Command {
     .command("set <key> <value>")
     .description("Change one setting; the value is read as JSON when it parses, else as text")
     .action(async (key: string, value: string) => {
+      if (key === "gates" || key.startsWith("gates.")) refuseInSession(deps.env, GATE_OWNER_ONLY);
+      if (key === "identity" || key.startsWith("identity.")) refuseInSession(deps.env, SIGN_IN_OWNER_ONLY);
       const result = await settingsService(deps).setConfig(key, value, "cli");
       deps.out(`${key} = ${JSON.stringify(result.value)}\n`);
+      if (key !== "identity.signIn") return;
+      deps.out("Takes effect within 5 seconds.\n");
+      if (result.value !== true) return;
+      deps.out("Sign-in is now turned on. Check that the registered passkey is yours: klyro passkey status says since when one is registered.\n");
+      deps.out("If it is not yours, or there is none, turn sign-in off again: klyro config set identity.signIn false. Then remove a passkey that is not yours: klyro passkey remove.\n");
+      deps.out(`${OPEN_STREAMS_STAY}\n`);
     });
 
   registerTrackCommands(program, deps, { out: deps.out, fail: deps.fail });
   registerSessionCommands(program, deps, { out: deps.out, fail: deps.fail, interactive: deps.interactive });
   registerWorkerCommands(program, deps, { out: deps.out, fail: deps.fail });
+  registerChangeCommands(program, deps, { out: deps.out, fail: deps.fail });
   const install: InstallDeps = deps.install ?? {
     scheduler: () => detectPlatform({ platform: process.platform, run: deps.run, paths, env: deps.env }).scheduler,
     env: deps.env,
@@ -277,8 +290,11 @@ export function buildProgram(deps: ProgramDeps = defaultDeps()): Command {
     });
   registerCheckCommands(program, deps, { out: deps.out, fail: deps.fail });
   registerRoleCommands(program, deps, { out: deps.out, fail: deps.fail });
+  registerHelperCommand(program, helperCommandDeps(deps, install));
+  registerLocalAskCommand(program, deps, { out: deps.out, stdin: deps.stdin ?? readStdin });
   registerDecisionCommands(program, deps, {
     out: deps.out,
+    err: deps.err ?? ((text) => process.stderr.write(text)),
     fail: deps.fail,
     stdin: deps.stdin ?? readStdin,
     ...(deps.untilStopped !== undefined ? { untilStopped: deps.untilStopped } : {}),
@@ -286,6 +302,59 @@ export function buildProgram(deps: ProgramDeps = defaultDeps()): Command {
   registerRepoTrustCommands(program, deps, { out: deps.out });
 
   return program;
+}
+
+/** `klyro helper`'s deps from this process. The home folder is the account's, never `$HOME`, and read only when the command runs. */
+function helperCommandDeps(deps: ProgramDeps, { bin, node }: Pick<InstallDeps, "bin" | "node">): HelperCommandDeps {
+  const { stateDir, configDir, configFile } = deps.paths;
+  let reading = false;
+  return {
+    run: deps.run,
+    config: async () => (await loadConfig(configFile)).config,
+    env: deps.env,
+    get home() {
+      return userInfo().homedir;
+    },
+    stateDir,
+    configDir,
+    pluginDir: deps.pluginDir ?? pluginDir(),
+    bin,
+    node,
+    cwd: () => deps.cwd ?? process.cwd(),
+    sessions: sessionRegistry(deps.paths),
+    stdin: {
+      get isTTY() {
+        return process.stdin.isTTY === true;
+      },
+      read: async (maxBytes) => {
+        reading = true;
+        const chunks: Buffer[] = [];
+        let length = 0;
+        // Leaving the loop closes standard input, so an endless one is not read further.
+        for await (const chunk of process.stdin) {
+          chunks.push(chunk as Buffer);
+          length += (chunk as Buffer).length;
+          if (length >= maxBytes) break;
+        }
+        return Buffer.concat(chunks).subarray(0, maxBytes);
+      },
+    },
+    onSignal: (handler) => {
+      process.on("SIGTERM", handler);
+      process.on("SIGINT", handler);
+      return () => {
+        process.off("SIGTERM", handler);
+        process.off("SIGINT", handler);
+      };
+    },
+    out: deps.out,
+    err: (text) => process.stderr.write(text),
+    exit: (code) => {
+      process.exitCode = code;
+      // After a signal the read may still wait on standard input, which would keep the process alive.
+      if (reading) process.stdin.destroy();
+    },
+  };
 }
 
 /** `klyro update --scheduled`: one auto update tick, printed as one line. */

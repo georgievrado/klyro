@@ -1,9 +1,10 @@
-import { localRuntime, type LocalRuntime } from "./local-pi/index.js";
-import { type KlyroConfig, runtimeEntries } from "../config.js";
+import { type KlyroConfig, type RuntimeEntry, runtimeEntries } from "../config.js";
 import { CLAUDE_CODE_INHERITED_ENV_PREFIXES, type ClaudeCodeRuntime, claudeCodeRuntime } from "./claude-code/index.js";
 import { inboxBlindPickRuntime, sessionRoleRuntime } from "./catalog.js";
+import { type LocalPiDeps, type LocalPiRuntime, localPiRuntime } from "./local-pi/index.js";
 import type { Env } from "../paths.js";
 import type { AgentRuntime, RuntimeKind, RuntimeScreen, ScreenReader, TranscriptSource } from "./types.js";
+export { requirementText, type RuntimeVerdict, runtimeVerdict, versionText } from "./verdict.js";
 
 export {
   DEFAULT_RUNTIME_ID,
@@ -13,8 +14,11 @@ export {
   type AskInput,
   type AskResult,
   type DeliveryInput,
+  type HelperInput,
   type LaunchInput,
   type ParsedLaunch,
+  type ProbeRun,
+  type RuntimeProbe,
   type RuntimeCapability,
   type RuntimeDelivery,
   type RuntimeKind,
@@ -28,14 +32,20 @@ export {
   type UsageLine,
 } from "./types.js";
 export type { HookAdapter, HookEvent, HookReply, NotificationNeed, ToolCall } from "./types.js";
+export type { DenyRule, RuntimeSecurity, SandboxPolicy, SecurityPolicy } from "./types.js";
 
 /** A runtime of any kind Klyro has. Each kind's own fields stay on its type. */
-export type KnownRuntime = ClaudeCodeRuntime | LocalRuntime;
+export type KnownRuntime = ClaudeCodeRuntime | LocalPiRuntime;
+
+/** What a caller may pass every constructor; a kind takes what it needs. */
+export type RuntimeDeps = LocalPiDeps;
 
 /** Each runtime kind's constructor, keyed by kind, as `CODECS` keys ref codecs by provider (src/refs.ts). */
-export const RUNTIMES = {
-  "local-pi": localRuntime,
+export const RUNTIMES: {
+  readonly [K in RuntimeKind]: (id: string, settings: Omit<Extract<RuntimeEntry, { kind: K }>, "kind">, deps?: RuntimeDeps) => Extract<KnownRuntime, { kind: K }>;
+} = {
   "claude-code": claudeCodeRuntime,
+  "local-pi": localPiRuntime,
 };
 
 /** Each runtime kind's variable-name prefixes a session must not inherit, keyed as `RUNTIMES` is. */
@@ -53,12 +63,15 @@ export const INHERITED_ENV_PREFIXES: readonly string[] = [
  * The runtime configured under `id`. A config that loaded names only ids
  * that resolve (src/config.ts), so this throws only for an id it never named.
  */
-export function resolveRuntime(config: KlyroConfig, id: string): KnownRuntime {
+export function resolveRuntime(config: KlyroConfig, id: string, deps: RuntimeDeps = {}): KnownRuntime {
   const entry = runtimeEntries(config)[id];
   if (entry === undefined) throw new Error(`unknown runtime "${id}"`);
-  if (entry.kind === "local-pi") return RUNTIMES[entry.kind](id, entry.local);
-  const { kind, ...settings } = entry;
-  return RUNTIMES[kind](id, settings);
+  switch (entry.kind) {
+    case "claude-code":
+      return RUNTIMES[entry.kind](id, entry, deps);
+    case "local-pi":
+      return RUNTIMES[entry.kind](id, entry, deps);
+  }
 }
 
 /**
@@ -92,7 +105,7 @@ export function runtimeScreenFor(config: KlyroConfig, role: "manager" | "worker"
 
 /** The session roles whose transcripts the cost reports read. */
 export type TranscriptRole = "manager" | "worker" | "triage";
-const TRANSCRIPT_ROLES: readonly TranscriptRole[] = ["manager", "worker", "triage"];
+export const TRANSCRIPT_ROLES: readonly TranscriptRole[] = ["manager", "worker", "triage"];
 
 /** The transcript sources of the session roles' runtimes, and the runtimes and roles whose spend is unknown. */
 export interface TranscriptSources {
@@ -102,6 +115,10 @@ export interface TranscriptSources {
   readonly noUsage: readonly string[];
   /** The roles bound to those runtimes. */
   readonly unknownRoles: readonly TranscriptRole[];
+  /** By a source's `location`: the ids, sorted, of the roles' runtimes that share it. */
+  readonly runtimeIds: Readonly<Record<string, readonly string[]>>;
+  /** Each role's runtime id. */
+  readonly roleIds: Readonly<Record<TranscriptRole, string>>;
 }
 
 /**
@@ -116,16 +133,31 @@ export function transcriptSources(
   home: string,
   resolve: (id: string) => AgentRuntime = (id) => resolveRuntime(config, id),
 ): TranscriptSources {
-  const byRole = TRANSCRIPT_ROLES.map((role) => ({ role, id: roleRuntime(config, role) }));
-  const ids = [...new Set(byRole.map((r) => r.id))].sort();
+  const roleIds = Object.fromEntries(TRANSCRIPT_ROLES.map((role) => [role, roleRuntime(config, role)])) as Record<TranscriptRole, string>;
+  const ids = [...new Set(Object.values(roleIds))].sort();
   const sources = new Map<string, TranscriptSource>();
+  const runtimeIds: Record<string, string[]> = {};
   const noUsage: string[] = [];
   for (const id of ids) {
     const source = resolve(id).transcripts?.(env, home);
-    if (source === undefined) noUsage.push(id);
-    else if (!sources.has(source.location)) sources.set(source.location, source);
+    if (source === undefined) {
+      noUsage.push(id);
+      continue;
+    }
+    if (!sources.has(source.location)) sources.set(source.location, source);
+    (runtimeIds[source.location] ??= []).push(id);
   }
-  return { sources: [...sources.values()], noUsage, unknownRoles: byRole.filter((r) => noUsage.includes(r.id)).map((r) => r.role) };
+  return { sources: [...sources.values()], noUsage, unknownRoles: TRANSCRIPT_ROLES.filter((role) => noUsage.includes(roleIds[role])), runtimeIds, roleIds };
 }
 
 export { DEFAULT_SCREEN_READER } from "./default-screen.js";
+
+/**
+ * The distinct runtime ids the session roles and the blind pick use, sorted,
+ * as `providersInUse` lists providers (src/config.ts): what doctor and the
+ * setup wizard probe (klyro-sh/klyro#263).
+ */
+export function runtimesInUse(config: KlyroConfig): string[] {
+  const roles = (["manager", "worker", "triage"] as const).map((role) => roleRuntime(config, role));
+  return [...new Set([...roles, blindPickRuntime(config)])].sort();
+}

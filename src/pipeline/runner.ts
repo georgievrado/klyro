@@ -3,24 +3,23 @@ import type { Clock } from "../clock.js";
 import { configSchema } from "../config.js";
 import type { EventBus, NewEvent } from "../events/bus.js";
 import { LockTimeoutError, withLock } from "../lock.js";
-import type { SessionService, SessionState } from "../sessions/service.js";
+import type { SessionService } from "../sessions/service.js";
+import { asleepClause, liveWorkers, workerSlots } from "../sessions/slots.js";
 import { createHash } from "node:crypto";
 import { BriefError, parseBrief } from "../tickets/brief.js";
 import { isStartable, type Ticket, whyNotStartable } from "../tickets/model.js";
 import type { TicketStatus } from "../tickets/status.js";
 import { Refusal } from "../refusal.js";
-import type { TrackRegistry } from "../tracks/registry.js";
+import type { TrackEntry, TrackRegistry } from "../tracks/registry.js";
 import type { TrackService } from "../tracks/service.js";
 import { briefFiles, type Hold, heldBy, type InFlight, type InFlightTicket, errorMessage, listFiles, type OverlapChecker, overlapMark, statusLabel } from "./overlaps.js";
-import { formatTicketRef, parseTicketRef, sameTicket, type TicketRef, ticketIdentity } from "../refs.js";
+import { compareTickets, formatTicketRef, parseTicketRef, sameTicket, type TicketRef, ticketIdentity } from "../refs.js";
 import type { StallEntry } from "./state.js";
 import { type RunnerWait, RunnerWaitsStore, sameStall } from "./waits.js";
 import { safeText } from "../text.js";
+import { isUrgent, urgentFirst } from "../tracker/marks.js";
 import { readBudget } from "../github/budget.js";
 import { budgetLow, guardLogLine, noteOnce } from "../github/budget-guard.js";
-
-/** States in which a worker holds a working slot (as SessionService counts them). */
-const LIVE: ReadonlySet<SessionState> = new Set(["running", "needs-trust", "needs-attention"]);
 
 export interface RunnerDeps {
   readonly tracks: Pick<TrackService, "read" | "setStatus" | "readBrief">;
@@ -54,7 +53,10 @@ interface ReadTicket {
 export interface Peek {
   readonly candidates: Candidate[];
   readonly notes: string[];
+  /** The working slots taken, without the sleeping workers. */
   readonly working: number;
+  /** Sleeping workers, which take no slot, when there are any. */
+  readonly asleep?: number;
   readonly unreviewed: Unreviewed[];
   readonly held: Held[];
 }
@@ -80,14 +82,15 @@ interface Unreviewed {
   readonly textHash: string;
 }
 
-/** A ready ticket not claimed because it changes the same files as a ticket in flight, or one picked earlier in the run. */
+/** A ready ticket not claimed because it changes the same files as a ticket in flight, one picked earlier in the run, or a held ready ticket that goes first. */
 export interface Held {
   readonly track: TicketRef;
   readonly ticket: TicketRef;
   readonly other: TicketRef;
-  /** `(working, o/r#10)` for a ticket in flight; `(picked in this run)` for one picked earlier in this run, which gets no event. */
+  /** `(working, o/r#10)` for a ticket in flight; `(picked in this run)` for one picked earlier in this run, or `(ready, waiting first)` for a held ready ticket that goes first. */
   readonly otherLabel: string;
-  readonly picked: boolean;
+  /** Only a hold for a ticket in flight gets an event; the others last one run and are noted only. */
+  readonly kind: HoldKind;
   /** Every shared file, sorted. */
   readonly files: readonly string[];
   /** The other ticket's counted PR, when there is one. */
@@ -138,9 +141,29 @@ function acceptCommand(ticket: TicketRef, other: TicketRef): string {
   return `\`klyro overlaps accept ${formatTicketRef(ticket)} ${formatTicketRef(other)} --reason "<why>"\``;
 }
 
-function asHeld(track: TicketRef, ticket: TicketRef, hold: Hold, picked: boolean): Held {
-  const otherLabel = picked ? "(picked in this run)" : statusLabel(hold.other);
-  return { track, ticket, other: parseTicketRef(hold.other.ref), otherLabel, picked, files: hold.files, ...(hold.other.pull !== undefined ? { pull: hold.other.pull } : {}) };
+/** What holds a ready ticket: one in flight, one picked earlier in the run, or a ready ticket that waits and goes first. */
+export type HoldKind = "flight" | "picked" | "waiting";
+
+function asHeld(track: TicketRef, ticket: TicketRef, hold: Hold, kind: HoldKind): Held {
+  const otherLabel = kind === "picked" ? "(picked in this run)" : kind === "waiting" ? "(ready, waiting first)" : statusLabel(hold.other);
+  return { track, ticket, other: parseTicketRef(hold.other.ref), otherLabel, kind, files: hold.files, ...(hold.other.pull !== undefined ? { pull: hold.other.pull } : {}) };
+}
+
+/** A track's startable tickets, in sub-issue order, and how far a run has looked. */
+interface TrackScan {
+  readonly entry: TrackEntry;
+  /** The track's own notes, so its lines stay together although the tracks are walked twice. */
+  readonly notes: string[];
+  readonly tickets: readonly Ticket[];
+  next: number;
+}
+
+/** A ticket whose brief passed and that no ticket in flight holds. `overlap` says whether the overlap check ran for it, and with which accepted pairs. */
+interface Examined {
+  readonly ticket: Ticket;
+  readonly files: readonly string[];
+  readonly read: BriefRead;
+  readonly overlap: { readonly checked: true; readonly accepted: InFlight["accepted"] } | { readonly checked: false };
 }
 
 /** The mark that ends a wait event: a new stall or new shared files make a new one. */
@@ -174,7 +197,7 @@ function stalledWorker(other: TicketRef, stalls: readonly StallEntry[], now: num
 export type RunnerOutcome =
   | { readonly kind: "busy" }
   /** `notes` only when the waits check, which runs with every slot full too, failed. */
-  | { readonly kind: "full"; readonly working: number; readonly limit: number; readonly notes?: readonly string[] }
+  | { readonly kind: "full"; readonly working: number; readonly limit: number; /** Sleeping workers, not counted in `working`. */ readonly asleep?: number; readonly notes?: readonly string[] }
   | { readonly kind: "nothing"; readonly notes: readonly string[] }
   | { readonly kind: "ran"; readonly claimed: readonly TicketRef[]; readonly failed: readonly string[]; readonly notes: readonly string[] }
   /** The owner's GitHub budget is below the guard's share until `reset` (epoch seconds): the run read nothing. */
@@ -194,31 +217,50 @@ export class PipelineRunner {
    * claimed from a cached copy.
    */
   async peek(options: { overlaps: boolean }): Promise<Peek> {
-    const { candidates, notes, working, unreviewed, held } = await this.peekWith(await this.liveWorkers(), options);
-    return { candidates, notes, working, unreviewed, held };
+    const { candidates, notes, working, asleep, unreviewed, held } = await this.peekWith(await this.liveWorkers(), options);
+    return { candidates, notes, working, ...(asleep !== undefined ? { asleep } : {}), unreviewed, held };
   }
 
   private async liveWorkers() {
-    return (await this.deps.sessions.list()).filter((v) => v.record.role === "worker" && LIVE.has(v.state));
+    return liveWorkers(await this.deps.sessions.list());
+  }
+
+  /** The working slots taken, as `SessionService` counts them when it starts a worker. */
+  private slots(live: Awaited<ReturnType<PipelineRunner["liveWorkers"]>>) {
+    return workerSlots(live, this.deps.config.maxWorkingSessions, this.deps.clock.now());
   }
 
   /**
    * With `overlaps`, a ticket that passed its brief check is held while it
-   * changes the same files as a ticket in flight, or one picked earlier in
-   * this call; the tickets in flight are read at most once per call.
+   * changes the same files as a ticket in flight, one picked earlier in this
+   * call, or a ready ticket already held in this call, for any of these
+   * reasons, that goes first: one earlier on the same track, or one with a
+   * lower issue number on another track. An urgent ticket goes before every
+   * ticket that is not, in the pick and in these holds. So newer tickets on the same files do not keep passing a held
+   * one. Every track's first ticket not held for one in flight is
+   * found before any is picked, so the order of the tracks does not decide
+   * which waits. A held ticket further down another track is not looked for:
+   * that would read every ready ticket's brief on every run. The tickets in
+   * flight are read at most once per call.
    */
   private async peekWith(live: Awaited<ReturnType<PipelineRunner["liveWorkers"]>>, options: { overlaps: boolean }): Promise<PeekRun> {
-    const notes: string[] = [];
+    /** Each track's notes, in the order of the registry. */
+    const allNotes: string[][] = [];
     const read: ReadTicket[] = [];
     const unreviewed: Unreviewed[] = [];
     const held: Held[] = [];
     const picked: InFlightTicket[] = [];
+    /** Ready tickets held in this call, whatever holds them: a later ticket on the same files waits behind them. */
+    const waiting: InFlightTicket[] = [];
     let flight: Promise<InFlight | null> | undefined;
-    const readFlight = (): Promise<InFlight | null> => (flight ??= this.readInFlight(notes));
+    const readFlight = (notes: string[]): Promise<InFlight | null> => (flight ??= this.readInFlight(notes));
     const busy = live.map((v) => parseTicketRef(v.record.ref));
     const candidates: Candidate[] = [];
+    const scans: TrackScan[] = [];
     for (const entry of await this.deps.registry.list()) {
       const name = formatTicketRef(entry.ref);
+      const notes: string[] = [];
+      allNotes.push(notes);
       if (entry.switches.paused) {
         notes.push(`${name}: paused`);
         continue;
@@ -239,10 +281,15 @@ export class PipelineRunner {
         notes.push(`${name}: the track issue is closed`);
         continue;
       }
-      let ticket: Candidate["ticket"] | undefined;
-      let size: Candidate["size"];
-      for (const t of view.track.tickets) {
-        if (!isStartable(t) || busy.some((b) => sameTicket(b, t.ref))) continue;
+      scans.push({ entry, notes, tickets: urgentFirst(view.track.tickets.filter((t) => isStartable(t) && !busy.some((b) => sameTicket(b, t.ref)))), next: 0 });
+    }
+    // A track with an urgent ticket picks first, so its files win over another track's; its notes stay in the registry's order.
+    const urgentScan = (scan: TrackScan): boolean => scan.tickets.some(isUrgent);
+    scans.sort((a, b) => Number(urgentScan(b)) - Number(urgentScan(a)));
+    /** The track's next ticket whose brief passes and that no ticket in flight holds; each one held is noted and waits. */
+    const step = async (scan: TrackScan): Promise<Examined | undefined> => {
+      const { entry, notes } = scan;
+      for (let t = scan.tickets[scan.next++]; t !== undefined; t = scan.tickets[scan.next++]) {
         // A ready label set by hand skips `klyro brief write`; a worker cannot deliver without a brief.
         const checked = await this.briefProblem(t.ref, entry.switches.requireBriefReview);
         if ("why" in checked) {
@@ -251,29 +298,57 @@ export class PipelineRunner {
           continue;
         }
         const files = options.overlaps ? readyFiles(t.ref, checked.read, notes) : [];
-        if (files.length > 0) {
-          const inFlight = await readFlight();
-          if (inFlight !== null) {
-            const holds = [
-              ...heldBy(t.ref, files, inFlight).map((h) => asHeld(entry.ref, t.ref, h, false)),
-              ...heldBy(t.ref, files, { tickets: picked, accepted: inFlight.accepted }).map((h) => asHeld(entry.ref, t.ref, h, true)),
-            ];
-            if (holds.length > 0) {
-              for (const h of holds) notes.push(`${formatTicketRef(t.ref)}: not claimed: ${clause(h)}`);
-              held.push(...holds);
-              continue;
-            }
+        const inFlight = files.length > 0 ? await readFlight(notes) : null;
+        if (inFlight !== null) {
+          const holds = heldBy(t.ref, files, inFlight).map((h) => asHeld(entry.ref, t.ref, h, "flight"));
+          if (holds.length > 0) {
+            for (const h of holds) notes.push(`${formatTicketRef(t.ref)}: not claimed: ${clause(h)}`);
+            held.push(...holds);
+            waiting.push({ ticket: t, track: entry.ref, files: new Set(files) });
+            continue;
           }
-          picked.push({ ticket: t, track: entry.ref, files: new Set(files) });
         }
+        return { ticket: t, files, read: checked.read, overlap: inFlight === null ? { checked: false } : { checked: true, accepted: inFlight.accepted } };
+      }
+      return undefined;
+    };
+    const firsts: Array<Examined | undefined> = [];
+    for (const scan of scans) firsts.push(await step(scan));
+    for (const [i, scan] of scans.entries()) {
+      const { entry, notes } = scan;
+      let ticket: Candidate["ticket"] | undefined;
+      let size: Candidate["size"];
+      for (let found = firsts[i]; found !== undefined; found = await step(scan)) {
+        const t = found.ticket;
+        if (found.overlap.checked) {
+          const { accepted } = found.overlap;
+          // A held ticket goes first when only it is urgent. When both or neither are, the earlier one on this track does, or the lower number on another.
+          const first = waiting.filter((w) =>
+            isUrgent(w.ticket) === isUrgent(t) ? sameTicket(w.track, entry.ref) || compareTickets(w.ticket.ref, t.ref) < 0 : isUrgent(w.ticket),
+          );
+          const holds = [
+            ...heldBy(t.ref, found.files, { tickets: picked, accepted }).map((h) => asHeld(entry.ref, t.ref, h, "picked")),
+            ...heldBy(t.ref, found.files, { tickets: first, accepted }).map((h) => asHeld(entry.ref, t.ref, h, "waiting")),
+          ];
+          if (holds.length > 0) {
+            for (const h of holds) notes.push(`${formatTicketRef(t.ref)}: not claimed: ${clause(h)}`);
+            held.push(...holds);
+            waiting.push({ ticket: t, track: entry.ref, files: new Set(found.files) });
+            continue;
+          }
+        }
+        if (found.files.length > 0) picked.push({ ticket: t, track: entry.ref, files: new Set(found.files) });
         ticket = t;
-        size = briefSize(t.ref, checked.read, notes);
+        size = briefSize(t.ref, found.read, notes);
         break;
       }
-      if (ticket === undefined) notes.push(`${name}: nothing startable`);
+      if (ticket === undefined) notes.push(`${formatTicketRef(entry.ref)}: nothing startable`);
       else candidates.push({ track: entry.ref, ticket, ...(size !== undefined ? { size } : {}) });
     }
-    return { candidates, notes, working: live.length, unreviewed, held, tickets: read };
+    // Working slots go to urgent tickets first, also when a track's own urgent ticket is held and it offers another.
+    candidates.sort((a, b) => Number(isUrgent(b.ticket)) - Number(isUrgent(a.ticket)));
+    const slots = this.slots(live);
+    return { candidates, notes: allNotes.flat(), working: slots.taken, ...(slots.asleep > 0 ? { asleep: slots.asleep } : {}), unreviewed, held, tickets: read };
   }
 
   /**
@@ -310,10 +385,11 @@ export class PipelineRunner {
 
   private async claimTicketLocked(ref: TicketRef): Promise<{ track: TicketRef; ticket: TicketRef; session: string; notes: string[] }> {
     const name = formatTicketRef(ref);
-    const live = (await this.deps.sessions.list()).filter((v) => v.record.role === "worker" && LIVE.has(v.state));
+    const live = await this.liveWorkers();
     if (live.some((v) => sameTicket(parseTicketRef(v.record.ref), ref))) throw new Refusal(`${name} already has a running worker`);
     const limit = this.deps.config.maxWorkingSessions;
-    if (live.length >= limit) throw new Refusal(`${live.length} workers are running, the limit (${limit}); stop one or raise the limit`);
+    const { taken, asleep } = this.slots(live);
+    if (taken >= limit) throw new Refusal(`${taken} workers are running, the limit (${limit})${asleepClause(asleep)}; stop one or raise the limit`);
     // Another track that cannot be read does not keep this ticket from starting.
     const unread: string[] = [];
     for (const entry of await this.deps.registry.list()) {
@@ -339,7 +415,7 @@ export class PipelineRunner {
       if (files.length > 0) {
         const inFlight = await this.readInFlight(notes);
         if (inFlight !== null) {
-          const holds = heldBy(ticket.ref, files, inFlight).map((h) => asHeld(entry.ref, ticket.ref, h, false));
+          const holds = heldBy(ticket.ref, files, inFlight).map((h) => asHeld(entry.ref, ticket.ref, h, "flight"));
           if (holds.length > 0) {
             throw new Refusal(
               `${name} is not claimed: ${holds.map(clause).join("; ")}. If they can run together: ${holds.map((h) => acceptCommand(ticket.ref, h.other)).join(" and ")}`,
@@ -384,18 +460,24 @@ export class PipelineRunner {
     }
     const limit = this.deps.config.maxWorkingSessions;
     const live = await this.liveWorkers();
-    const overlaps = live.length < limit;
-    const { candidates, notes, working, unreviewed, held, tickets } = await this.peekWith(live, { overlaps });
+    const { taken, asleep } = this.slots(live);
+    const overlaps = taken < limit;
+    const { candidates, notes, unreviewed, held, tickets } = await this.peekWith(live, { overlaps });
     await this.tellUnreviewed(unreviewed);
-    const holds = held.filter((h) => !h.picked);
+    const holds = held.filter((h) => h.kind === "flight");
     await this.tellOverlaps(holds);
     const waitNotes = await this.checkWaits(holds, overlaps, tickets);
     notes.push(...waitNotes);
-    if (working >= limit) return { kind: "full", working, limit, ...(waitNotes.length > 0 ? { notes: waitNotes } : {}) };
+    if (taken >= limit) return { kind: "full", working: taken, limit, ...(asleep > 0 ? { asleep } : {}), ...(waitNotes.length > 0 ? { notes: waitNotes } : {}) };
     if (candidates.length === 0) return { kind: "nothing", notes };
     const claimed: TicketRef[] = [];
     const failed: string[] = [];
-    for (const candidate of candidates.slice(0, limit - working)) {
+    for (const candidate of candidates.slice(0, limit - taken)) {
+      // A sleeping worker that woke takes its slot again: stop before a claim that starting the worker would refuse.
+      if (this.slots(await this.liveWorkers()).taken >= limit) {
+        notes.push("the working slots filled up during this run; the next run claims the rest");
+        break;
+      }
       const result = await this.claim(candidate, notes);
       if ("session" in result) claimed.push(candidate.ticket.ref);
       else failed.push(`${formatTicketRef(candidate.ticket.ref)}: ${result.failed}`);

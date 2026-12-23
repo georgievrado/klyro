@@ -12,6 +12,7 @@ import { LockTimeoutError, withLock } from "../lock.js";
 import { formatTicketRef, parseTicketRef, sameTicket, type TicketRef, ticketIdentity, ticketPathSegments } from "../refs.js";
 import {
   activityFile,
+  BACKGROUND_SHELL_MAX_MS,
   deriveActivity,
   readActivity,
   SAFE_NAME,
@@ -20,13 +21,18 @@ import {
   screenChangedAt,
 } from "./activity.js";
 import type { Workspaces } from "./git.js";
-import { DEFAULT_RUNTIME_ID, type DeliveryInput, type KnownRuntime, resolveRuntime, roleRuntime, runtimeScreenFor, type TranscriptRole } from "../runtimes/index.js";
+import { DEFAULT_RUNTIME_ID, type DeliveryInput, type KnownRuntime, resolveRuntime, roleRuntime, runtimeScreenFor, type SecurityPolicy, type TranscriptRole } from "../runtimes/index.js";
+import { capabilityRefusal, missingCapabilities } from "../runtimes/capabilities.js";
+import { capabilitySettings } from "../runtimes/catalog.js";
 import type { RuntimeScreen, ScreenReader, ScreenState, TranscriptSource, TrustProblem } from "../runtimes/types.js";
 import type { Env } from "../paths.js";
 import type { LaunchCurrent, LaunchRecord } from "./launch-record.js";
 import type { Role, SessionRecord, SessionRegistry } from "./registry.js";
-import { buildBaseSettings, buildSessionSettings, type SandboxSupport, settingsFile } from "./sandbox.js";
+import { handoffDir } from "./handoff.js";
+import { recordSessionRuntime, sessionRuntimesFile } from "../session-runtimes.js";
+import { buildSecurityPolicy, type SandboxSupport, settingsFile } from "./sandbox.js";
 import { plainScreen } from "./screen-redact.js";
+import { asleepClause, liveWorkers, workerSlots } from "./slots.js";
 import type { Tmux, TmuxSession } from "./tmux.js";
 
 /** The one triage session's tmux name. */
@@ -51,9 +57,6 @@ const TRUST_POLL_EVERY_MS = 100;
 
 /** How long `list` and `capture` wait for the registry's lock to record `leftTrustAt`; past it they skip. */
 const LEFT_TRUST_WAIT_MS = 5_000;
-
-/** States in which a worker holds a working slot. */
-const LIVE: ReadonlySet<SessionState> = new Set(["running", "needs-trust", "needs-attention"]);
 
 export interface SessionView {
   readonly record: SessionRecord;
@@ -112,6 +115,10 @@ export interface SessionServiceDeps {
   readonly home?: string;
   /** A role's runtime's screen reader and display name, as one pair; unset, each role's runtime's own (`runtimeScreenFor`). Tests pass stubs. */
   readonly screens?: (role: Role) => RuntimeScreen;
+  /** The runtime configured under an id, for everything but screens; default `resolveRuntime`. Tests pass stubs. */
+  readonly resolveRuntime?: (config: KlyroConfig, id: string) => KnownRuntime;
+  /** Hears of a problem that stops nothing, such as a start the cost reports will not know; default standard error. */
+  readonly warn?: (message: string) => void;
 }
 
 /** What a trust answer was given for: one session instance and its folder. */
@@ -250,15 +257,16 @@ export class SessionService {
   private async startWorkerLocked(ref: TicketRef, options: StartOptions): Promise<SessionView> {
     const name = SessionService.nameFor("worker", ref);
     await this.refuseIfRunning(name);
-    const working = (await this.list()).filter((v) => v.record.role === "worker" && LIVE.has(v.state)).length;
     const limit = this.deps.config.maxWorkingSessions;
-    if (working >= limit) {
+    const { taken, asleep } = workerSlots(liveWorkers(await this.list()), limit, this.deps.clock.now());
+    if (taken >= limit) {
       throw new SessionError(
-        `${working} workers are running, the most maxWorkingSessions allows (${limit}); stop one or raise the limit`,
+        `${taken} workers are running, the most maxWorkingSessions allows (${limit})${asleepClause(asleep)}; stop one or raise the limit`,
       );
     }
-    // Before the worktree: a worker refused for a missing sandbox leaves nothing behind.
-    const settings = await writeSessionSettings(this.deps, name, "worker");
+    const runtime = this.runtimeOf(roleRuntime(this.deps.config, "worker", options.size));
+    // Before the worktree: a worker refused for its runtime or a missing sandbox leaves nothing behind.
+    const settings = await writeSessionSettings(this.deps, name, "worker", runtime);
     const worktree = await this.deps.workspaces.ensureWorktree(ref);
     const prompt =
       options.prompt ??
@@ -270,6 +278,7 @@ export class SessionService {
       cwd: worktree.path,
       worktree,
       prompt,
+      runtime,
       settings,
       ...(options.track !== undefined ? { track: formatTicketRef(options.track) } : {}),
       ...(options.size !== undefined ? { size: options.size } : {}),
@@ -368,7 +377,13 @@ export class SessionService {
       startedAt: Date.parse(v.record.startedAt),
       now,
     });
-    return { ...v, record: marked, state, activity };
+    // A shell started before this run of the session died with the earlier run, so only this run's count.
+    const since = Math.max(Date.parse(v.record.startedAt), now - BACKGROUND_SHELL_MAX_MS);
+    const background =
+      (activity.state === "idle" || activity.state === "waiting-manager") && path !== undefined && Number.isFinite(since)
+        ? await this.transcriptsFor(v.record.role)?.backgroundShells?.(path, since).catch(() => 0)
+        : undefined;
+    return { ...v, record: marked, state, activity: background !== undefined && background > 0 ? { ...activity, background } : activity };
   }
 
   /**
@@ -625,6 +640,12 @@ export class SessionService {
     } catch {
       // A leftover record is older than the next start, so it does not count.
     }
+    // The files it wrote for its helpers; the janitor removes what this leaves.
+    try {
+      await rm(handoffDir(this.deps.stateDir, session.record.name), { recursive: true, force: true });
+    } catch {
+      // Never fails the stop: handoffDir throws on a name that has no handoff folder.
+    }
     if (session.record.role === "worker") {
       await this.deps.ended?.(session.record, { keepWorktree: options.keepWorktree === true }).catch(() => undefined);
     }
@@ -634,17 +655,18 @@ export class SessionService {
   /**
    * What a restore compares a launch record with (`checkLaunchRecord`): what
    * a start of this session would use now, from the same deps. Writes
-   * nothing. Throws when the owner's additions are not valid or a worker's
-   * sandbox is refused.
+   * nothing. Throws when the owner's additions are not valid, the role's
+   * runtime lacks a capability it needs, or a worker's sandbox is refused.
    */
   async launchCurrent(registryRecord: SessionRecord): Promise<LaunchCurrent> {
     const deps = this.deps;
     const { config, stateDir } = deps;
     const role = registryRecord.role;
-    const settings = await sessionSettingsJson(deps, registryRecord.name, role);
-    const file = await readFile(settingsFile(stateDir, registryRecord.name)).catch(() => undefined);
     const runtimeId = roleRuntime(config, role);
-    const runtime = resolveRuntime(config, runtimeId);
+    const runtime = this.runtimeOf(runtimeId);
+    const policy = await sessionSecurityPolicy(deps, role, runtime);
+    const settings = runtime.security.render(policy);
+    const file = await readFile(settingsFile(stateDir, registryRecord.name)).catch(() => undefined);
     const shipped = deps.pluginDir;
     const plugin = shipped === undefined ? null : (await runtime.delivery.plan(() => this.deliveryInput(shipped))).pluginDir;
     const additions = deps.roles === undefined ? "" : checkAdditions(await readAdditions(deps.roles.configDir, role));
@@ -656,7 +678,7 @@ export class SessionService {
       parser: runtime,
       command: runtime.command,
       options: runtime.launchOptions(),
-      sandbox: (settings.sandbox as { enabled?: boolean } | undefined)?.enabled === true,
+      sandbox: policy.sandbox !== null,
       settingsSha256: sha256(settingsBytes(settings)),
       settingsFileSha256: file === undefined ? null : sha256(file),
       shippedPluginDir: deps.pluginDir ?? null,
@@ -667,6 +689,7 @@ export class SessionService {
       ...(small !== undefined ? { small } : {}),
       appendSystemPrompt: additions !== "" ? additionsBlock(role, additions) : null,
       stateDir,
+      configDir: deps.roles?.configDir ?? null,
     };
   }
 
@@ -761,7 +784,14 @@ export class SessionService {
 
   /** The runtime configured under `id`, from the service's config. Throws for an id the config does not name. */
   runtimeOf(id: string): KnownRuntime {
-    return resolveRuntime(this.deps.config, id);
+    return runtimeFrom(this.deps, id);
+  }
+
+  /** Why the runtime a role is bound to now may not run it, or undefined when it may (src/runtimes/capabilities.ts). */
+  capabilityRefusalFor(role: Role): string | undefined {
+    const runtime = this.runtimeOf(roleRuntime(this.deps.config, role));
+    const missing = missingCapabilities(role, runtime, this.deps.config);
+    return missing.length > 0 ? capabilityRefusal(role, runtime, missing) : undefined;
   }
 
   /** Whether the Bash sandbox can run here, or undefined when the service has no sandbox host. */
@@ -835,16 +865,17 @@ export class SessionService {
     worktree?: SessionRecord["worktree"];
     prompt: string;
     track?: string;
+    /** The runtime to start on, when the caller resolved it already; `settings` were written for it. */
+    runtime?: KnownRuntime;
     /** Set when the caller wrote the settings already (a worker, before its worktree). */
     settings?: WrittenSettings;
     /** A worker only: start on `sessions.worker.small`'s model and effort. */
     size?: "small";
   }): Promise<SessionView> {
-    const runtimeId = roleRuntime(this.deps.config, input.role, input.size);
-    const runtime = resolveRuntime(this.deps.config, runtimeId);
+    const runtime = input.runtime ?? this.runtimeOf(roleRuntime(this.deps.config, input.role, input.size));
     // The triage session uses the manager's model and effort for what it leaves unset.
     const role = sessionParams(this.deps.config, input.role, input.size);
-    const settings = input.settings ?? await writeSessionSettings(this.deps, input.name, input.role);
+    const settings = input.settings ?? await writeSessionSettings(this.deps, input.name, input.role, runtime);
     const additions = await this.additions(input.role);
     const plugin = await this.plugin(runtime);
     const launchArgv = runtime.launchArgs({
@@ -869,6 +900,8 @@ export class SessionService {
       // A worker's `docker compose` runs as a project named for it, so the janitor can find what it made.
       ...(input.role === "worker" ? { COMPOSE_PROJECT_NAME: input.name } : {}),
       ...(this.deps.node !== undefined ? { KLYRO_NODE: this.deps.node } : {}),
+      // A manager may decide without asking only on the folders it was started with (src/commands/decisions.ts).
+      ...(input.role === "manager" && this.deps.roles !== undefined ? { KLYRO_CONFIG_DIR: this.deps.roles.configDir, KLYRO_STATE_DIR: this.deps.stateDir } : {}),
     };
     const record: SessionRecord = {
       name: input.name,
@@ -882,8 +915,9 @@ export class SessionService {
     };
     // How it starts, kept for a later restore to check (src/sessions/launch-record.ts). A failed write starts nothing.
     // The runtime id only off the default, so a default setup's record stays readable by an older Klyro.
-    const launchRecord: LaunchRecord = { version: 1, ...(runtimeId !== DEFAULT_RUNTIME_ID ? { runtime: runtimeId } : {}), argv: launchArgv, env, cwd: input.cwd, sandbox: settings.sandbox, settingsSha256: settings.sha256 };
+    const launchRecord: LaunchRecord = { version: 1, ...(runtime.id !== DEFAULT_RUNTIME_ID ? { runtime: runtime.id } : {}), argv: launchArgv, env, cwd: input.cwd, sandbox: settings.sandbox, settingsSha256: settings.sha256 };
     await writeFileAtomic(launchRecordFile(this.deps.stateDir, input.name), `${JSON.stringify(launchRecord, null, 2)}\n`);
+    await this.noteRuntime(input.cwd, runtime.id);
     // Recorded first: a session that starts is never left untracked.
     await this.deps.registry.put(record);
     // The first prompt is Klyro's, not the owner's: it must not end away mode.
@@ -905,6 +939,16 @@ export class SessionService {
     }
     return { record, state: "running" };
   }
+
+  /** Notes the start's runtime for the cost reports; a failure only leaves that session's runtime unknown there. */
+  private async noteRuntime(cwd: string, runtime: string): Promise<void> {
+    try {
+      await recordSessionRuntime(this.deps.stateDir, { at: this.deps.clock.now(), cwd, runtime });
+    } catch (error) {
+      const warn = this.deps.warn ?? ((message: string) => void process.stderr.write(`${message}\n`));
+      warn(`could not note the session's runtime in ${sessionRuntimesFile(this.deps.stateDir)}, so the cost report may not know it: ${(error as Error).message}`);
+    }
+  }
 }
 
 /** A running session's state from what its screen shows: a menu waits on `needs-attention`. */
@@ -921,20 +965,31 @@ function hadTurn(activity: { readonly event: string; readonly at: string } | und
   return activity !== undefined && activity.event !== "start" && Date.parse(activity.at) >= Date.parse(startedAt);
 }
 
+/** The runtime configured under `id`: the one place this file resolves one. */
+function runtimeFrom(deps: SessionServiceDeps, id: string): KnownRuntime {
+  return (deps.resolveRuntime ?? resolveRuntime)(deps.config, id);
+}
+
 /**
- * The settings a session of this role gets, without writing them. With the
- * sandbox off (or no sandbox host), only the base settings: the role's own
- * and `disableAgentView`. A worker where the sandbox cannot run is refused,
- * unless `sessions.sandbox.whenUnavailable` is "guard-only".
+ * The security policy a session of this role gets. With the sandbox off (or
+ * no sandbox host), no rules: only the role's own settings. A worker where
+ * the sandbox cannot run is refused, unless `sessions.sandbox.whenUnavailable`
+ * is "guard-only".
+ *
+ * @param runtime The runtime the session is launched on. One that lacks a
+ *   capability the role needs is refused before any other work.
  */
-export async function sessionSettingsJson(deps: SessionServiceDeps, _name: string, role: Role): Promise<Record<string, unknown>> {
+export async function sessionSecurityPolicy(deps: SessionServiceDeps, role: Role, runtime: KnownRuntime): Promise<SecurityPolicy> {
   const { sandbox: host, config, stateDir } = deps;
+  const missing = missingCapabilities(role, runtime, config);
+  if (missing.length > 0) throw new SessionError(capabilityRefusal(role, runtime, missing));
   const options = config.sessions.sandbox;
-  const { autoCompactPercent, remoteControl } = config.sessions[role];
-  if (host === undefined || !options.enabled) return buildBaseSettings({ autoCompactPercent, remoteControl });
+  const { autoCompactPercent, remoteControl } = capabilitySettings(config.sessions[role], runtime.capabilities);
+  if (host === undefined || !options.enabled) return { role, autoCompactPercent, remoteControl, rules: null, sandbox: null };
   let sandbox = false;
   let failIfUnavailable = false;
-  if (role === "worker") {
+  // Without `os-sandbox` (let through by "guard-only") the machine's support says nothing: this runtime has no sandbox.
+  if (role === "worker" && runtime.capabilities.has("os-sandbox")) {
     const support = await host.support();
     if (support.ok) {
       sandbox = true;
@@ -950,7 +1005,7 @@ export async function sessionSettingsJson(deps: SessionServiceDeps, _name: strin
     const resolved = await realpath(path).catch(() => path);
     return resolved !== path ? { [path]: resolved } : {};
   };
-  return buildSessionSettings({
+  return buildSecurityPolicy({
     role,
     stateDir,
     configDir: host.configDir,
@@ -962,6 +1017,16 @@ export async function sessionSettingsJson(deps: SessionServiceDeps, _name: strin
     autoCompactPercent,
     remoteControl,
   });
+}
+
+/** The settings a session of this role gets on its runtime, without writing them. */
+export async function sessionSettingsJson(
+  deps: SessionServiceDeps,
+  _name: string,
+  role: Role,
+  runtime: KnownRuntime = runtimeFrom(deps, roleRuntime(deps.config, role)),
+): Promise<Record<string, unknown>> {
+  return runtime.security.render(await sessionSecurityPolicy(deps, role, runtime));
 }
 
 function sha256(bytes: string | Buffer): string {
@@ -985,14 +1050,13 @@ interface WrittenSettings {
   readonly sandbox: boolean;
 }
 
-async function writeSessionSettings(deps: SessionServiceDeps, name: string, role: Role): Promise<WrittenSettings> {
-  const settings = await sessionSettingsJson(deps, name, role);
-  const bytes = settingsBytes(settings);
+async function writeSessionSettings(deps: SessionServiceDeps, name: string, role: Role, runtime: KnownRuntime): Promise<WrittenSettings> {
+  const policy = await sessionSecurityPolicy(deps, role, runtime);
+  const bytes = settingsBytes(runtime.security.render(policy));
   const file = settingsFile(deps.stateDir, name);
   await ensurePrivateDir(dirname(file));
   await writeFileAtomic(file, bytes);
-  const sandbox = (settings.sandbox as { enabled?: unknown } | undefined)?.enabled === true;
-  return { file, sha256: createHash("sha256").update(bytes).digest("hex"), sandbox };
+  return { file, sha256: createHash("sha256").update(bytes).digest("hex"), sandbox: policy.sandbox !== null };
 }
 
 /**

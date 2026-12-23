@@ -210,6 +210,28 @@ describe("over Tailscale with remote.full", () => {
     expect(await screen.findByRole("heading", { name: "Settings" })).toBeTruthy();
   });
 
+  it("follows a back or forward pressed as the first view shows, before React re-subscribes", async () => {
+    at("/health");
+    routes["GET /api/decisions"] = { decisions: [], passkey: false, remote: true, full: true };
+    routes["GET /api/health"] = health;
+    routes["GET /api/settings"] = settingsView;
+    // Fire the popstate the moment the first view is in the DOM: React has committed full = true but not yet run that
+    // commit's effects. A listener that closed over full = false sent this press to Decisions; a loaded machine hit it now and then.
+    const pressed = new Promise<void>((resolve) => {
+      const observer = new MutationObserver(() => {
+        if (document.querySelector("main h1") === null) return;
+        observer.disconnect();
+        history.pushState(null, "", "/settings");
+        dispatchEvent(new PopStateEvent("popstate"));
+        resolve();
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+    });
+    render(<App remote />);
+    await pressed;
+    expect(await screen.findByRole("heading", { name: "Settings" })).toBeTruthy();
+  });
+
   it("shows the owner's actions on Now with full on, and hides them without it", async () => {
     const empty = { new: [], ready: [], working: [], review: [], held: [], done: [] };
     const now: NowView = {
@@ -338,11 +360,11 @@ describe("over Tailscale with remote.full", () => {
         configFile: "/c",
         stateDir: "/s",
         passkey: true,
-        fields: [{ key: "janitor.intervalMinutes", group: "janitor", type: "integer", nullable: false, min: 10, max: 1440, value: "60", default: "60", set: false, signed: false }],
+        fields: [{ key: "inbox.port", group: "inbox", type: "integer", nullable: false, min: 1024, max: 65535, value: "6767", default: "6767", set: false, signed: false }],
       } satisfies ConfigView;
       render(<App remote />);
-      const input = await screen.findByLabelText(/janitor\.intervalMinutes/);
-      fireEvent.change(input, { target: { value: "120" } });
+      const input = await screen.findByLabelText(/inbox\.port/);
+      fireEvent.change(input, { target: { value: "6800" } });
       const row = (input as HTMLElement).closest(".row") as HTMLElement;
       await act(async () => fireEvent.click(within(row).getByRole("button", { name: "Save" })));
       expect(await screen.findByText(`Not changed: ${NOT_SERVED}`)).toBeTruthy();
@@ -870,11 +892,12 @@ const settingsView: SettingsView = {
     maxWorkingSessions: 3,
     timeZone: "UTC",
     awayHours: null,
-    manager: { model: null, effort: null, autoCompactPercent: 50, remoteControl: "owner", choices: CHOICES },
-    worker: { model: null, effort: "high", autoCompactPercent: null, remoteControl: "off", choices: CHOICES, small: { model: null, effort: null } },
-    triage: { model: null, effort: null, autoCompactPercent: null, remoteControl: "off", choices: CHOICES },
+    manager: { runtime: null, model: null, effort: null, autoCompactPercent: 50, remoteControl: "owner", choices: CHOICES },
+    worker: { runtime: null, model: null, effort: "high", autoCompactPercent: null, remoteControl: "off", choices: CHOICES, small: { model: null, effort: null } },
+    triage: { runtime: null, model: null, effort: null, autoCompactPercent: null, remoteControl: "off", choices: CHOICES },
+    runtimes: { ids: ["claude-code"], sessionIds: ["claude-code"], default: "claude-code", blindPick: null },
   },
-  tracks: [{ ref: "o/r#1", switches: { autoMerge: false, requireSignature: true, scenarioBeforeMerge: false, requireBriefReview: true, paused: false, readyFloor: 2, qualityGate: true, holdNewDependencies: true } }],
+  tracks: [{ ref: "o/r#1", switches: { autoMerge: false, requireSignature: true, scenarioBeforeMerge: false, requireBriefReview: true, paused: false, readyFloor: 2, qualityGate: true, holdNewDependencies: true }, looser: [] }],
   log: [],
   defaults: SETTINGS_DEFAULTS,
 };
@@ -999,7 +1022,7 @@ describe("Settings", () => {
     expect(remote.selectedOptions[0]?.textContent).toBe("Off");
     const triage = screen.getByLabelText("Triage auto-compact point") as HTMLInputElement;
     expect(triage.value).toBe("");
-    expect(triage.placeholder).toBe("Claude Code's default");
+    expect(triage.placeholder).toBe("claude-code's default");
     fireEvent.change(remote, { target: { value: "owner" } });
     expect(screen.getByText("klyro config set sessions.worker.remoteControl owner")).toBeTruthy();
     fireEvent.change(compact, { target: { value: "60" } });
@@ -1019,8 +1042,8 @@ describe("Settings", () => {
     const texts = (select: HTMLElement) => [...(select as HTMLSelectElement).options].map((o) => o.textContent);
     await screen.findByLabelText("Manager effort");
     for (const [label, fallback] of [
-      ["Manager", "Claude Code's default"],
-      ["Worker", "Claude Code's default"],
+      ["Manager", "claude-code's default"],
+      ["Worker", "claude-code's default"],
       ["Triage", "The manager's"],
       ["Small-ticket worker", "The worker's"],
     ] as const) {
@@ -1039,8 +1062,8 @@ describe("Settings", () => {
     const texts = (select: HTMLElement) => [...(select as HTMLSelectElement).options].map((o) => o.textContent);
     const model = await screen.findByLabelText("Worker model");
     expect(model.tagName).toBe("SELECT");
-    expect(texts(model)).toEqual(["Claude Code's default", "m1"]);
-    expect(texts(screen.getByLabelText("Worker effort"))).toEqual(["Claude Code's default", "fast"]);
+    expect(texts(model)).toEqual(["fake's default", "m1"]);
+    expect(texts(screen.getByLabelText("Worker effort"))).toEqual(["fake's default", "fast"]);
     expect(texts(screen.getByLabelText("Small-ticket worker model"))).toEqual(["The worker's", "m1"]);
     expect(texts(screen.getByLabelText("Small-ticket worker effort"))).toEqual(["The worker's", "fast"]);
     expect(screen.queryByLabelText("Worker auto-compact point")).toBeNull();
@@ -1161,6 +1184,148 @@ describe("Settings roles", () => {
     await act(async () => fireEvent.click(within(manager).getByRole("button", { name: "Save additions" })));
     expect(await screen.findByText(/^Not changed: .*passkeys/)).toBeTruthy();
     expect(calls.some((c) => c.path === "/api/roles/prompt")).toBe(false);
+  });
+});
+
+describe("Settings roles: runtimes", () => {
+  const twoRuntimes: SettingsView = { ...settingsView, settings: { ...settingsView.settings, runtimes: { ids: ["claude-code", "second"], sessionIds: ["claude-code", "second"], default: "claude-code", blindPick: null } } };
+  const texts = (select: HTMLElement) => [...(select as HTMLSelectElement).options].map((o) => o.textContent);
+  const adminCalls = () => calls.filter((c) => c.path.startsWith("/api/admin/") && c.body !== undefined);
+  const saveRow = async (select: HTMLElement) => {
+    await act(async () => fireEvent.click(within(select.closest("[data-setting]") as HTMLElement).getByRole("button", { name: "Save" })));
+  };
+  let get: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    vi.stubGlobal("PublicKeyCredential", { parseCreationOptionsFromJSON: (o: unknown) => o, parseRequestOptionsFromJSON: (o: unknown) => o });
+    get = vi.fn(async () => ({ toJSON: () => ({ id: "cred" }) }));
+    Object.defineProperty(navigator, "credentials", { value: { get }, configurable: true });
+    at("/settings?section=roles");
+    routes["GET /api/settings"] = twoRuntimes;
+    routes["GET /api/roles"] = { ...rolesView, passkey: true };
+    routes["POST /api/admin/sign"] = { challenge: "abc" };
+  });
+
+  afterEach(() => {
+    Reflect.deleteProperty(navigator, "credentials");
+  });
+
+  it("lists the configured runtimes after the fallback, and says the effective one in the summary", async () => {
+    render(<App />);
+    const manager = await screen.findByLabelText("Manager runtime");
+    expect(texts(manager)).toEqual(["Default (claude-code)", "claude-code", "second"]);
+    expect((manager as HTMLSelectElement).value).toBe("");
+    expect(texts(screen.getByLabelText("Triage runtime"))[0]).toBe("The manager's (claude-code)");
+    expect(texts(screen.getByLabelText("Blind pick runtime"))[0]).toBe("Default (claude-code)");
+    const summary = (manager.closest("details") as HTMLElement).querySelector("summary") as HTMLElement;
+    expect(within(summary).getByText(/^claude-code/)).toBeTruthy();
+  });
+
+  it("offers a runtime that cannot run sessions to the blind pick only", async () => {
+    routes["GET /api/settings"] = { ...twoRuntimes, settings: { ...twoRuntimes.settings, runtimes: { ...twoRuntimes.settings.runtimes, sessionIds: ["claude-code"] } } };
+    render(<App />);
+    for (const name of ["Manager", "Worker", "Triage"]) expect(texts(await screen.findByLabelText(`${name} runtime`)).slice(1)).toEqual(["claude-code"]);
+    expect(texts(screen.getByLabelText("Blind pick runtime")).slice(1)).toEqual(["claude-code", "second"]);
+  });
+
+  it("shows no runtime select before the roles have loaded", async () => {
+    routes["GET /api/roles"] = () => new Promise(() => {});
+    render(<App />);
+    await screen.findByLabelText("Manager model");
+    expect(screen.queryByLabelText("Manager runtime")).toBeNull();
+    expect(screen.queryByLabelText("Blind pick runtime")).toBeNull();
+  });
+
+  it("signs the change, then posts it with the assertion, after asking once more", async () => {
+    routes["POST /api/admin/config"] = { command: "klyro config set sessions.manager.runtime second", config: {} };
+    const confirm = vi.fn(() => true);
+    vi.stubGlobal("confirm", confirm);
+    render(<App />);
+    const manager = await screen.findByLabelText("Manager runtime");
+    fireEvent.change(manager, { target: { value: "second" } });
+    expect(screen.getByText("klyro config set sessions.manager.runtime second")).toBeTruthy();
+    await saveRow(manager);
+    expect(await screen.findByText("Ran: klyro config set sessions.manager.runtime second")).toBeTruthy();
+    expect(confirm).toHaveBeenCalledWith(SETTINGS_HELP["sessions.manager.runtime"]?.confirm?.text);
+    expect(adminCalls().map((c) => [c.path, c.body])).toEqual([
+      ["/api/admin/sign", { action: { kind: "config", key: "sessions.manager.runtime", value: "second" } }],
+      ["/api/admin/config", { key: "sessions.manager.runtime", value: "second", assertion: { id: "cred" } }],
+    ]);
+  });
+
+  it("keeps Save off while a change is being sent, so a second click cannot send it again", async () => {
+    let answer: (value: unknown) => void = () => {};
+    routes["POST /api/admin/config"] = () => new Promise((resolve) => (answer = resolve));
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    render(<App />);
+    const manager = await screen.findByLabelText("Manager runtime");
+    fireEvent.change(manager, { target: { value: "second" } });
+    const save = within(manager.closest("[data-setting]") as HTMLElement).getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    await act(async () => fireEvent.click(save));
+    expect(save.disabled).toBe(true);
+    await act(async () => fireEvent.click(save));
+    expect(adminCalls().filter((c) => c.path === "/api/admin/config")).toHaveLength(1);
+    await act(async () => answer({ command: "klyro config set sessions.manager.runtime second", config: {} }));
+    expect(save.disabled).toBe(false);
+  });
+
+  it("posts nothing when the owner declines", async () => {
+    const confirm = vi.fn(() => false);
+    vi.stubGlobal("confirm", confirm);
+    render(<App />);
+    const manager = await screen.findByLabelText("Manager runtime");
+    fireEvent.change(manager, { target: { value: "second" } });
+    await saveRow(manager);
+    expect(confirm).toHaveBeenCalledWith(SETTINGS_HELP["sessions.manager.runtime"]?.confirm?.text);
+    expect(adminCalls()).toEqual([]);
+  });
+
+  it("sends the empty option as null to both the signature and the change", async () => {
+    routes["GET /api/settings"] = { ...twoRuntimes, settings: { ...twoRuntimes.settings, worker: { ...twoRuntimes.settings.worker, runtime: "second" } } };
+    routes["POST /api/admin/config"] = { command: "klyro config set sessions.worker.runtime null", config: {} };
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    render(<App />);
+    const worker = (await screen.findByLabelText("Worker runtime")) as HTMLSelectElement;
+    expect(worker.value).toBe("second");
+    fireEvent.change(worker, { target: { value: "" } });
+    await saveRow(worker);
+    expect(await screen.findByText("Ran: klyro config set sessions.worker.runtime null")).toBeTruthy();
+    const [sign, config] = adminCalls();
+    expect((sign?.body as { action: { value: unknown } }).action.value).toBe("null");
+    expect((config?.body as { value: unknown }).value).toBe("null");
+  });
+
+  it("shows the server's refusal and keeps the draft", async () => {
+    routes["POST /api/admin/config"] = fail(400, "second refuses the manager's model");
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    render(<App />);
+    const manager = (await screen.findByLabelText("Manager runtime")) as HTMLSelectElement;
+    fireEvent.change(manager, { target: { value: "second" } });
+    await saveRow(manager);
+    expect(await screen.findByText("Not changed: second refuses the manager's model")).toBeTruthy();
+    expect(manager.value).toBe("second");
+  });
+
+  it("posts nothing before a passkey exists", async () => {
+    routes["GET /api/roles"] = { ...rolesView, passkey: false };
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    render(<App />);
+    const manager = await screen.findByLabelText("Manager runtime");
+    fireEvent.change(manager, { target: { value: "second" } });
+    await saveRow(manager);
+    expect(await screen.findByText(/^Not changed: sessions\.manager\.runtime needs your passkey/)).toBeTruthy();
+    expect(adminCalls()).toEqual([]);
+  });
+
+  it("changes the blind pick's runtime in its own card", async () => {
+    routes["POST /api/admin/config"] = { command: "klyro config set inbox.blindPickRuntime second", config: {} };
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    render(<App />);
+    const blind = await screen.findByLabelText("Blind pick runtime");
+    fireEvent.change(blind, { target: { value: "second" } });
+    await saveRow(blind);
+    expect(await screen.findByText("Ran: klyro config set inbox.blindPickRuntime second")).toBeTruthy();
+    expect(adminCalls().at(-1)?.body).toMatchObject({ key: "inbox.blindPickRuntime", value: "second" });
   });
 });
 
@@ -1508,7 +1673,7 @@ describe("Updates", () => {
     render(<App />);
     const line = await screen.findByText(paragraph("Auto update:"));
     expect(line.textContent).toBe("Auto update: off. Turn it on in Settings.");
-    expect(line.querySelector("a")?.getAttribute("href")).toBe("/settings");
+    expect(line.querySelector("a")?.getAttribute("href")).toBe("/settings?setting=updates.auto");
   });
 
   it("says when auto update checks next, what its last check found, and marks an automatic run", async () => {
@@ -1755,7 +1920,7 @@ describe("Settings admin", () => {
     configFile: "/h/.config/klyro/config.json",
     stateDir: "/h/.local/state/klyro",
     passkey: false,
-    fields: [{ key: "janitor.intervalMinutes", group: "janitor", type: "integer", nullable: false, min: 10, max: 1440, value: "60", default: "60", set: false, signed: false }],
+    fields: [{ key: "inbox.port", group: "inbox", type: "integer", nullable: false, min: 1024, max: 65535, value: "6767", default: "6767", set: false, signed: false }],
   };
 
   it("shows both addresses, the config paths, and changes any key with the command it runs", async () => {
@@ -1763,17 +1928,17 @@ describe("Settings admin", () => {
     routes["GET /api/settings"] = settingsView;
     routes["GET /api/admin/remote"] = remote;
     routes["GET /api/admin/config"] = config;
-    routes["POST /api/admin/config"] = { command: "klyro config set janitor.intervalMinutes 120", config };
+    routes["POST /api/admin/config"] = { command: "klyro config set inbox.port 6800", config };
     render(<App />);
     expect(await screen.findByText("https://mac.tail1234.ts.net:8443/decisions")).toBeTruthy();
     expect(screen.getByText("http://localhost:6767/now")).toBeTruthy();
     expect(await screen.findByText("/h/.config/klyro/config.json")).toBeTruthy();
-    fireEvent.change(screen.getByLabelText(/janitor\.intervalMinutes/), { target: { value: "120" } });
-    expect(screen.getByText("klyro config set janitor.intervalMinutes 120")).toBeTruthy();
-    const row = (screen.getByLabelText(/janitor\.intervalMinutes/) as HTMLElement).closest(".row") as HTMLElement;
+    fireEvent.change(screen.getByLabelText(/inbox\.port/), { target: { value: "6800" } });
+    expect(screen.getByText("klyro config set inbox.port 6800")).toBeTruthy();
+    const row = (screen.getByLabelText(/inbox\.port/) as HTMLElement).closest(".row") as HTMLElement;
     await act(async () => fireEvent.click(within(row).getByRole("button", { name: "Save" })));
-    expect(calls.find((c) => c.path === "/api/admin/config" && c.body !== undefined)?.body).toEqual({ key: "janitor.intervalMinutes", value: "120" });
-    expect(await screen.findByText("Ran: klyro config set janitor.intervalMinutes 120")).toBeTruthy();
+    expect(calls.find((c) => c.path === "/api/admin/config" && c.body !== undefined)?.body).toEqual({ key: "inbox.port", value: "6800" });
+    expect(await screen.findByText("Ran: klyro config set inbox.port 6800")).toBeTruthy();
   });
 
   it("needs the passkey to remove a device key once one is registered, and sends nothing without it", async () => {

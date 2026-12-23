@@ -19,15 +19,19 @@ export const screenSchema = z
   })
   .meta({ id: "SessionScreen" });
 
-/** The first text message on a terminal socket, and every later resize. */
+/** The first text message on a terminal socket, and every later resize. Only a gated terminal reads `token`, and only in the first message. */
 export const terminalSizeMessage = z
-  .strictObject({ cols: z.number().int().min(1).max(1000), rows: z.number().int().min(1).max(1000) })
+  .strictObject({
+    cols: z.number().int().min(1).max(1000),
+    rows: z.number().int().min(1).max(1000),
+    token: z.string().max(200).optional().describe("A sign-in session's token: the first message needs it on the localhost page while `identity.signIn` is on; not used over Tailscale until klyro-sh/klyro#206"),
+  })
   .meta({ id: "TerminalSize", description: "Text message on the terminal WebSocket: the browser terminal's size in cells" });
 
 /** What the WebSocket upgrade's 101 answer leads to, for the OpenAPI document. */
 export const terminalSocketText =
   "A WebSocket (RFC 6455), served only on the localhost page. The browser sends `Origin`, which must be the page's own. " +
-  "The first message is text, a TerminalSize, within 10 seconds; later text messages resize. Binary messages are keys typed into the session (at most 1 MiB each). " +
+  "The first message is text, a TerminalSize, within 10 seconds; on the localhost page, while `identity.signIn` is on, it must hold a sign-in session's `token` (not used over Tailscale until klyro-sh/klyro#206). Later text messages resize. Binary messages are keys typed into the session (at most 1 MiB each). " +
   'The server sends the pane\'s history and screen, then everything the session writes, as binary messages; on a refusal it sends one text message `{"error": "…"}` and closes. ' +
   "Closing the socket detaches; the session keeps running.";
 

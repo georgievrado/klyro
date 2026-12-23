@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readByProvider } from "./batch.js";
 import { type Clock, systemClock } from "./clock.js";
 import { configSchema, type KlyroConfig, loadConfig } from "./config.js";
 import { autoUpdateView } from "./autoupdate.js";
@@ -8,6 +9,7 @@ import { runBlindPick } from "./decisions/blind.js";
 import { Inbox } from "./decisions/inbox.js";
 import { EnrollmentStore, RemoteKeyStore } from "./decisions/remote-keys.js";
 import { IdentityStore } from "./identity/store.js";
+import type { ProveQueue } from "./quality/prove-queue.js";
 import { ServeRecordStore } from "./remote/serve.js";
 import { PasskeyStore } from "./decisions/passkey.js";
 import { DecisionStore } from "./decisions/store.js";
@@ -20,17 +22,17 @@ import { fetchReviewDetail } from "./github/review-panel.js";
 import { Clerk, type ClerkDeps } from "./pipeline/clerk.js";
 import { PipelineRunner } from "./pipeline/runner.js";
 import { pluginDir } from "./plugin/hooks.js";
-import { ClerkStateStore, healthStalls } from "./pipeline/state.js";
+import { ClerkStateStore, escalationsOf, healthStalls, mergeHolds } from "./pipeline/state.js";
 import { liveWaits, RunnerWaitsStore } from "./pipeline/waits.js";
 import { ciRunLinks } from "./pipeline/ci-runs.js";
 import { Workspaces } from "./sessions/git.js";
 import { SessionRegistry } from "./sessions/registry.js";
 import { SessionRestore } from "./sessions/restore.js";
 import { SessionService } from "./sessions/service.js";
-import { type SandboxSupport, sandboxReadiness } from "./sessions/sandbox.js";
+import type { SandboxSupport } from "./sessions/sandbox.js";
 import { Tmux } from "./sessions/tmux.js";
 import { type Env, type KlyroPaths, ownerKeyFile, passkeyFile } from "./paths.js";
-import { TrackRegistry } from "./tracks/registry.js";
+import { trackRegistry, tracksFile } from "./tracks/registry.js";
 import { TrackService } from "./tracks/service.js";
 import { createReadCache, createTrackers, trackerFor } from "./tracker/registry.js";
 import { type CodeHosts, codeHostFor, createCodeHosts } from "./codehost/registry.js";
@@ -42,8 +44,9 @@ import { SettingsService } from "./settings.js";
 import { promptsDir, rolesView } from "./roles.js";
 import { blindPickRuntime, resolveRuntime, roleRuntime, runtimeScreenFor } from "./runtimes/index.js";
 import type { FeedChange, RolesView } from "./web/shared.js";
+import type { SignInConfig } from "./web/signin.js";
 import { WebViews } from "./web/views.js";
-import { SessionTerminals } from "./web/terminal.js";
+import { SessionTerminals, type SessionTerminalsDeps } from "./web/terminal.js";
 import { UPDATE_FILES, UpdatesService, updateDir } from "./updates.js";
 import { reportsDir } from "./scorecard.js";
 import { triageResumedFile, triageRunsFile } from "./triage-cost.js";
@@ -62,7 +65,7 @@ export const klyroFiles = {
   passkey: passkeyFile,
   remoteKeys: (stateDir: string) => join(stateDir, "remote-keys.json"),
   remoteServe: (stateDir: string) => join(stateDir, "remote-serve.json"),
-  tracks: (configDir: string) => join(configDir, "tracks.json"),
+  tracks: tracksFile,
 } as const;
 
 export interface ContextDeps {
@@ -84,6 +87,8 @@ export interface ContextDeps {
   readonly isTerminal?: () => boolean;
   /** The home folder the sessions' `~/` deny rules mean; tests pass their own. Defaults to `os.homedir()`. */
   readonly home?: string;
+  /** The queue `klyro prove` waits in; tests pass their own. Defaults to the machine's. */
+  readonly proveQueue?: ProveQueue;
 }
 
 /** The sessions Klyro started, `<state>/sessions.json`. */
@@ -91,24 +96,21 @@ export function sessionRegistry(paths: KlyroPaths): SessionRegistry {
   return new SessionRegistry(klyroFiles.sessions(paths.stateDir));
 }
 
-export async function localAsk(deps: ContextDeps, id: string, prompt: string) {
-  const { config } = await loadConfig(deps.paths.configFile);
-  const runtime = resolveRuntime(config, id);
-  if (runtime.kind !== "local-pi") throw new Error("Expected a configured local-pi runtime");
-  const env = Object.fromEntries(Object.entries(deps.env).filter((kv): kv is [string, string] => typeof kv[1] === "string"));
-  const result = await runtime.ask(deps.run, { prompt, model: null, env, timeoutMs: 300000 });
-  if (!result.ok) throw new Error(result.error);
-  return result;
-}
-
 /** The web terminal: sessions' screens and their WebSocket, for the registry's sessions only. */
-export function sessionTerminals(deps: ContextDeps, log?: (line: string) => void): SessionTerminals {
-  return new SessionTerminals({ registry: sessionRegistry(deps.paths), run: deps.run, env: deps.env, clock: deps.clock ?? systemClock, ...(log !== undefined ? { log } : {}) });
+export function sessionTerminals(deps: ContextDeps, options: Pick<SessionTerminalsDeps, "signInOn" | "log" | "spawn" | "after">): SessionTerminals {
+  const identity = identityStore(deps);
+  return new SessionTerminals({
+    ...options,
+    registry: sessionRegistry(deps.paths),
+    run: deps.run,
+    env: deps.env,
+    clock: deps.clock ?? systemClock,
+    // Passkeys, and so sign-in sessions, belong to localhost: a page on 127.0.0.1 has none.
+    authorize: async (token, host) => /^localhost:\d+$/.test(host) && (await identity.check(token, `http://${host}`)) !== undefined,
+  });
 }
 
-export function trackRegistry(paths: KlyroPaths): TrackRegistry {
-  return new TrackRegistry(klyroFiles.tracks(paths.configDir));
-}
+export { trackRegistry };
 
 /** The clerk's state file, clerk.json: one place builds its store for the clerk, the janitor, the inbox and the Health page. */
 export function clerkStateStore(deps: { readonly paths: Pick<ContextDeps["paths"], "stateDir"> }): ClerkStateStore {
@@ -159,7 +161,7 @@ function overlapCheckerFor(deps: ContextDeps, client: GitHubClient, tracks: Trac
     tracks,
     registry: trackRegistry(deps.paths),
     pulls: {
-      linked: (ticket) => codeHostFor(hosts, ticket).changesClosing(ticket),
+      linked: (tickets) => readByProvider(tickets, (refs, first) => codeHostFor(hosts, first).changesClosingEach(refs)),
       files: (pull) => codeHostFor(hosts, pull).changeFiles(pull),
       // The owner's login on GitHub, the only code host until a repo can name its own (klyro-sh/klyro#161).
       viewer: async () => (login ??= await hosts.github.owner()),
@@ -268,13 +270,11 @@ export function createWebViews(deps: ContextDeps, inbox: Inbox): WebViews {
     config: async () => (await loadConfig(deps.paths.configFile)).config,
     settings: settingsService(deps),
     clock: deps.clock ?? systemClock,
-    escalations: async () => Object.values((await clerkStateStore(deps).read()).escalated),
+    escalations: async () => escalationsOf(await clerkStateStore(deps).read()),
+    tickets: async () => (await clerkStateStore(deps).read()).tickets,
     stalls: async () => healthStalls((await clerkStateStore(deps).read()).watchdog),
     waits: async () => liveWaits(await new RunnerWaitsStore({ stateDir: deps.paths.stateDir }).read(), Object.values((await clerkStateStore(deps).read()).watchdog)),
-    mergeHolds: async () => {
-      const state = await clerkStateStore(deps).read();
-      return new Map(Object.keys(state.heldForMerge).map((key) => [key.toLowerCase(), state.tickets[key]?.pull?.pr]));
-    },
+    mergeHolds: async () => mergeHolds(await clerkStateStore(deps).read()),
     openPulls: async () => {
       const state = await clerkStateStore(deps).read();
       const pulls = new Map<string, string>();
@@ -372,7 +372,7 @@ export async function createSessionService(deps: ContextDeps): Promise<SessionSe
     sandbox: {
       configDir: deps.paths.configDir,
       // Probed once, when the first worker starts: the OS sandbox and Claude Code's version.
-      support: () => (support ??= sandboxReadiness(process.platform, deps.run, resolveRuntime(config, roleRuntime(config, "worker")).command)),
+      support: () => (support ??= resolveRuntime(config, roleRuntime(config, "worker")).security.sandboxReadiness(process.platform, deps.run)),
     },
   });
 }
@@ -424,7 +424,7 @@ export async function createInbox(deps: ContextDeps): Promise<{ inbox: Inbox; pa
     registry: trackRegistry(deps.paths),
     events: eventBus(deps),
     blindPick: (decision) =>
-      runBlindPick(decision, { run: deps.run, env: deps.env, runtime: resolveRuntime(config, blindPickRuntime(config)), model: config.inbox.blindPickModel }),
+      runBlindPick(decision, { run: deps.run, env: deps.env, runtime: resolveRuntime(config, blindPickRuntime(config), { clock }), model: config.inbox.blindPickModel }),
     url: inboxUrl(config),
     now: () => clock.now(),
   });
@@ -442,6 +442,48 @@ export const NO_SIGN_IN_CODE = "no sign-in code is waiting; run `klyro identity 
 /** The sign-in devices and sessions in `<state>/identity/`. */
 export function identityStore(deps: Pick<ContextDeps, "paths" | "clock">): IdentityStore {
   return new IdentityStore(deps.paths.stateDir, deps.clock ?? systemClock);
+}
+
+/** How long `signInConfig` answers from its last read. */
+const SIGN_IN_REREAD_MS = 5_000;
+
+/**
+ * Whether the localhost page needs sign-in and remote access is on, read from
+ * config.json at most every 5 seconds, so a change needs no restart. It fails
+ * closed: a read that fails keeps the last values, and with none yet sign-in
+ * counts as on. A missing file means the defaults only at the first read or
+ * while sign-in was off; otherwise deleting it would turn sign-in off.
+ */
+export function signInConfig(deps: { readonly paths: Pick<KlyroPaths, "configFile">; readonly clock?: Clock }, load: typeof loadConfig = loadConfig): SignInConfig {
+  const clock = deps.clock ?? systemClock;
+  let last: { readonly signIn: boolean; readonly remote: boolean } | undefined;
+  let readAt: number | undefined;
+  let reading: Promise<void> | undefined;
+  const read = async (): Promise<void> => {
+    const at = clock.now();
+    try {
+      const { config, exists } = await load(deps.paths.configFile);
+      if (exists || readAt === undefined || last?.signIn === false) last = { signIn: config.identity.signIn, remote: config.remote.enabled };
+    } catch {
+      // The last values stand; `klyro doctor` reports the config.
+    }
+    readAt = at;
+  };
+  const fresh = async () => {
+    const now = clock.now();
+    // A clock that went back says nothing about the last read's age.
+    if (reading !== undefined || readAt === undefined || now < readAt || now - readAt >= SIGN_IN_REREAD_MS) {
+      reading ??= read().finally(() => {
+        reading = undefined;
+      });
+      await reading;
+    }
+    return last;
+  };
+  return {
+    signInOn: async () => (await fresh())?.signIn ?? true,
+    remoteOn: async () => (await fresh())?.remote ?? false,
+  };
 }
 
 /** One-time codes from `klyro identity code`, in `<state>/identity/enroll.json`. */
@@ -513,6 +555,9 @@ export async function createClerk(deps: ContextDeps, options: { dryRun?: boolean
       },
       merge: (pull, sha) => codeHostFor(hosts, pull).merge(pull, sha),
       closeIssue: (ref) => trackerFor(trackers, ref).closeTicket(ref),
+      commentTicket: async (ref, body) => {
+        await trackerFor(trackers, ref).comment(ref, body);
+      },
       files: (pull) => codeHostFor(hosts, pull).changeFiles(pull),
       body: (pull) => codeHostFor(hosts, pull).readChange(pull).then((p) => p.body),
       findingThreads: (pull) => codeHostFor(hosts, pull).findingThreads(pull),
@@ -523,10 +568,14 @@ export async function createClerk(deps: ContextDeps, options: { dryRun?: boolean
         const host = codeHostFor(hosts, pull);
         return host.ciJobs === undefined || host.rerunFailedJobs === undefined ? undefined : host.ciJobs(pull, sha);
       },
-      rerunFailedJobs: async (pull, runId) => {
-        const host = codeHostFor(hosts, pull);
+      defaultBranchCi: async (at) => {
+        const host = codeHostFor(hosts, at);
+        return host.defaultBranchCi === undefined || host.rerunFailedJobs === undefined ? undefined : host.defaultBranchCi(at);
+      },
+      rerunFailedJobs: async (at, runId) => {
+        const host = codeHostFor(hosts, at);
         if (host.rerunFailedJobs === undefined) throw new Error(`${host.provider} cannot re-run CI jobs`);
-        await host.rerunFailedJobs(pull, runId);
+        await host.rerunFailedJobs(at, runId);
       },
       // The owner's login on GitHub, the only code host until a repo can name its own (klyro-sh/klyro#161).
       viewer: async () => (login ??= await hosts.github.owner()),
@@ -538,8 +587,10 @@ export async function createClerk(deps: ContextDeps, options: { dryRun?: boolean
     watchdog: config.watchdog,
     // Each role's runtime reads its sessions' screens and names itself in owner texts.
     screens: clerkScreens(config),
+    signedIn: async (role) => (await resolveRuntime(config, roleRuntime(config, role)).probe(deps.run)).signedIn,
     checksApp: config.github.checksApp.id,
     sensitivePaths: config.sensitivePaths,
+    gates: config.gates,
     budgetGuardPercent: config.github.budgetGuardPercent,
     ...(options.dryRun ? { dryRun: true } : {}),
   });

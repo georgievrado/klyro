@@ -1,12 +1,22 @@
 import type { AuthenticationResponseJSON } from "@simplewebauthn/server";
 import type { EventBus } from "../events/bus.js";
+import { ASK_FIRST_GATES, type DecidableAskFirst, type KlyroConfig } from "../config.js";
+import { decidedDetail, unsignedAnswerDetail } from "../gates.js";
 import { parseTicketRef, sameTicket } from "../refs.js";
-import type { TrackRegistry } from "../tracks/registry.js";
+import type { GateSource, TrackEntry, TrackRegistry } from "../tracks/registry.js";
 import { BLIND_TIMEOUT_MS } from "./blind.js";
-import { type BlindPick, type Decision, isClerkFindingQuestion, isRepoTrustDecision, isTrustDecision, needsSignature, optionLabel, type PublicDecision, publicDecision } from "./model.js";
+import { type BlindPick, type Decision, digestOf, isClerkFindingQuestion, isRepoTrustDecision, isTrustDecision, needsSignature, optionLabel, type PublicDecision, publicDecision } from "./model.js";
 import { batchKindProblem, batchShapeProblem, checkSignedAnswer, type PasskeyStore, type SignatureCheck, type Signer } from "./passkey.js";
 import type { RemoteKeyStore } from "./remote-keys.js";
-import { DecisionError, type DecisionStore } from "./store.js";
+import { checkedPost, DecisionError, type DecisionStore, normalise } from "./store.js";
+
+/** The record of a decision made without asking could not be read or written, so the owner must be asked. */
+export class RecordFailedError extends Error {
+  constructor(cause: unknown) {
+    super(`the gate-skipped event could not be recorded: ${(cause as Error).message}`, { cause });
+    this.name = "RecordFailedError";
+  }
+}
 
 export interface InboxDeps {
   readonly store: DecisionStore;
@@ -14,7 +24,7 @@ export interface InboxDeps {
   /** Passkeys registered over Tailscale; their signatures count too, each on its own origin. */
   readonly remoteKeys?: RemoteKeyStore;
   readonly registry: Pick<TrackRegistry, "list">;
-  readonly events: Pick<EventBus, "append">;
+  readonly events: Pick<EventBus, "append" | "read">;
   /** Runs the second, blind pick on an important decision. */
   readonly blindPick: (decision: Decision) => Promise<BlindPick>;
   /** Where the owner answers, for messages. */
@@ -79,21 +89,7 @@ export class Inbox {
    * never by a session.
    */
   async post(input: unknown, options: { fresh?: boolean; clerk?: boolean } = {}): Promise<{ decision: Decision; created: boolean }> {
-    if (options.clerk !== true && isTrustInput(input)) {
-      throw new DecisionError('only Klyro\'s clerk asks the owner to trust a folder; a session cannot post an "askFirst": "trust-folder" decision');
-    }
-    if (options.clerk !== true && isRepoTrustInput(input)) {
-      throw new DecisionError("only Klyro asks for a standing folder-trust approval (klyro repo-trust ask); a session cannot post one");
-    }
-    if (options.clerk !== true && claimsReservedPrefix(input, "accept-")) {
-      throw new DecisionError(`only Klyro's clerk asks the owner to accept a result; a session cannot post a decision whose id starts with "accept-"`);
-    }
-    if (options.clerk !== true && claimsReservedPrefix(input, "finding-")) {
-      throw new DecisionError(`only Klyro's clerk asks the owner about a held review finding; a session cannot post a decision whose id starts with "finding-"`);
-    }
-    if (options.clerk !== true && claimsReservedPrefix(input, "stall-ready-")) {
-      throw new DecisionError(`only Klyro's clerk asks whether to brief a short track; a session cannot post a decision whose id starts with "stall-ready-"`);
-    }
+    if (options.clerk !== true) refuseClerkOnly(input);
     const result = await this.deps.store.post(input, options.fresh !== undefined ? { fresh: options.fresh } : {});
     // Only the post that created it runs the pick; a repeated post leaves it alone.
     if (result.created && result.decision.blindPick?.state === "pending") {
@@ -108,17 +104,59 @@ export class Inbox {
     return result;
   }
 
+  /**
+   * Records, instead of posting it, a decision its manager makes without
+   * asking the owner (SPEC "Gates"): one `gate-skipped` event on its track,
+   * once per session and content. It checks the decision as `post` does, but
+   * writes no decision file and runs no blind pick. Throws a
+   * `RecordFailedError` when the event log cannot be read or written.
+   */
+  async recordDecided(input: unknown, askFirst: DecidableAskFirst, session: string): Promise<{ recommended: string; recorded: "new" | "already" }> {
+    refuseClerkOnly(input);
+    const posted = normalise(checkedPost(input));
+    const track = parseTicketRef(posted.track);
+    const { recommended } = posted;
+    const key = `gate-skipped:${askFirst}:${digestOf(input as Record<string, unknown>)}`;
+    try {
+      const events = await this.deps.events.read(track);
+      if (events.some((e) => e.type === "gate-skipped" && e.session === session && e.detail.endsWith(`[${key}]`))) return { recommended, recorded: "already" };
+      await this.deps.events.append(track, [
+        {
+          type: "gate-skipped",
+          ...(posted.ticket !== undefined ? { ticket: posted.ticket } : {}),
+          ...(posted.pr !== undefined ? { pr: posted.pr } : {}),
+          session,
+          detail: decidedDetail({ session, askFirst, question: posted.question, recommended, key }),
+        },
+      ]);
+    } catch (error) {
+      throw new RecordFailedError(error);
+    }
+    return { recommended, recorded: "new" };
+  }
+
   async view(id: string): Promise<DecisionView> {
     return this.viewOf(await this.deps.store.get(id));
   }
 
   async viewOf(stored: Decision): Promise<DecisionView> {
+    return this.viewWith(stored, await this.deps.registry.list());
+  }
+
+  /** The views of several decisions, from one read of the tracks and the config's gates. */
+  async viewsOf(stored: readonly Decision[]): Promise<DecisionView[]> {
+    if (stored.length === 0) return [];
+    const tracks = await this.deps.registry.list();
+    return Promise.all(stored.map((d) => this.viewWith(d, tracks)));
+  }
+
+  private async viewWith(stored: Decision, tracks: readonly TrackEntry[]): Promise<DecisionView> {
     // A pick still pending long after posting was cut off (its poster stopped); show it as failed.
     const decision: Decision =
       stored.blindPick?.state === "pending" && Date.parse(stored.postedAt) + BLIND_TIMEOUT_MS + 60_000 < this.deps.now()
         ? { ...stored, blindPick: { state: "failed", error: "the second pick was cut off before it finished" } }
         : stored;
-    const required = needsSignature(decision, await this.requireSignature(decision));
+    const required = needsSignature(decision, signatureGate(decision, tracks).on);
     const signature = await checkSignedAnswer(decision, this.deps.passkeys, this.deps.remoteKeys);
     const settled = decision.status === "answered" && (!required || signature.state === "signed");
     return { decision: publicDecision(decision), needsSignature: required, signature, settled };
@@ -127,12 +165,16 @@ export class Inbox {
   /**
    * Records the owner's answer. One that must be signed is refused without
    * a valid passkey signature, so from the terminal only unsigned answers
-   * go through. The track's manager hears of it.
+   * go through. The track's manager hears of it. `gateSkipped`: the answer
+   * counts without a signature only because `requireSignature` is off, on
+   * the track or in the config's `gates`, which leaves a `gate-skipped` event beside the answer's.
    */
-  async answer(id: string, request: AnswerRequest, signer?: Signer): Promise<{ view: DecisionView; told: boolean }> {
+  async answer(id: string, request: AnswerRequest, signer?: Signer): Promise<{ view: DecisionView; told: boolean; gateSkipped: boolean }> {
     const decision = await this.deps.store.get(id);
     const note = request.note?.trim() ?? "";
-    const required = needsSignature(decision, await this.requireSignature(decision));
+    const gate = signatureGate(decision, await this.deps.registry.list());
+    const required = needsSignature(decision, gate.on);
+    const gateSkipped = !required && needsSignature(decision, true);
     let signature;
     if (required) {
       if (request.assertion === undefined || signer === undefined) {
@@ -151,13 +193,16 @@ export class Inbox {
       ...(request.digest !== undefined ? { digest: request.digest } : {}),
       ...(signature !== undefined ? { signature } : {}),
     });
+    const about = {
+      ...(answered.posted.ticket !== undefined ? { ticket: answered.posted.ticket } : {}),
+      ...(answered.posted.pr !== undefined ? { pr: answered.posted.pr } : {}),
+    };
     let told = true;
     try {
       await this.deps.events.append(parseTicketRef(answered.posted.track), [
         {
           type: "decision-answered",
-          ...(answered.posted.ticket !== undefined ? { ticket: answered.posted.ticket } : {}),
-          ...(answered.posted.pr !== undefined ? { pr: answered.posted.pr } : {}),
+          ...about,
           detail: isTrustDecision(answered)
             ? trustAnsweredDetail(id, answered, request.chosen)
             : isRepoTrustDecision(answered)
@@ -166,12 +211,13 @@ export class Inbox {
                 ? `${id}: the owner chose "${request.chosen}" (${optionLabel(answered, request.chosen)}). Klyro's clerk acts on it; nothing to do.`
                 : `${id}: the owner chose "${request.chosen}" (${optionLabel(answered, request.chosen)})${note !== "" ? `, noting: ${note}` : ""}${signature !== undefined ? "; signed with the owner's passkey" : ""}. Read it with \`klyro decision show ${id}\`; mark it with \`klyro decision acted ${id} ${request.chosen}\` once done.`,
         },
+        ...(gateSkipped ? [{ type: "gate-skipped" as const, ...about, detail: unsignedAnswerDetail(id, gate.source) }] : []),
       ]);
     } catch {
       // The answer is saved; the asker still finds it with `klyro decision wait` or `show`.
       told = false;
     }
-    return { view: await this.viewOf(answered), told };
+    return { view: await this.viewOf(answered), told, gateSkipped };
   }
 
   /**
@@ -218,15 +264,46 @@ export class Inbox {
         told = false;
       }
     }
-    return { views: await Promise.all(answered.map((d) => this.viewOf(d))), told };
+    return { views: await this.viewsOf(answered), told };
   }
+}
 
-  private async requireSignature(decision: Decision): Promise<boolean> {
-    const track = parseTicketRef(decision.posted.track);
-    const entry = (await this.deps.registry.list()).find((e) => sameTicket(e.ref, track));
-    // Signing stays on unless the track turned it off.
-    return entry?.switches.requireSignature !== false;
+/** `requireSignature` for the decision's track, and where its value comes from. */
+function signatureGate(decision: Decision, tracks: readonly TrackEntry[]): { on: boolean; source: GateSource } {
+  const track = parseTicketRef(decision.posted.track);
+  const entry = tracks.find((e) => sameTicket(e.ref, track));
+  // Signing stays on unless the owner turned it off, and always on a track that is not registered.
+  if (entry === undefined) return { on: true, source: "default" };
+  return { on: entry.switches.requireSignature !== false, source: entry.gateSources.requireSignature };
+}
+
+/** Throws when a session posts what only Klyro's clerk may post. */
+function refuseClerkOnly(input: unknown): void {
+  if (isTrustInput(input)) {
+    throw new DecisionError('only Klyro\'s clerk asks the owner to trust a folder; a session cannot post an "askFirst": "trust-folder" decision');
   }
+  if (isRepoTrustInput(input)) {
+    throw new DecisionError("only Klyro asks for a standing folder-trust approval (klyro repo-trust ask); a session cannot post one");
+  }
+  if (claimsReservedPrefix(input, "accept-")) {
+    throw new DecisionError(`only Klyro's clerk asks the owner to accept a result; a session cannot post a decision whose id starts with "accept-"`);
+  }
+  if (claimsReservedPrefix(input, "finding-")) {
+    throw new DecisionError(`only Klyro's clerk asks the owner about a held review finding; a session cannot post a decision whose id starts with "finding-"`);
+  }
+}
+
+/**
+ * The "ask me first" item of a decision that the owner's gates let a manager
+ * decide without asking, or undefined when it asks: only the items of
+ * `ASK_FIRST_GATES` have a gate. Who posts it is checked by the caller.
+ */
+export function decidesWithoutAsking(input: unknown, gates: Pick<KlyroConfig["gates"], (typeof ASK_FIRST_GATES)[DecidableAskFirst]>): DecidableAskFirst | undefined {
+  if (input === null || typeof input !== "object") return undefined;
+  const { askFirst } = input as Record<string, unknown>;
+  if (typeof askFirst !== "string" || !Object.hasOwn(ASK_FIRST_GATES, askFirst)) return undefined;
+  const item = askFirst as DecidableAskFirst;
+  return gates[ASK_FIRST_GATES[item]] === "decide" ? item : undefined;
 }
 
 /** Whether input someone wants to post asks for folder trust, in any form. */

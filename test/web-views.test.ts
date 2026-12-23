@@ -1,14 +1,14 @@
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { GITHUB_BUDGET_CHECK } from "../src/github/budget.js";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildProgram } from "../src/cli.js";
-import { parseConfig } from "../src/config.js";
+import { gatesReader, parseConfig } from "../src/config.js";
 import { DecisionStore } from "../src/decisions/store.js";
 import { EventBus } from "../src/events/bus.js";
 import { failedQuestionText } from "../src/pipeline/clerk.js";
 import { findingStuckText } from "../src/pipeline/held-findings.js";
-import type { Escalation, StallEntry } from "../src/pipeline/state.js";
+import type { ClerkState, MergeHolds, StallEntry } from "../src/pipeline/state.js";
 import { liveWaits, type RunnerWait } from "../src/pipeline/waits.js";
 import type { SessionView } from "../src/sessions/service.js";
 import { SettingsService } from "../src/settings.js";
@@ -20,7 +20,7 @@ import { TrackRegistry } from "../src/tracks/registry.js";
 import type { TrackView } from "../src/tracks/service.js";
 import { buildOpenApi } from "../src/web/api.js";
 import { nowSchema, sessionsSchema, shippedSchema } from "../src/web/schemas.js";
-import { HEALTH_TTL_MS, ReviewCache, TRACK_TTL_MS, WebViews, decisionLink, decisionRelated, findingLink, findingRelated, safeHref } from "../src/web/views.js";
+import { HEALTH_TTL_MS, type RaisedItem, ReviewCache, TRACK_TTL_MS, WebViews, decisionLink, decisionRelated, findingLink, findingRelated, safeHref } from "../src/web/views.js";
 import { activityText, changeCommand, shellQuote, type NeedParts, type TicketCard } from "../src/web/shared.js";
 import type { HealthCheck } from "../src/web/shared-admin.js";
 import { sampleDecision, sampleTrustDecision } from "./decision-fixtures.js";
@@ -65,24 +65,26 @@ function session(name: string, role: "manager" | "worker" | "triage", ref: strin
   };
 }
 
-async function world(options: { reviewDetail?: (pr: ChangeRef) => Promise<ReviewDetail> } = {}) {
+async function world(options: { reviewDetail?: (pr: ChangeRef) => Promise<ReviewDetail>; config?: Record<string, unknown> } = {}) {
   const dir = await tempDir();
   const clock = new FakeClock(Date.parse("2026-12-10T12:00:00Z"));
-  const registry = new TrackRegistry(join(dir, "tracks.json"));
+  const registry = new TrackRegistry(join(dir, "tracks.json"), clock, gatesReader(join(dir, "config.json")));
+  if (options.config !== undefined) await writeFile(join(dir, "config.json"), JSON.stringify(options.config));
   await registry.add(parseTicketRef("o/r#1"), new Date(0));
   const events = new EventBus({ dir: join(dir, "events"), clock, waitForChange: async () => {} });
   const store = new DecisionStore({ dir: join(dir, "decisions"), clock });
   const settings = new SettingsService({ configFile: join(dir, "config.json"), registry, logFile: join(dir, "settings.log"), clock });
   let reads = 0;
   let doctorRuns = 0;
-  let escalated: Escalation[] = [];
+  let escalated: RaisedItem[] = [];
   let stalled: () => readonly StallEntry[] = () => [];
+  let tickets: ClerkState["tickets"] = {};
   let stallCheck = false;
   /** runner-waits.json and clerk.json's watchdog entries, joined as context.ts joins them. */
   let waits: () => readonly RunnerWait[] = () => [];
   let watchdog: readonly StallEntry[] = [];
   let extraChecks: HealthCheck[] = [];
-  let holds: () => ReadonlyMap<string, string | undefined> = () => new Map();
+  let holds: () => MergeHolds = () => new Map();
   let pulls: () => ReadonlyMap<string, string> = () => new Map();
   let runs: () => ReadonlyMap<string, string> = () => new Map();
   let eventsFail = false;
@@ -117,10 +119,11 @@ async function world(options: { reviewDetail?: (pr: ChangeRef) => Promise<Review
         ...extraChecks,
       ];
     },
-    config: async () => parseConfig({ timeZone: "Europe/Sofia" }),
+    config: async () => parseConfig({ timeZone: "Europe/Sofia", ...options.config }),
     settings,
     clock,
     escalations: async () => escalated,
+    tickets: async () => tickets,
     stalls: async () => stalled(),
     waits: async () => liveWaits(waits(), watchdog),
     mergeHolds: async () => holds(),
@@ -130,13 +133,14 @@ async function world(options: { reviewDetail?: (pr: ChangeRef) => Promise<Review
   });
   return {
     setSettled: (value: boolean) => (settled = value),
-    setEscalations: (e: Escalation[]) => (escalated = e),
+    setEscalations: (e: RaisedItem[]) => (escalated = e),
+    setTickets: (t: ClerkState["tickets"]) => (tickets = t),
     setStalls: (fn: () => readonly StallEntry[]) => (stalled = fn),
     setStallCheck: (on: boolean) => (stallCheck = on),
     setWaits: (fn: () => readonly RunnerWait[]) => (waits = fn),
     setWatchdog: (entries: readonly StallEntry[]) => (watchdog = entries),
     setExtraChecks: (checks: HealthCheck[]) => (extraChecks = checks),
-    setMergeHolds: (entries: ReadonlyArray<readonly [string, string | undefined]>) => (holds = () => new Map(entries)),
+    setMergeHolds: (entries: ReadonlyArray<readonly [string, NonNullable<ReturnType<MergeHolds["get"]>>]>) => (holds = () => new Map(entries)),
     failMergeHolds: (reason: unknown = new Error("clerk.json could not be read")) =>
       (holds = () => {
         throw reason;
@@ -218,66 +222,81 @@ describe("Now view", () => {
 
   describe("a ready ticket waiting on a stalled worker", () => {
     const worker = "klyro-worker-o-r-2";
-    async function waiting(options: { pull?: boolean } = {}) {
+    const LIMIT = `${worker} stopped at the Claude Code usage limit`;
+    async function waiting(options: { stalls?: boolean } = {}) {
       const w = await world();
       const since = w.clock.now() - 40 * 60_000;
-      const wait: RunnerWait = { track: "o/r#1", ticket: "o/r#5", other: "o/r#2", ...(options.pull !== false ? { pull: "o/r#9" } : {}), session: worker, cause: "menu", since };
-      const entry: StallEntry = { cause: "menu", ownerOnly: false, track: "o/r#1", session: worker, role: "worker", ticket: "o/r#2", since, fixes: 0 };
-      w.setWaits(() => [wait]);
+      const wait = (n: number): RunnerWait => ({ track: "o/r#1", ticket: `o/r#${n}`, other: "o/r#2", pull: "o/r#9", session: worker, cause: "usage-limit", since });
+      const entry: StallEntry = { cause: "usage-limit", ownerOnly: false, track: "o/r#1", session: worker, role: "worker", ticket: "o/r#2", since, fixes: 0 };
+      w.setWaits(() => [wait(5), wait(8)]);
       w.setWatchdog([entry]);
-      w.setSessions([session("klyro-manager-o-r-1", "manager", "o/r#1", "running"), session(worker, "worker", "o/r#2", "running")]);
-      return { w, wait, entry };
+      w.setSessions([session("klyro-manager-o-r-1", "manager", "o/r#1", "running"), { ...session(worker, "worker", "o/r#2", "running"), activity: { state: "idle", since } }]);
+      if (options.stalls !== false) w.setEscalations([{ kind: "stall", track: "o/r#1", session: worker, ticket: "o/r#2", state: "idle", since, at: w.clock.now(), text: LIMIT }]);
+      return { w, entry };
     }
-    const waitItems = async (w: Awaited<ReturnType<typeof world>>) => (await w.views.now()).needsYou.filter((n) => n.text.includes(" waits on "));
 
-    it("shows a ticket line with the PR, the minutes, and the stalled worker's Peek and Open terminal", async () => {
+    it("is no item of its own; the stalled worker's item names the tickets that wait on it", async () => {
       const { w } = await waiting();
-      const items = await waitItems(w);
-      expect(items).toHaveLength(1);
-      expect(items[0]).toMatchObject({ kind: "ticket", text: "o/r#5 waits on o/r#2 (PR o/r#9), whose worker has stalled 40 min" });
-      expect(items[0]?.actions).toEqual([
-        { id: "peek", label: "Peek", session: worker, role: "worker" },
-        { id: "open-terminal", label: "Open terminal", session: worker, role: "worker" },
-      ]);
+      const needsYou = (await w.views.now()).needsYou;
+      expect(needsYou.filter((n) => n.text.includes(" waits on "))).toEqual([]);
+      const stall = needsYou.filter((n) => n.kind === "session" && n.text.startsWith(LIMIT));
+      expect(stall.map((n) => n.text)).toEqual([`${LIMIT}; 2 ready tickets wait on it: o/r#5, o/r#8`]);
       nowSchema.parse(await w.views.now());
     });
 
-    it("leaves out the PR when there is none", async () => {
-      const { w } = await waiting({ pull: false });
-      expect((await waitItems(w)).map((n) => n.text)).toEqual(["o/r#5 waits on o/r#2, whose worker has stalled 40 min"]);
+    it("shows nothing for the waits while the stall raises no item, as while Klyro heals it", async () => {
+      const { w } = await waiting({ stalls: false });
+      const needsYou = (await w.views.now()).needsYou;
+      expect(needsYou.filter((n) => n.text.includes(" waits on ") || n.text.includes(worker))).toEqual([]);
     });
 
-    it("shows no line once the stall is gone or has started over", async () => {
+    it("names at most five waiting tickets and counts the rest", async () => {
       const { w, entry } = await waiting();
-      for (const watchdog of [[], [{ ...entry, since: entry.since + 1 }], [{ ...entry, cause: "api-error" as const }], [{ ...entry, role: "manager" as const }]]) {
-        w.setWatchdog(watchdog);
-        expect(await waitItems(w)).toEqual([]);
+      const waits = (count: number): RunnerWait[] =>
+        Array.from({ length: count }, (_, i) => ({ track: "o/r#1", ticket: `o/r#${i + 11}`, other: "o/r#2", session: worker, cause: "usage-limit", since: entry.since }));
+      const text = async () => (await w.views.now()).needsYou.find((n) => n.kind === "session" && n.text.startsWith(LIMIT))?.text;
+      const five = "o/r#11, o/r#12, o/r#13, o/r#14, o/r#15";
+      w.setWaits(() => waits(5));
+      expect(await text()).toMatch(new RegExp(`; 5 ready tickets wait on it: ${five}$`));
+      w.setWaits(() => waits(7));
+      expect(await text()).toMatch(new RegExp(`; 7 ready tickets wait on it: ${five}; and 2 more$`));
+    });
+
+    it("names the waiting tickets on an escalated stall item too, as for a menu the owner must answer", async () => {
+      const { w, entry } = await waiting({ stalls: false });
+      w.setWatchdog([{ ...entry, cause: "menu", ownerOnly: true }]);
+      w.setWaits(() => [{ track: "o/r#1", ticket: "o/r#5", other: "o/r#2", session: worker, cause: "menu", since: entry.since }]);
+      const since = w.clock.now() - 30 * 60_000;
+      w.setSessions([{ ...session(worker, "worker", "o/r#2", "running"), activity: { state: "waiting-permission", since } }]);
+      const text = `${worker} has shown a menu for 20 min; open its terminal and pick an option`;
+      w.setEscalations([{ kind: "stall", track: "o/r#1", session: worker, ticket: "o/r#2", state: "waiting-permission", since, at: w.clock.now(), text }]);
+      const items = (await w.views.now()).needsYou.filter((n) => n.kind === "session");
+      expect(items.map((n) => n.text)).toEqual([`${text}; 1 ready ticket waits on it: o/r#5`]);
+    });
+
+    it("names no ticket once the stall it waited on has ended or started over under the same session", async () => {
+      const { w, entry } = await waiting();
+      const line = LIMIT;
+      for (const changed of [{ ...entry, since: entry.since + 1 }, { ...entry, cause: "api-error" as const }]) {
+        w.setWatchdog([changed]);
+        const stall = (await w.views.now()).needsYou.filter((n) => n.kind === "session" && n.text.startsWith(LIMIT));
+        expect(stall.map((n) => n.text)).toEqual([line]);
       }
     });
 
-    it("shows the line with no actions when the stalled session has no row", async () => {
+    it("keeps the stall item unchanged when the waits cannot be read", async () => {
       const { w } = await waiting();
-      w.setSessions([session("klyro-manager-o-r-1", "manager", "o/r#1", "running")]);
-      const items = await waitItems(w);
-      expect(items).toHaveLength(1);
-      expect(items[0]?.actions).toBeUndefined();
-    });
-
-    it("shows no wait line and changes nothing else when the waits cannot be read", async () => {
-      const { w } = await waiting();
-      const others = (await w.views.now()).needsYou.filter((n) => !n.text.includes(" waits on "));
       w.setWaits(() => {
         throw new Error("runner-waits.json could not be read");
       });
-      const needsYou = (await w.views.now()).needsYou;
-      expect(needsYou.filter((n) => n.text.includes(" waits on "))).toEqual([]);
-      expect(needsYou).toEqual(others);
+      const stall = (await w.views.now()).needsYou.filter((n) => n.kind === "session" && n.text.startsWith(LIMIT));
+      expect(stall.map((n) => n.text)).toEqual([LIMIT]);
     });
   });
 
   it("drops a held ticket once its merge question is settled, not merely answered", async () => {
     const w = await world();
-    w.setMergeHolds([["o/r#4", "o/r#9"]]);
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-4" }]]);
     const held = async () => (await w.views.now()).needsYou.filter((n) => n.kind === "held").length;
     await w.store.post(sampleDecision({ id: "merge-4", session: "clerk", kind: "approval", ticket: "o/r#4", askFirst: "merge" }));
     expect(await held()).toBe(1);
@@ -299,7 +318,7 @@ describe("Now view", () => {
 
   it("lists what needs the owner, the board in status columns, sessions and health", async () => {
     const w = await world();
-    w.setMergeHolds([["o/r#4", "o/r#9"]]);
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-4" }]]);
     await w.store.post(sampleDecision({ id: "cache" }));
     await w.store.post(sampleDecision({ id: "merge-4", session: "clerk", kind: "approval", ticket: "o/r#4", pr: "o/r#9", askFirst: "merge", question: "Merge o/r#9 for o/r#4?" }));
     const now = await w.views.now();
@@ -382,20 +401,20 @@ describe("Now view", () => {
   it("lists what the clerk raised only while the worker is still in that state", async () => {
     const w = await world();
     const since = w.clock.now() - 40 * 60_000;
-    const stuck = { ...session("klyro-worker-o-r-7", "worker", "o/r#7", "running"), activity: { state: "quiet" as const, since } };
+    const stuck = { ...session("klyro-worker-o-r-7", "worker", "o/r#7", "running"), activity: { state: "stalled" as const, since, detail: "an account or billing problem" } };
     w.setSessions([session("klyro-manager-o-r-1", "manager", "o/r#1", "running"), stuck]);
     w.setEscalations([
-      { track: "o/r#1", ticket: "o/r#7", session: "klyro-worker-o-r-7", state: "quiet", since, at: w.clock.now(), text: "o/r#7: worker quiet for 40 min; the manager has not cleared it in 20 min" },
+      { track: "o/r#1", ticket: "o/r#7", session: "klyro-worker-o-r-7", state: "stalled", since, at: w.clock.now(), text: "o/r#7: worker stalled 40 min: an account or billing problem; only you can fix it" },
     ]);
     const raised = (await w.views.now()).needsYou.filter((n) => n.kind === "session");
     expect(raised).toEqual([
       {
         kind: "session",
-        text: "o/r#7: worker quiet for 40 min; the manager has not cleared it in 20 min. Check the command it runs; stop it if it hangs.",
+        text: "o/r#7: worker stalled 40 min: an account or billing problem; only you can fix it. Open its terminal, fix the login if it asks for one, and tell it to carry on.",
         actions: [
-          { id: "peek", label: "Peek", session: "klyro-worker-o-r-7", role: "worker" },
           { id: "open-terminal", label: "Open terminal", session: "klyro-worker-o-r-7", role: "worker" },
-          { id: "stop", label: "Stop", session: "klyro-worker-o-r-7", role: "worker" },
+          { id: "peek", label: "Peek", session: "klyro-worker-o-r-7", role: "worker" },
+          { id: "send", label: "Send message", session: "klyro-worker-o-r-7", role: "worker" },
         ],
         related: [
           { kind: "worker-session", label: "klyro-worker-o-r-7", href: "/sessions?session=klyro-worker-o-r-7" },
@@ -514,23 +533,89 @@ describe("Now view", () => {
 
   it("shows a manager and a triage session that stalled on an API error at once", async () => {
     const w = await world();
-    const activity = { state: "stalled" as const, since: w.clock.now() - 60_000, detail: "a login problem", failure: { retries: 0, runAt: w.clock.now() - 60_000, ownerOnly: true } };
+    const activity = { state: "stalled" as const, since: w.clock.now() - 60_000, detail: "a login problem", failure: { retries: 0, runAt: w.clock.now() - 60_000, ownerOnly: true, error: "authentication_failed" as const } };
     w.setSessions([
       { ...session("klyro-manager-o-r-1", "manager", "o/r#1", "running"), activity },
       { record: { name: "klyro-triage", role: "triage", ref: "friction", cwd: "/tmp", startedAt: new Date(0).toISOString() }, state: "running", activity },
     ]);
     const now = await w.views.now();
     expect(now.health.at(-1)).toMatchObject({ status: "warn", detail: "klyro-manager-o-r-1 is stalled 1 min: a login problem; it handles no events until this clears" });
-    const triage = now.needsYou.find((n) => n.text.startsWith("klyro-triage"));
-    expect(triage?.text).toBe("klyro-triage is stalled 1 min: a login problem. Open its terminal, fix the login if it asks for one, and tell it to carry on.");
+    // One sign-in clears both, so they share one item.
+    const about = now.needsYou.filter((n) => /login|stalled/.test(n.text));
+    expect(about.map((n) => n.text)).toEqual([
+      "2 sessions stopped on a login problem. Sign in again in the terminal of any one of them; Klyro then tells each to carry on at its next clerk run, unless a line is typed in its prompt: send or clear that yourself.",
+    ]);
+    expect(about[0]?.actions?.map((a) => a.id)).toEqual(["open-terminal", "peek"]);
+    expect(about[0]?.related?.map((r) => r.label)).toEqual(["klyro-manager-o-r-1"]);
     // The page's JSON keeps to the API's activity fields.
     expect(now.sessions[0]?.activity).toEqual({ state: "stalled", since: new Date(activity.since).toISOString(), detail: "a login problem" });
+  });
+
+  it("counts on the login item only sessions the clerk will tell to carry on", async () => {
+    const w = await world();
+    const since = w.clock.now() - 60_000;
+    const activity = { state: "stalled" as const, since, detail: "a login problem", failure: { retries: 0, runAt: since, ownerOnly: true, error: "authentication_failed" as const } };
+    const ticketState = (closed: boolean) => ({ track: "o/r#1", status: "working", closed, ciPending: false });
+    w.setTickets({ "o/r#2": ticketState(false), "o/r#3": ticketState(true) });
+    w.setSessions([
+      { ...session("klyro-manager-o-r-1", "manager", "o/r#1", "running"), activity },
+      { ...session("klyro-worker-o-r-2", "worker", "o/r#2", "running"), activity },
+      { ...session("klyro-worker-o-r-3", "worker", "o/r#3", "running"), activity },
+    ]);
+    const login = async () => (await w.views.now()).needsYou.map((n) => n.text).filter((t) => /login|stalled/.test(t));
+    expect(await login()).toEqual([expect.stringMatching(/^2 sessions stopped on a login problem\./)]);
+    // The clerk writes to running sessions only: another one is not on the shared item.
+    w.setSessions([
+      { ...session("klyro-manager-o-r-1", "manager", "o/r#1", "running"), activity },
+      { ...session("klyro-worker-o-r-2", "worker", "o/r#2", "needs-attention"), activity },
+    ]);
+    expect(await login()).toEqual([expect.stringMatching(/^1 session stopped on a login problem\./)]);
+    // Nothing on a paused track is told to carry on, so nothing asks for a sign-in either.
+    await w.registry.setSwitch(parseTicketRef("o/r#1"), "paused", "true");
+    expect(await login()).toEqual([]);
+  });
+
+  it("shows a stalled manager and triage session of another error one by one", async () => {
+    const w = await world();
+    const activity = { state: "stalled" as const, since: w.clock.now() - 60_000, detail: "an API error" };
+    w.setSessions([
+      { ...session("klyro-manager-o-r-1", "manager", "o/r#1", "running"), activity },
+      { record: { name: "klyro-triage", role: "triage", ref: "friction", cwd: "/tmp", startedAt: new Date(0).toISOString() }, state: "running", activity },
+    ]);
+    const texts = (await w.views.now()).needsYou.map((n) => n.text).filter((t) => t.includes("stalled"));
+    expect(texts).toEqual([
+      "klyro-triage is stalled 1 min: an API error. Open its terminal, fix the login if it asks for one, and tell it to carry on.",
+      "manager o/r#1: klyro-manager-o-r-1 is stalled 1 min: an API error; it handles no events until this clears",
+    ]);
+  });
+
+  it("gives a stuck worker only its manager can help no item, and counts it on a stuck manager's", async () => {
+    const w = await world();
+    const since = w.clock.now() - 60_000;
+    const worker: SessionView = { ...session("klyro-worker-o-r-2", "worker", "o/r#2", "running"), activity: { state: "waiting-manager", since, detail: "Which cache?" } };
+    const manager = (activity: NonNullable<SessionView["activity"]>): SessionView => ({ ...session("klyro-manager-o-r-1", "manager", "o/r#1", "running"), activity });
+    w.setEscalations([{ track: "o/r#1", ticket: "o/r#2", session: "klyro-worker-o-r-2", state: "waiting-manager", since, at: since, text: "o/r#2: worker waiting on manager", forManager: true }]);
+    const texts = async () => (await w.views.now()).needsYou.map((n) => n.text).filter((t) => /worker|manager|login/.test(t));
+    w.setSessions([worker, manager({ state: "stalled", since, detail: "an API error" })]);
+    expect(await texts()).toEqual(["manager o/r#1: klyro-manager-o-r-1 is stalled 1 min: an API error; it handles no events until this clears; 1 stuck worker waits on it"]);
+    w.setSessions([worker]);
+    expect(await texts()).toEqual(["manager o/r#1: no manager is running; 1 stuck worker waits on it"]);
+    // Stopped on a login problem, the manager is on the shared item.
+    w.setSessions([worker, manager({ state: "stalled", since, detail: "a login problem", failure: { retries: 0, runAt: since, ownerOnly: true, error: "authentication_failed" } })]);
+    expect(await texts()).toEqual([expect.stringMatching(/^1 session stopped on a login problem\. Sign in again in its terminal;/)]);
+    // A manager that listens: the Health page names the worker, and Now shows nothing.
+    w.setSessions([worker, manager({ state: "idle", since })]);
+    expect(await texts()).toEqual([]);
+    // Nor does one the watchdog has no cause for.
+    w.setEscalations([]);
+    w.setStalls(() => [{ cause: "unclassified", ownerOnly: false, track: "o/r#1", session: "klyro-worker-o-r-2", role: "worker", ticket: "o/r#2", since, fixes: 0 }]);
+    expect(await texts()).toEqual([]);
   });
 
   it("offers to approve a held ticket's merge on a track that does not require signatures", async () => {
     const w = await world();
     await w.registry.setSwitch(parseTicketRef("o/r#1"), "requireSignature", "false");
-    w.setMergeHolds([["o/r#4", "o/r#9"]]);
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-4" }]]);
     await w.store.post(sampleDecision({ id: "merge-4", session: "clerk", kind: "approval", ticket: "o/r#4", pr: "o/r#9", askFirst: "merge", question: "Merge o/r#9 for o/r#4?" }));
     const now = await w.views.now();
     expect(now.tracks[0]?.requireSignature).toBe(false);
@@ -636,6 +721,41 @@ describe("settings", () => {
   });
 });
 
+describe("Settings view: looser gates", () => {
+  it("names each track's gate that is looser than its default, and what loosens it", async () => {
+    const looser = async (w: Awaited<ReturnType<typeof world>>) => (await w.views.settings()).tracks.map((t) => t.looser);
+    const w = await world();
+    expect(await looser(w)).toEqual([[]]);
+    await w.registry.setSwitch(parseTicketRef("o/r#1"), "requireSignature", "false");
+    expect(await looser(w)).toEqual([[{ name: "requireSignature", from: "track" }]]);
+    expect(await looser(await world({ config: { gates: { autoMerge: true } } }))).toEqual([[{ name: "autoMerge", from: "gates" }]]);
+  });
+});
+
+describe("Settings view: runtimes", () => {
+  it("gives each role its configured runtime, null by default, and the configured ids", async () => {
+    const view = (await (await world()).views.settings()).settings;
+    expect([view.manager.runtime, view.worker.runtime, view.triage.runtime]).toEqual([null, null, null]);
+    expect(view.runtimes).toEqual({ ids: ["claude-code"], sessionIds: ["claude-code"], default: "claude-code", blindPick: null });
+  });
+
+  it("offers a one-shot runtime to the blind pick and to no session role", async () => {
+    const w = await world({ config: { runtimes: { desk: { kind: "local-pi", local: { server: "rec", model: "flint" } } } } });
+    const { runtimes } = (await w.views.settings()).settings;
+    expect(runtimes).toMatchObject({ ids: ["claude-code", "desk"], sessionIds: ["claude-code"] });
+  });
+
+  it("keeps a role's own runtime apart from the effective one in its choices", async () => {
+    const w = await world({ config: { runtimes: { second: { kind: "claude-code" } }, sessions: { worker: { runtime: "second" } } } });
+    const view = (await w.views.settings()).settings;
+    expect(view.worker.runtime).toBe("second");
+    expect(view.worker.choices.runtime).toBe("second");
+    expect(view.runtimes.ids).toEqual(["claude-code", "second"]);
+    expect(view.manager.runtime).toBeNull();
+    expect(view.manager.choices.runtime).toBe("claude-code");
+  });
+});
+
 describe("Now view: held tickets", () => {
   const MERGE_OPTIONS = [
     { id: "merge", label: "Merge it", effect: "The clerk merges the PR", example: "o/r#9 merges on the next run" },
@@ -655,7 +775,7 @@ describe("Now view: held tickets", () => {
 
   it("links a ticket the clerk holds to its open merge question", async () => {
     const w = await world();
-    w.setMergeHolds([["o/r#4", "o/r#9"]]);
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-4" }]]);
     await w.store.post(mergeQuestion("merge-4"));
     const { items, card } = await heldItems(w);
     expect(items).toEqual([
@@ -678,7 +798,7 @@ describe("Now view: held tickets", () => {
   it("offers Approve merge for a ticket the clerk holds on a track without signatures", async () => {
     const w = await world();
     await w.registry.setSwitch(parseTicketRef("o/r#1"), "requireSignature", "false");
-    w.setMergeHolds([["o/r#4", "o/r#9"]]);
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-4" }]]);
     await w.store.post(mergeQuestion("merge-4"));
     const { items } = await heldItems(w);
     expect(items[0]?.actions).toEqual([{ id: "approve-merge", label: "Approve merge", issue: "o/r#4" }]);
@@ -723,7 +843,7 @@ describe("Now view: held tickets", () => {
 
   it("drops a ticket the owner answered Hold it on, and says so on the board", async () => {
     const w = await world();
-    w.setMergeHolds([["o/r#4", "o/r#9"]]);
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-4" }]]);
     await w.store.post(mergeQuestion("merge-4"));
     await w.store.answer("merge-4", { chosen: "hold", by: "page" });
     await w.store.acted("merge-4", "hold");
@@ -734,7 +854,7 @@ describe("Now view: held tickets", () => {
 
   it("links to the PR when the only merge question was withdrawn", async () => {
     const w = await world();
-    w.setMergeHolds([["o/r#4", "o/r#9"]]);
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-3" }]]);
     await w.store.post(mergeQuestion("merge-3"));
     await w.store.withdraw("merge-3", "a new push");
     const { items, card } = await heldItems(w);
@@ -742,21 +862,69 @@ describe("Now view: held tickets", () => {
     expect(items[0]?.related).toEqual(card?.related);
   });
 
-  it("links to the newest merge question", async () => {
+  it("links to the recorded merge question, not a newer one", async () => {
     const w = await world();
-    w.setMergeHolds([["o/r#4", "o/r#9"]]);
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-4" }]]);
     await w.store.post(mergeQuestion("merge-4"));
     w.clock.advance(60_000);
     await w.store.post(mergeQuestion("merge-4b"));
     const { items } = await heldItems(w);
-    expect(items.map((i) => i.link)).toEqual(["/decisions?id=merge-4b"]);
-    expect(items[0]?.related?.at(-1)).toEqual({ kind: "decision", label: "merge-4b", href: "/decisions?id=merge-4b" });
-    expect(items[0]?.related?.some((l) => l.label === "merge-4")).toBe(false);
+    expect(items.map((i) => i.link)).toEqual(["/decisions?id=merge-4"]);
+    expect(items[0]?.related?.at(-1)).toEqual({ kind: "decision", label: "merge-4", href: "/decisions?id=merge-4" });
+    expect(items[0]?.related?.some((l) => l.label === "merge-4b")).toBe(false);
+  });
+
+  it("keeps the recorded question's link when a newer look-alike about the same PR is posted, answered and acted on", async () => {
+    const w = await world();
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-4" }]]);
+    await w.store.post(mergeQuestion("merge-4"));
+    w.clock.advance(60_000);
+    await w.store.post(mergeQuestion("merge-4z"));
+    expect((await heldItems(w)).items.map((i) => i.link)).toEqual(["/decisions?id=merge-4"]);
+    await w.store.answer("merge-4z", { chosen: "hold", by: "page" });
+    await w.store.acted("merge-4z", "hold");
+    expect((await heldItems(w)).items.map((i) => i.link)).toEqual(["/decisions?id=merge-4"]);
+  });
+
+  it("skips a held ticket only on a settled answer to the recorded question", async () => {
+    const w = await world();
+    w.setSettled(true);
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-4" }]]);
+    await w.store.post(mergeQuestion("merge-4"));
+    await w.store.post(mergeQuestion("merge-4z"));
+    await w.store.answer("merge-4z", { chosen: "merge", by: "page" });
+    expect((await heldItems(w)).items.map((i) => i.link)).toEqual(["/decisions?id=merge-4"]);
+    // A hold with no recorded question is never skipped either.
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9" }]]);
+    expect((await heldItems(w)).items.map((i) => i.link)).toEqual(["https://github.com/o/r/pull/9"]);
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-4" }]]);
+    await w.store.answer("merge-4", { chosen: "merge", by: "page" });
+    expect((await heldItems(w)).items).toEqual([]);
+  });
+
+  it("links to the PR or the ticket, never a merge question, when the hold records no question", async () => {
+    const w = await world();
+    await w.store.post(mergeQuestion("merge-4"));
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9" }]]);
+    expect((await heldItems(w)).items.map((i) => i.link)).toEqual(["https://github.com/o/r/pull/9"]);
+    w.setMergeHolds([["o/r#4", {}]]);
+    expect((await heldItems(w)).items.map((i) => i.link)).toEqual(["https://github.com/o/r/issues/4"]);
+  });
+
+  it("links to the PR when the recorded question is not in the store, or was acted on as merge", async () => {
+    const w = await world();
+    await w.store.post(mergeQuestion("merge-4"));
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-gone" }]]);
+    expect((await heldItems(w)).items.map((i) => i.link)).toEqual(["https://github.com/o/r/pull/9"]);
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-4" }]]);
+    await w.store.answer("merge-4", { chosen: "merge", by: "page" });
+    await w.store.acted("merge-4", "merge");
+    expect((await heldItems(w)).items.map((i) => i.link)).toEqual(["https://github.com/o/r/pull/9"]);
   });
 
   it("never links to a newer look-alike merge question about another PR", async () => {
     const w = await world();
-    w.setMergeHolds([["o/r#4", "o/r#9"]]);
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-4" }]]);
     await w.store.post(mergeQuestion("merge-4"));
     w.clock.advance(60_000);
     await w.store.post(mergeQuestion("merge-4x", { pr: "o/r#10", question: "Merge o/r#10 for o/r#4?" }));
@@ -772,7 +940,7 @@ describe("Now view: held tickets", () => {
 
   it("keeps the merge question in a held item's links once answered and not yet acted on", async () => {
     const w = await world();
-    w.setMergeHolds([["o/r#4", "o/r#9"]]);
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-4" }]]);
     await w.store.post(mergeQuestion("merge-4"));
     await w.store.answer("merge-4", { chosen: "merge", by: "page" });
     const { items } = await heldItems(w);
@@ -783,19 +951,19 @@ describe("Now view: held tickets", () => {
   it("links to the PR, not a merge question, when the clerk recorded no PR or another one", async () => {
     const w = await world();
     await w.store.post(mergeQuestion("merge-4x", { pr: "o/r#10", question: "Merge o/r#10 for o/r#4?" }));
-    w.setMergeHolds([["o/r#4", "o/r#9"]]);
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-4" }]]);
     expect((await heldItems(w)).items.map((i) => i.link)).toEqual(["https://github.com/o/r/pull/9"]);
-    w.setMergeHolds([["o/r#4", undefined]]);
+    w.setMergeHolds([["o/r#4", {}]]);
     expect((await heldItems(w)).items.map((i) => i.link)).toEqual(["https://github.com/o/r/issues/4"]);
   });
 
   it("links to the recorded PR, or the ticket when there is none or it does not read", async () => {
     const w = await world();
-    w.setMergeHolds([["o/r#4", "o/r#9"]]);
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-4" }]]);
     expect((await heldItems(w)).items.map((i) => i.link)).toEqual(["https://github.com/o/r/pull/9"]);
-    w.setMergeHolds([["o/r#4", undefined]]);
+    w.setMergeHolds([["o/r#4", {}]]);
     expect((await heldItems(w)).items.map((i) => i.link)).toEqual(["https://github.com/o/r/issues/4"]);
-    w.setMergeHolds([["o/r#4", "not a ref"]]);
+    w.setMergeHolds([["o/r#4", { pr: "not a ref" }]]);
     expect((await heldItems(w)).items.map((i) => i.link)).toEqual(["https://github.com/o/r/issues/4"]);
   });
 
@@ -823,7 +991,7 @@ describe("Now view: held tickets", () => {
 
   it("puts the held reason on a copy, never on the kept board", async () => {
     const w = await world();
-    w.setMergeHolds([["o/r#4", "o/r#9"]]);
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-4" }]]);
     await w.store.post(mergeQuestion("merge-4"));
     expect((await heldItems(w)).card?.heldReason).toBe("waits for your merge approval");
     w.setMergeHolds([]);
@@ -1074,7 +1242,7 @@ describe("Needs you and Shipped: related links", () => {
     NO_PR,
   ];
   const postCardQuestions = async (w: Awaited<ReturnType<typeof world>>) => {
-    w.setMergeHolds([["o/r#4", "o/r#9"]]);
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-4" }]]);
     await w.store.post(sampleDecision({ id: "merge-4", session: "clerk", kind: "approval", ticket: "o/r#4", pr: "o/r#9", askFirst: "merge", question: "Merge o/r#9 for o/r#4?" }));
   };
 
@@ -1105,7 +1273,7 @@ describe("Needs you and Shipped: related links", () => {
     const w = await world();
     const trust = (await w.views.now()).needsYou.find((n) => n.text === "klyro-worker-o-r-7 waits for you to trust its folder");
     expect(trust?.related).toEqual(WORKER_7);
-    const activity = { state: "stalled" as const, since: w.clock.now() - 60_000, detail: "a login problem", failure: { retries: 0, runAt: w.clock.now() - 60_000, ownerOnly: true } };
+    const activity = { state: "stalled" as const, since: w.clock.now() - 60_000, detail: "an account or billing problem", failure: { retries: 0, runAt: w.clock.now() - 60_000, ownerOnly: true } };
     w.setSessions([{ record: { name: "klyro-triage", role: "triage", ref: "friction", cwd: "/tmp", startedAt: new Date(0).toISOString() }, state: "running", activity }]);
     expect((await w.views.now()).needsYou.find((n) => n.text.startsWith("klyro-triage"))?.related).toEqual([]);
   });
@@ -1506,7 +1674,7 @@ describe("Decisions: related links", () => {
   it("links every Needs-you item only to GitHub, a session or a decision, and the answer still parses", async () => {
     const w = await world();
     await w.store.post(sampleDecision({ id: "cache" }));
-    w.setMergeHolds([["o/r#4", "o/r#9"]]);
+    w.setMergeHolds([["o/r#4", { pr: "o/r#9", question: "merge-4" }]]);
     await w.store.post(sampleDecision({ id: "merge-4", session: "clerk", kind: "approval", ticket: "o/r#4", pr: "o/r#9", askFirst: "merge", question: "Merge o/r#9 for o/r#4?" }));
     const now = await w.views.now();
     const hrefs = now.needsYou.flatMap((n) => (n.related ?? []).flatMap((l) => (l.href !== undefined ? [l.href] : [])));

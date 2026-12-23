@@ -54,8 +54,8 @@ async function remote(peer: Peer | (() => Promise<Peer>) = { login: "Owner@Examp
   await writeFile(configFile, JSON.stringify({ timeZone: "UTC" }));
   const settings = new SettingsService({ configFile, registry, logFile: join(dir, "settings.log"), clock });
   const CHOICES = { runtime: "claude-code", models: ["haiku", "sonnet", "opus", "fable"], acceptsOtherModels: true, effortLevels: ["low", "medium", "high", "xhigh", "max"], autoCompact: true, remoteControl: true };
-  const ROLE = { model: null, effort: null, autoCompactPercent: null, remoteControl: "off", choices: CHOICES } as const;
-  const settingsView = async () => ({ settings: { maxWorkingSessions: 2, timeZone: "UTC", awayHours: null, manager: ROLE, worker: { ...ROLE, small: { model: null, effort: null } }, triage: ROLE },
+  const ROLE = { runtime: null, model: null, effort: null, autoCompactPercent: null, remoteControl: "off", choices: CHOICES } as const;
+  const settingsView = async () => ({ settings: { maxWorkingSessions: 2, timeZone: "UTC", awayHours: null, manager: ROLE, worker: { ...ROLE, small: { model: null, effort: null } }, triage: ROLE, runtimes: { ids: ["claude-code"], sessionIds: ["claude-code"], default: "claude-code", blindPick: null } },
     tracks: [],
     log: await settings.recent(),
     defaults: { config: Object.fromEntries(WEB_CONFIG_KEYS.map((key) => [key, "null"])) as Record<(typeof WEB_CONFIG_KEYS)[number], string>, switches: DEFAULT_SWITCHES },
@@ -235,6 +235,16 @@ describe("remote server: what each route does", () => {
     expect(r.updatesStarted).toEqual([]);
   });
 
+  it("does not know identity.signIn as a setting to change over Tailscale", async () => {
+    const r = await remote();
+    const before = await readFile(r.configFile, "utf8");
+    for (const [key, value] of [["identity.signIn", "false"], ["identity", '{"signIn":false}']]) {
+      expect((await r.call("/api/v1/settings", { body: { kind: "config", key, value } })).status, key).toBe(400);
+    }
+    expect(await readFile(r.configFile, "utf8")).toBe(before);
+    expect(WEB_CONFIG_KEYS.filter((k) => k.startsWith("identity"))).toEqual([]);
+  });
+
   it("refuses an unsigned sessions.worker.small change and makes a signed one", async () => {
     const r = await remote();
     const change = { kind: "config", key: "sessions.worker.small.model", value: "haiku" };
@@ -291,7 +301,7 @@ describe("remote server: what each route does", () => {
     const options = (await r.call("/api/v1/decisions/deploy/challenge", { body: { chosen: "disk", note: "go" } })).json();
     const signed = await r.call("/api/v1/decisions/deploy/answer", { body: { chosen: "disk", note: "go", digest: risky.decision.digest, assertion: r.phone.sign(options) } });
     expect(signed.status).toBe(200);
-    expect(signed.json()).toMatchObject({ settled: true, signature: { state: "signed" } });
+    expect(signed.json()).toMatchObject({ settled: true, gateSkipped: false, signature: { state: "signed" } });
     // `klyro decision verify` checks it again from the files.
     expect(await checkSignedAnswer(await r.inbox.store.get("deploy"), r.passkeys, r.remoteKeys)).toEqual({ state: "signed" });
     // Without the remote keys, the signature is not one Klyro knows.

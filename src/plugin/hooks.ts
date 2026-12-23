@@ -2,9 +2,12 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import { APPROVE_MERGE_OWNER_ONLY, DECISION_ANSWER_OWNER_ONLY, GATE_OWNER_ONLY, TRACK_REMOVE_OWNER_ONLY, TRACK_SET_OWNER_ONLY } from "../owner-only.js";
 import type { GhSubcommand } from "../github/budget.js";
 import type { Env } from "../paths.js";
-import { readHeredocs, readHeredocsExactly } from "./heredocs.js";
+import { EXCLUDED_COMMANDS } from "../sessions/sandbox.js";
+import { MAX_COMMAND_LENGTH, MAX_READING_LENGTH } from "./command-limits.js";
+import { type HeredocResult, readHeredocs, readHeredocsExactly } from "./heredocs.js";
 import { readSubstitutions } from "./substitutions.js";
 import { CLAUDE_CODE_CONTEXT_LIMIT, CLAUDE_CODE_RULES_APPENDIX } from "../runtimes/claude-code/rules.js";
 
@@ -110,15 +113,26 @@ const MAX_SUBSTITUTION_DEPTH = 8;
 
 export const SUBSTITUTION_REASON = `The guard could not read every command substitution ($(…), backticks, <(…) or >(…)) in this call to its end, so it refuses the call: close each one, nest them at most ${MAX_SUBSTITUTION_DEPTH} deep, keep case statements and heredocs it cannot read away from them, put a space before a backslash that ends a line, or put the text in single quotes.`;
 
+export const LENGTH_REASON = `This command is too long for the guard to read: at most ${MAX_READING_LENGTH.toLocaleString("en-US")} characters without heredoc file text, and ${MAX_COMMAND_LENGTH.toLocaleString("en-US")} in all. Write the long text to a file with your file tool, then run a short command that uses the file.`;
+
 /**
  * guardBash on a command found at `depth` substitutions deep. The bound keeps
  * the recursion at most MAX_SUBSTITUTION_DEPTH + 1 calls deep: a throw would make the hook fail open.
  */
 function guardAt(command: string, role: string | undefined, context: GuardContext, depth: number): string | undefined {
+  // The length limits come before anything else reads the text, at every depth.
+  if (command.length > MAX_COMMAND_LENGTH) return LENGTH_REASON;
   // Two readings of the command: the heredoc reader's, and main's older one
   // with its heredoc regex. A command passes only when neither finds a
   // reason, so the reader can only add refusals, never remove one.
-  const reason = checkReading(command, withoutQuoted(command), role, context) ?? checkReading(command, legacyWithoutQuoted(command), role, context);
+  const stripped = withoutQuoted(command);
+  const legacy = legacyWithoutQuoted(command);
+  if (stripped.length > MAX_READING_LENGTH || legacy.length > MAX_READING_LENGTH) return LENGTH_REASON;
+  // Only the command as typed can be a text command, never a substitution's text.
+  const ownerText = depth === 0 ? ownerCallText(command) : undefined;
+  // The same holds for the plain `klyro decision post`.
+  const plainPost = depth === 0 && isPlainDecisionPost(command);
+  const reason = checkReading(command, stripped, role, context, ownerText, plainPost) ?? checkReading(command, legacy, role, context, ownerText, plainPost);
   if (reason !== undefined) return reason;
   // Then each command substitution the shell would run, as its own command.
   const texts = substitutionTexts(command);
@@ -128,7 +142,8 @@ function guardAt(command: string, role: string | undefined, context: GuardContex
     const inner = guardAt(text, role, context, depth + 1);
     if (inner !== undefined) return inner;
   }
-  return undefined;
+  // Last, so every other reason wins where it applies.
+  return role === "worker" ? plainCallReason(command, stripped, legacy) : undefined;
 }
 
 /** A heredoc opener that is not part of `<<<`. */
@@ -150,13 +165,27 @@ const SUBSTITUTION_OPENER = /\$\(|`|[<>]\(/;
  */
 const SPLIT_HEREDOC_OPENER = /[^\s\\](?:\\\\)*\\\n/;
 
+/** readHeredocsExactly's result, or undefined when it was unsure or a line continuation may have misled it (SPLIT_HEREDOC_OPENER). */
+function readCertainly(command: string): HeredocResult | undefined {
+  const exact = readHeredocsExactly(command);
+  return exact !== undefined && SPLIT_HEREDOC_OPENER.test(exact.command) ? undefined : exact;
+}
+
+/**
+ * The heredoc reader's command for readSubstitutions: its `<<HEREDOC`
+ * placeholder must not be read as an opener again when an inner text is
+ * checked, so each becomes "‹‹HEREDOC", where "‹" is a `<` that is text.
+ */
+function maskPlaceholders(command: string): string {
+  return command.replaceAll("<<HEREDOC", "‹‹HEREDOC");
+}
+
 /**
  * The text of each command substitution in a command and in its unquoted
  * heredoc bodies, or undefined when the guard cannot read them all.
  */
 function substitutionTexts(command: string): string[] | undefined {
-  const exact = readHeredocsExactly(command);
-  const heredocs = exact !== undefined && SPLIT_HEREDOC_OPENER.test(exact.command) ? undefined : exact;
+  const heredocs = readCertainly(command);
   if (heredocs === undefined) {
     // The heredoc reader was unsure, or could not see an opener: body text
     // could pass for command text. The openers are looked for with every
@@ -169,9 +198,7 @@ function substitutionTexts(command: string): string[] | undefined {
   // and wrote its quotes as "·": those refusals count an opener anywhere
   // in the call, bodies included.
   const holdsOpener = SUBSTITUTION_OPENER.test(command.replaceAll("\\\n", ""));
-  // The reader's `<<HEREDOC` placeholder must not be read as an opener again
-  // when an inner text is checked: "‹" is a `<` that is text.
-  const found = readSubstitutions(heredocs.command.replaceAll("<<HEREDOC", "‹‹HEREDOC"), "command", holdsOpener);
+  const found = readSubstitutions(maskPlaceholders(heredocs.command), "command", holdsOpener);
   if (found === undefined) return undefined;
   const texts = [...found];
   for (const body of heredocs.bodies) {
@@ -186,11 +213,13 @@ function substitutionTexts(command: string): string[] | undefined {
 /** The separators between the parts of a chain, pipe or background `&`, captured so they stay at odd indexes (see checkReading). */
 const PART_SEPARATORS = /(&&|\|\||(?<!>)\|&|;|(?<!>)\||\n|(?<![<>])&(?!>))/;
 
-/** The checks guardBash runs on one reading (`stripped`) of the command. */
-function checkReading(command: string, stripped: string, role: string | undefined, context: GuardContext): string | undefined {
-  // Free text in a call that runs outside the worker's sandbox: checked first,
-  // so its reason is the one returned.
-  if (role === "worker" && FREE_TEXT_CALL.test(stripped) && (SHELL_EXPANSION.test(command) || !onlyPlainText(command))) return FREE_TEXT_REASON;
+/**
+ * The checks guardBash runs on one reading (`stripped`) of the command.
+ * `ownerText` is what the owner-call rules read in place of it, for a text
+ * command that stands alone (see ownerCallText). `plainPost` says that the
+ * command is the plain `klyro decision post`.
+ */
+function checkReading(command: string, stripped: string, role: string | undefined, context: GuardContext, ownerText: string | undefined, plainPost: boolean): string | undefined {
   // A download piped or substituted into a shell runs code nobody read. Checked
   // before the split, which would cut the pipe in two.
   if (DOWNLOAD_TO_SHELL.some((pattern) => pattern.test(stripped))) return DOWNLOAD_REASON;
@@ -210,8 +239,11 @@ function checkReading(command: string, stripped: string, role: string | undefine
     const part = pieces[i] ?? "";
     const separator = pieces[i - 1];
     const afterPipe = separator === "|" || separator === "|&";
+    // ownerText is the whole command, so the owner-call rules read it once, with the first part.
+    let ownerPart: string | undefined = part.trim();
+    if (ownerText !== undefined) ownerPart = i === 0 ? ownerText : undefined;
     const reason =
-      guardOne(part.trim(), role) ??
+      guardOne(part.trim(), role, ownerPart, plainPost) ??
       ghWatchReason(part, role) ??
       guardPaths(part, context) ??
       (role === "worker" ? (ghFileReason(part.trim(), context) ?? ghResultReason(command, stripped, part.trim(), afterPipe, context)) : undefined);
@@ -225,8 +257,28 @@ export function guardFile(path: string, context: GuardContext = {}): string | un
   return path === "" ? undefined : pathReason(path, context);
 }
 
-const SHELLS = String.raw`(?:sudo(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+)?(?:env\s+(?:\S+=\S*\s+)*)?(?:\S*/)?(?:sh|bash|zsh|dash|ksh|fish|python[\d.]*|node|perl|ruby|deno|bun|php)\b`;
-const FETCH = String.raw`(?:\S*/)?(?:curl|wget)\b`;
+/**
+ * The path before a program's name right after `[\s;&(]`. It holds none of
+ * those characters: each starts a new search there, so the patterns match the
+ * same commands and read a long word once, not once from each of them.
+ */
+const START_PATH = String.raw`(?:[^\s;&(]*/)?`;
+/** The path anywhere else, such as after a pipe or `<(`: it may open a subshell (`| (/bin/sh)`). */
+const ANY_PATH = String.raw`(?:\S*/)?`;
+const shells = (path: string): string => String.raw`(?:sudo(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+)?(?:env\s+(?:[^\s=]+=\S*\s+)*)?${path}(?:sh|bash|zsh|dash|ksh|fish|python[\d.]*|node|perl|ruby|deno|bun|php)\b`;
+const SHELLS = shells(ANY_PATH);
+const START_SHELLS = shells(START_PATH);
+const FETCH = String.raw`${ANY_PATH}(?:curl|wget)\b`;
+const START_FETCH = String.raw`${START_PATH}(?:curl|wget)\b`;
+/**
+ * Not at a later download's name. The first two patterns' spans stop there:
+ * the search starts again at that name and reads the same text after it, so
+ * they match the same commands, and a run of names is not read once from each.
+ * The path before the name holds no separator: a name past a pipe would hide
+ * that pipe from the search. `after` is what the pattern needs right after the
+ * name.
+ */
+const noFetch = (after = ""): string => String.raw`(?!(?<=[\s;&(])(?:[^\s|;&(]*/)?(?:curl|wget)\b${after})`;
 const DOWNLOAD_TO_SHELL: readonly RegExp[] = [
   // curl … | sh, wget -O- … | python, curl … | tee f | sudo sh
   // The span may hold a redirect with `&` (`2>&1`, `<&0`, `&>f`), and the pipe
@@ -238,20 +290,20 @@ const DOWNLOAD_TO_SHELL: readonly RegExp[] = [
   // shell reads what it prints. Each character fits
   // one alternative only (`[<>]&` and `\\[;&]` written as lookbehinds), or a
   // run of `\&>` or `<&>` would backtrack exponentially and time the guard out.
-  new RegExp(String.raw`(?:^|[\s;&(])${FETCH}(?:[^;&\n]|(?<=\\);|&(?<=[\\<>]&)|&(?=>)(?<![\\<>]&))*\|&?\s*${SHELLS}`),
+  new RegExp(String.raw`(?:^|[\s;&(])${START_FETCH}(?:${noFetch()}(?:[^;&\n]|(?<=\\);|&(?<=[\\<>]&)|&(?=>)(?<![\\<>]&)))*\|&?\s*${SHELLS}`),
   // curl -o f … && sh f, wget -O f … ; chmod +x f && ./f: run in the same command it was downloaded in
-  new RegExp(String.raw`(?:^|[\s;&(])${FETCH}\s(?:[^;&|\n]*\s)?(?:-o|-O|--output|--output-document)(?:\s+|=)(\S+)[\s\S]*(?:&&|;|\|\||\n)\s*(?:(?:${SHELLS}|source|\.)\s+(?:-\S+\s+)*)?(?:\.\/)?\1(?=\s|$)`),
+  new RegExp(String.raw`(?:^|[\s;&(])${START_FETCH}\s(?:(?:${noFetch(String.raw`\s`)}[^;&|\n])*\s)?(?:-o|-O|--output|--output-document)(?:\s+|=)(\S+)[\s\S]*(?:&&|;|\|\||\n)\s*(?:(?:${SHELLS}|source|\.)\s+(?:-\S+\s+)*)?(?:\.\/)?\1(?=\s|$)`),
   // bash <(curl …), source <(curl …)
-  new RegExp(String.raw`(?:^|[\s;&(])(?:${SHELLS}|source|\.)\s+(?:-\S+\s+)*<\(\s*${FETCH}`),
+  new RegExp(String.raw`(?:^|[\s;&(])(?:${START_SHELLS}|source|\.)\s+(?:-\S+\s+)*<\(\s*${FETCH}`),
   // eval "$(curl …)", bash -c "$(wget …)"; quoted text is one word, so a message does not match
-  new RegExp(String.raw`(?:^|[\s;&(])(?:eval|${SHELLS}\s+-c)\s+(?:\$\(|\x60)[\s\u00b7]*${FETCH}`),
+  new RegExp(String.raw`(?:^|[\s;&(])(?:eval|${START_SHELLS}\s+-c)\s+(?:\$\(|\x60)[\s\u00b7]*${FETCH}`),
 ];
 const DOWNLOAD_REASON =
   "Never run a downloaded script straight from the network (`curl … | sh`, `bash <(curl …)`, `eval \"$(curl …)\"`): download it to a file, read it, and say in the PR why it is needed.";
 
 /** Credential locations, by the path segment that names them anywhere in a path. */
-const CREDENTIAL_SEGMENT =
-  /(?:^|\/)(?:\.ssh|\.aws|\.gnupg|\.azure|\.kube|\.config\/gh|\.config\/gcloud|\.docker\/config\.json|\.netrc|\.git-credentials|\.config\/git\/credentials|\.pypirc|\.vault-token|\.terraform\.d\/credentials\.tfrc\.json|\.claude\/\.credentials\.json)(?:\/|$)/;
+export const CREDENTIAL_SEGMENT =
+  /(?:^|\/)(?:\.ssh|\.aws|\.gnupg|\.azure|\.kube|\.config\/gh|\.config\/gcloud|\.docker\/config\.json|\.netrc|\.git-credentials|\.config\/git\/credentials|\.pypirc|\.vault-token|\.terraform\.d\/credentials\.tfrc\.json|\.claude\/\.credentials\.json|\.pi\/agent\/auth\.json)(?:\/|$)/;
 /** Credential files that only count in the home directory: a repo may keep its own. */
 const HOME_CREDENTIAL = /^(?:\.npmrc|\.yarnrc\.yml|\.gitconfig)$/;
 /** A .env file: `.env`, `.env.local`, `.env.production`; not `.envrc` or `env.ts`. */
@@ -315,7 +367,7 @@ function isAppKey(path: string, context: GuardContext): boolean {
 }
 
 /** `~/x`, `$HOME/x` and `${HOME}/x` as an absolute path, when the home is known. */
-function expandHome(path: string, home: string | undefined): string {
+export function expandHome(path: string, home: string | undefined): string {
   const match = /^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/.exec(path);
   if (match === null) return path;
   return home === undefined ? path.replace(match[0], "~") : `${home}${path.slice(match[0].length)}`;
@@ -370,28 +422,129 @@ function unquoted(noHeredocs: string): string {
       return /^\\\S$/.test(m) ? m.slice(1) : m;
     }
     const text = single ?? (double ?? "").replace(/\\(\n|[$\x60"\\])/g, (_, c: string) => (c === "\n" ? "" : c));
-    return text.replace(/[\s;&|]/g, "\u00b7").replace(/</g, "\u2039").replace(/>/g, "\u203a");
+    return maskQuoted(text);
   });
 }
 
-/** Leading `VAR=value` assignments, then the program. */
-const START = String.raw`^(?:\S+=\S*\s+)*`;
+/** Quoted text as one word: its spaces and separators become "\u00b7", its `<` and `>` text that is no redirect. */
+function maskQuoted(text: string): string {
+  return text.replace(/[\s;&|]/g, "\u00b7").replace(/</g, "\u2039").replace(/>/g, "\u203a");
+}
+
+/** Leading `VAR=value` assignments, then the program. The name holds no `=`, so each word has one reading and a long one costs linear time. */
+const START = String.raw`^(?:[^\s=]+=\S*\s+)*`;
+/**
+ * Finds a call that names one of these commands, written as EXCLUDED_COMMANDS
+ * writes them, anywhere in a text such as withoutQuoted's output, never as
+ * part of a longer word or a quoted text. A command's name is its text before
+ * the first `*`. It ends at a word boundary, except one ending in `/`, which
+ * any text may follow.
+ */
+export function outsideCallPattern(commands: readonly string[]): RegExp {
+  const names = commands.map((command) => {
+    const name = (command.split("*")[0] ?? "").trim();
+    const words = name.split(/\s+/).map((word) => word.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&"));
+    return words.join(String.raw`\s+`) + (name.endsWith("/") ? "" : "(?![A-Za-z0-9_-])");
+  });
+  return new RegExp(String.raw`(?<![A-Za-z0-9_\-./\u00b7])(?:${names.join("|")})`);
+}
+/** A command that runs outside a worker's sandbox, anywhere in the call. */
+const OUTSIDE_CALL = outsideCallPattern(EXCLUDED_COMMANDS);
+/** The same at the very start of a text. */
+const OUTSIDE_CALL_FIRST = new RegExp(`^${OUTSIDE_CALL.source}`);
 /**
  * The klyro subcommands that take free text from a worker and run outside its
  * sandbox. A new one is added here, and the guard checks it like the others.
+ * `klyro change open` is not one: its title is held to the plain-arguments
+ * rule every command in EXCLUDED_COMMANDS gets, as the title of `gh pr create`
+ * is, and its longer text comes from a file the command checks itself.
  */
 export const FREE_TEXT_COMMANDS: readonly string[] = ["finding add", "forget", "friction", "remember", "worker ask", "worker report"];
 /** One of them anywhere in the call (after `&`, `|`, `(` or `!` too), read from withoutQuoted's output. */
-const FREE_TEXT_CALL = new RegExp(
-  String.raw`(?<![A-Za-z0-9_\-./\u00b7])klyro\s+(?:${FREE_TEXT_COMMANDS.map((c) => c.split(" ").join(String.raw`\s+`)).join("|")})(?![A-Za-z0-9_-])`,
-);
+const FREE_TEXT_CALL = outsideCallPattern(FREE_TEXT_COMMANDS.map((c) => `klyro ${c}`));
 /** Command and process substitution, read from the whole call with its quotes: inside quotes too, as Claude Code keeps such a call in the sandbox. */
 const SHELL_EXPANSION = /`|\$\(|\$\{[\s|]|<\(|>\(|=\(/;
 /** What may stand outside single quotes in such a call: nothing the shell expands, splits or runs. */
-const PLAIN_CHAR = /^[A-Za-z0-9 \t_.\/:,=@+%-]$/;
-const FREE_TEXT_NAMES = FREE_TEXT_COMMANDS.map((c) => `klyro ${c}`);
-const FREE_TEXT_REASON =
-  `Put each text value of ${FREE_TEXT_NAMES.slice(0, -1).join(", ")} and ${FREE_TEXT_NAMES.at(-1) ?? ""} in single quotes, write a ' inside as '\\'', leave backticks, $(, \${, <(, >( and =( out even in quotes, and run the command on its own: it runs outside the sandbox, so the shell must find nothing to run.`;
+const PLAIN_TEXT = /^[A-Za-z0-9 \t_.\/:,=@+%-]*$/;
+/** The `#` of an unquoted `owner/repo#10`: inside a word, so the shell reads no comment there. */
+const REF_HASH = /(?<=[A-Za-z0-9_.-])#(?=[0-9])/g;
+/** The one redirect that may end such a call: it joins two output streams and names no file. */
+const JOINED_OUTPUT = /[ \t]2>&1$/;
+
+export const PLAIN_CALL_REASON =
+  "This command runs outside the sandbox, so the shell must find nothing to run. Start the call with the command, on its own: no pipe, redirect or variable, and no line break outside single quotes. Keep the command's own words outside quotes and put only the part that needs it in single quotes, with a ' inside written as '\\''. Leave backticks, $(, ${, <(, >( and =( out even in quotes. Put longer text in a file in your worktree and pass it with `--body-file <file>`, or `-F body=@<file>` with `gh api`.";
+
+/**
+ * Whether the guard reads the call for certain: the heredoc reader was exact,
+ * and every command substitution was read and holds no quote. Only then does
+ * withoutQuoted alone tell a call from a mention in quoted or body text.
+ */
+function readsForCertain(command: string): boolean {
+  const heredocs = readCertainly(command);
+  if (heredocs === undefined) return false;
+  const texts = readSubstitutions(maskPlaceholders(heredocs.command), "command", true);
+  return texts !== undefined && !texts.some((text) => /['"]/.test(text));
+}
+
+/**
+ * The one rule for a worker's call that names a command in EXCLUDED_COMMANDS:
+ * it starts with that command, and outside single quotes it holds only plain
+ * characters, the `#` of a ref and one `2>&1` that ends it. The commands in
+ * FREE_TEXT_COMMANDS take neither the `#` nor the `2>&1`.
+ *
+ * `stripped` and `legacy` are the guard's two readings of the command. When
+ * it cannot read the command for certain, the names are also looked for in
+ * the command's own text without quotes and backslashes, once with continued
+ * lines joined and once with their line breaks kept.
+ *
+ * `stripped` alone decides for the wider list: `legacy` keeps the body of a
+ * heredoc whose delimiter is not a plain word, where a mention must pass. The
+ * free-text commands are looked for in `legacy` too, as they always were.
+ * A quoted `"$(…)"` is one word of the outer call, so its text is checked
+ * only as its own call; an unquoted `$(…)` leaves the command in the outer
+ * call, which then does not start with it.
+ */
+function plainCallReason(command: string, stripped: string, legacy: string): string | undefined {
+  const own = [command.replaceAll("\\\n", ""), command].map((text) => text.replace(/['"\\]/g, ""));
+  // Most calls name no such command in any reading: they skip the second read of the command below.
+  if (![stripped, legacy, ...own].some((text) => OUTSIDE_CALL.test(text))) return undefined;
+  const texts = readsForCertain(command) ? [] : own;
+  const freeText = [stripped, legacy, ...texts].some((text) => FREE_TEXT_CALL.test(text));
+  if (!freeText && ![stripped, ...texts].some((text) => OUTSIDE_CALL.test(text))) return undefined;
+  const rest = freeText ? command : command.replace(JOINED_OUTPUT, "").replace(REF_HASH, "");
+  const plain = OUTSIDE_CALL_FIRST.test(command.trim()) && !SHELL_EXPANSION.test(command) && onlyPlainText(rest);
+  return plain ? undefined : PLAIN_CALL_REASON;
+}
+
+/** A run of a command's text, inside one pair of single quotes (without them) or outside any. */
+interface QuotePiece {
+  readonly quoted: boolean;
+  readonly text: string;
+}
+
+/**
+ * A command cut at its single quotes, read left to right: a `\'` outside
+ * quotes is text and opens none. Undefined when a single quote is not closed.
+ */
+function quotePieces(command: string): QuotePiece[] | undefined {
+  const pieces: QuotePiece[] = [];
+  let start = 0;
+  let i = 0;
+  while (i < command.length) {
+    const c = command.charAt(i);
+    if (c === "'") {
+      const close = command.indexOf("'", i + 1);
+      if (close === -1) return undefined;
+      pieces.push({ quoted: false, text: command.slice(start, i) }, { quoted: true, text: command.slice(i + 1, close) });
+      i = close + 1;
+      start = i;
+    } else {
+      i += c === "\\" && command.charAt(i + 1) === "'" ? 2 : 1;
+    }
+  }
+  pieces.push({ quoted: false, text: command.slice(start) });
+  return pieces;
+}
 
 /**
  * True when, read left to right, everything outside single quotes is a plain
@@ -399,51 +552,158 @@ const FREE_TEXT_REASON =
  * single quote is not plain.
  */
 export function onlyPlainText(command: string): boolean {
-  let i = 0;
-  while (i < command.length) {
-    const c = command.charAt(i);
-    if (c === "'") {
-      const close = command.indexOf("'", i + 1);
-      if (close === -1) return false;
-      i = close + 1;
-    } else if (c === "\\" && command.charAt(i + 1) === "'") {
-      i += 2;
-    } else if (PLAIN_CHAR.test(c)) {
-      i += 1;
-    } else {
-      return false;
-    }
-  }
-  return true;
+  const pieces = quotePieces(command);
+  return pieces !== undefined && pieces.every((piece) => piece.quoted || PLAIN_TEXT.test(piece.text.replaceAll("\\'", "")));
 }
 
 const GIT = String.raw`${START}git(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+`;
 
+/** Where a program's name may start anywhere in a part: after a space, a wrapper, a quote, `(` or a path's `/`. */
+const NAME_START = "(?<![A-Za-z0-9_.-])";
+/** `klyro`, or the built CLI it runs. */
+const KLYRO_NAME = String.raw`${NAME_START}(?:klyro|dist\/bin\.js)`;
+
 /**
- * `klyro identity` anywhere in a part, as FREE_TEXT_CALL is read: after a
- * wrapper (`npx`, `env -u …`, `timeout`, `script`, `xargs`) and inside a
- * quoted `sh -c` string, whose spaces withoutQuoted turned into "·".
+ * An owner-only klyro call anywhere in a part, as FREE_TEXT_CALL is read:
+ * after a wrapper (`npx`, `env -u …`, `timeout`, `script`, `xargs`) and inside
+ * a quoted `sh -c` string, whose spaces withoutQuoted turned into "·". Option
+ * words may stand between any two of its words, and letter case is ignored.
+ * Quoted text is read in every command but one of TEXT_COMMANDS that stands
+ * alone, where a call wholly inside one quoted piece is text (see ownerCallText).
+ *
+ * Its time is linear in the part's length. An option holds no space or "·", so
+ * a run of them has one reading. A run right after `klyro` also stops at an
+ * option that itself ends in `klyro`: the search starts again there, so no
+ * run is read once from each `klyro` in it.
  */
-const IDENTITY_CALL = /(?<![A-Za-z0-9_.-])(?:klyro|dist\/bin\.js)[\s\u00b7]+identity(?![A-Za-z0-9_-])/;
+function ownerCall(...words: readonly string[]): RegExp {
+  const gap = String.raw`[\s\u00b7]+`;
+  const first = String.raw`${gap}(?:-(?![^\s\u00b7]*${KLYRO_NAME}[\s\u00b7])[^\s\u00b7]*${gap})*`;
+  const next = String.raw`${gap}(?:-[^\s\u00b7]*${gap})*`;
+  return new RegExp(String.raw`${KLYRO_NAME}${first}${words.join(next)}(?![A-Za-z0-9_-])`, "i");
+}
+
+const IDENTITY_CALL = ownerCall("identity");
 /** `klyro config set identity` anywhere in a part. An option holds no space or "·", so a long run of them has one reading and cannot backtrack exponentially. */
-const IDENTITY_CONFIG = /(?<![A-Za-z0-9_.-])(?:klyro|dist\/bin\.js)[\s\u00b7]+config[\s\u00b7]+set(?:[\s\u00b7]+-[^\s\u00b7]*)*[\s\u00b7]+["']?identity(?=[.\s\u00b7]|$)/i;
+const IDENTITY_CONFIG = new RegExp(String.raw`${KLYRO_NAME}[\s\u00b7]+config[\s\u00b7]+set(?:[\s\u00b7]+-[^\s\u00b7]*)*[\s\u00b7]+["']?identity(?=[.\s\u00b7]|$)`, "i");
 const IDENTITY_REASON = "Sign-in to Klyro's web app is the owner's: only they run `klyro identity` or change `identity` settings, in their own terminal.";
 
-const RULES: ReadonlyArray<readonly [RegExp, string]> = [
+/**
+ * The klyro subcommands whose quoted text may name an owner-only call, by the
+ * owner's decision: none of them runs its text.
+ */
+export const TEXT_COMMANDS: readonly string[] = [
+  "recall", // searches the repo memory for its words and prints what it finds
+  "friction add", // stores its text in the friction log
+  "remember", // stores its text as a repo memory fact
+  "finding add", // stores its text as a finding
+  "worker ask", // sends its text to the ticket's manager as a question
+  "session send", // sends its text to another session as a message
+];
+const TEXT_COMMAND_FIRST = new RegExp(`^klyro (?:${TEXT_COMMANDS.join("|")}) `);
+const SESSION_SEND = "klyro session send ";
+/** Message text: no single quote, and no control character but a tab or a line break. */
+const MESSAGE_TEXT = String.raw`[^'\x00-\x08\x0b-\x1f\x7f-\x9f]*`;
+/** What follows `klyro session send `: a plain target, one space, and one message in single quotes that ends the command. */
+const PLAIN_MESSAGE = new RegExp(String.raw`^[A-Za-z0-9][A-Za-z0-9_./#-]* '(?=[A-Za-z0-9])${MESSAGE_TEXT}(?:'\\''${MESSAGE_TEXT})*'$`);
+
+/**
+ * Whether a whole command, as typed, is one of TEXT_COMMANDS standing alone:
+ * nothing before or after it, nothing the shell expands, and only plain
+ * characters outside its single quotes. Whatever is not clearly that is not.
+ */
+function isLoneTextCommand(command: string): boolean {
+  if (!TEXT_COMMAND_FIRST.test(command) || SHELL_EXPANSION.test(command)) return false;
+  if (command.startsWith(SESSION_SEND) && !PLAIN_MESSAGE.test(command.slice(SESSION_SEND.length))) return false;
+  return onlyPlainText(command.replace(REF_HASH, ""));
+}
+
+/**
+ * What the owner-call rules read for a text command that stands alone, or
+ * undefined for any other command: withoutQuoted's reading, with each
+ * owner-only call that is wholly inside one quoted piece written as "\u00a6".
+ * A call with any of its words outside that piece stays, and is refused.
+ */
+function ownerCallText(command: string): string | undefined {
+  if (!isLoneTextCommand(command)) return undefined;
+  return quotePieces(command)
+    ?.map(({ quoted, text }) => (quoted ? maskQuoted(text).replace(ANY_OWNER_CALL, "\u00a6") : text.replaceAll("\\'", "'")))
+    .join("");
+}
+
+export const TEXT_COMMAND_HINT = " The guard reads quoted text too, and this text names that command: run this command on its own, with the text in single quotes.";
+export const MENTION_HINT = " The guard reads quoted text too, and this text names that command: reword it, or, where the command takes a file for its text, put it there.";
+/** The programs whose refusal gets a hint, at the start of a part. */
+const programFirst = (programs: readonly string[]): RegExp => new RegExp(`^(?:${programs.map((p) => p.replaceAll(" ", " +")).join("|")})(?=\\s|$)`);
+const HINTS: ReadonlyArray<readonly [RegExp, string]> = [
+  [programFirst(TEXT_COMMANDS.map((c) => `klyro ${c}`)), TEXT_COMMAND_HINT],
+  [programFirst(["gh pr", "gh issue", "git commit", "git grep", "grep", "rg"]), MENTION_HINT],
+];
+
+/** The sentence a refusal gets when the owner-only call was matched in quoted text ("\u00b7") of a program that takes text. It changes no answer. */
+function mentionHint(part: string, matched: string): string {
+  if (!matched.includes("\u00b7")) return "";
+  return HINTS.find(([program]) => program.test(part))?.[1] ?? "";
+}
+
+/** Why a `klyro decision post` that is not the whole plain command is refused, in every role. */
+export const DECISION_POST_ALONE_REASON =
+  "Run klyro decision post on its own, as the whole command: write the JSON to a file first, then klyro decision post --file <file>.";
+
+/** Whether a whole command, as typed, is only `klyro decision post` with plain or single-quoted arguments. */
+function isPlainDecisionPost(command: string): boolean {
+  const call = command.trim();
+  return /^klyro decision post(?= |$)/.test(call) && !SHELL_EXPANSION.test(call) && onlyPlainText(call);
+}
+
+/** An HTTP client's name anywhere in a part. What follows it is not part of a longer name or a URL, so `http://…` is no client. */
+const PAGE_CLIENT = new RegExp(String.raw`${NAME_START}(?:curl|wget|http|xh)(?![A-Za-z0-9_.:\/-])`, "i");
+/** The same at the start of a part, with a looser end: `curl.x` counts here. */
+const PAGE_CLIENT_FIRST = new RegExp(`${START}(?:curl|wget|http|xh)\\b`);
+/** The page's owner routes: every POST route of src/web/api.ts but /updates/check (test/owner-only.test.ts reads that table). */
+const OWNER_ROUTE = new RegExp(`\\/api\\/(?:v\\d+\\/)?(?:decisions\\/[^\\s/]+\\/(?:answer|challenge|withdraw)|decision-batch\\/|passkey|sign\\/|sign(?:in|out)(?=[^A-Za-z0-9_.-]|$)|settings|updates\\/run|admin\\/|health\\/run|tracks\\/|sessions\\/(?:start|stop|send|choose|peek)(?=[^A-Za-z0-9_.-]|$)|tickets\\/|findings\\/|memory\\/(?:forget|ruling)|jobs\\/|away(?=[^A-Za-z0-9_.-]|$)|roles(?=[^A-Za-z0-9_.-]|$))`);
+
+/**
+ * True when a part calls one of the page's owner routes with an HTTP client.
+ * Each client pattern is found once and the route looked for once in the text
+ * after it, never again from every client name, so a long run of names costs
+ * linear time.
+ */
+function callsOwnerRoute(part: string): boolean {
+  return [PAGE_CLIENT, PAGE_CLIENT_FIRST].some((client) => {
+    const found = client.exec(part);
+    return found !== null && OWNER_ROUTE.test(part.slice(found.index + found[0].length));
+  });
+}
+
+/** An owner-call rule: it reads the owner part guardOne is given, and its refusal may get a hint. */
+interface OwnerCallTest {
+  readonly ownerCall: RegExp;
+  /** True for the call a session may make as its whole command, in plain form (see isPlainDecisionPost). */
+  readonly plainAllowed?: true;
+}
+/** What a rule looks for in a part: a pattern, a function where one pattern could not stay linear, or an owner-only call. */
+type RuleTest = RegExp | ((part: string) => boolean) | OwnerCallTest;
+
+const RULES: ReadonlyArray<readonly [RuleTest, string]> = [
   [new RegExp(`${START}gh\\s+pr\\s+merge\\b`), "The clerk merges PRs; no session runs `gh pr merge`."],
   [new RegExp(`${START}gh\\s+api\\b.*\\/pulls\\/\\d+\\/merge\\b`), "The clerk merges PRs; no session calls the merge API."],
   [new RegExp(`${START}gh\\s+api\\b.*\\benablePullRequestAutoMerge\\b`), "Klyro does not use GitHub auto-merge; the clerk merges."],
   [new RegExp(`${START}gh\\s+pr\\s+review\\b.*\\s(?:--approve|-a)(?=\\s|$)`), "A Klyro session never approves a PR; approval comes from a reviewer."],
-  [new RegExp(`${START}klyro\\s+ticket\\s+approve-merge\\b`), "Only the owner approves a merge."],
+  [{ ownerCall: ownerCall("ticket", "approve-merge") }, APPROVE_MERGE_OWNER_ONLY],
   [new RegExp(`${GIT}push\\b.*(?:\\s--force(?=\\s|$)|\\s-f(?=\\s|$)|\\s\\+\\S)`), "Force-push only with `--force-with-lease`."],
-  [new RegExp(`${START}klyro\\s+decision\\s+answer\\b`), "Only the owner answers decisions."],
+  [{ ownerCall: ownerCall("decision", "answer") }, DECISION_ANSWER_OWNER_ONLY],
+  [{ ownerCall: ownerCall("decision", "post"), plainAllowed: true }, DECISION_POST_ALONE_REASON],
+  [{ ownerCall: ownerCall("track", "set") }, TRACK_SET_OWNER_ONLY],
+  [{ ownerCall: ownerCall("track", "remove") }, TRACK_REMOVE_OWNER_ONLY],
+  [{ ownerCall: ownerCall("config", "set", `["']?gates`) }, GATE_OWNER_ONLY],
   [new RegExp(`${START}klyro\\s+passkey\\b`), "The passkey is the owner's."],
-  [IDENTITY_CALL, IDENTITY_REASON],
-  [IDENTITY_CONFIG, IDENTITY_REASON],
-  [new RegExp(`${START}(?:(?:npx|pnpm\\s+dlx|pnpm\\s+exec|yarn|bunx)\\s+)?(?:\\S*\\/)?(?:klyro|(?:\\S+\\s+)?\\S*dist\\/bin\\.js)\\s+role\\s+(?:set|prompt)\\b`), "Only the owner changes a role's settings or prompt additions, in the terminal or on the Settings page."],
+  [{ ownerCall: IDENTITY_CALL }, IDENTITY_REASON],
+  [{ ownerCall: IDENTITY_CONFIG }, IDENTITY_REASON],
+  [new RegExp(`${START}(?:(?:npx|pnpm\\s+dlx|pnpm\\s+exec|yarn|bunx)\\s+)?(?:(?:\\S*\\/)?klyro|(?:\\S+\\s+)?\\S*dist\\/bin\\.js)\\s+role\\s+(?:set|prompt)\\b`), "Only the owner changes a role's settings or prompt additions, in the terminal or on the Settings page."],
   [
     new RegExp(
-      `${START}(?:env\\s+(?:-\\S+\\s+(?:[A-Z_]+\\s+)?)*(?:\\S+=\\S*\\s+)*)?(?:(?:npx|pnpm\\s+dlx|pnpm\\s+exec|yarn|bunx)\\s+)?(?:\\S*\\/)?(?:klyro|(?:\\S+\\s+)?\\S*dist\\/bin\\.js)\\s+mcp\\b`,
+      `${START}(?:env\\s+(?:-\\S+\\s+(?:[A-Z_]+\\s+)?)*(?:[^\\s=]+=\\S*\\s+)*)?(?:(?:npx|pnpm\\s+dlx|pnpm\\s+exec|yarn|bunx)\\s+)?(?:(?:\\S*\\/)?klyro|(?:\\S+\\s+)?\\S*dist\\/bin\\.js)\\s+mcp\\b`,
     ),
     "klyro mcp is for the owner's own MCP client; read with the klyro CLI.",
   ],
@@ -468,7 +728,7 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
     "A session never starts Claude Code with its own permissions or settings: that would leave Klyro's sandbox and deny rules behind.",
   ],
   [
-    new RegExp(`${START}(?:curl|wget|http|xh)\\b.*\\/api\\/(?:v\\d+\\/)?(?:decisions\\/[^\\s/]+\\/(?:answer|challenge|withdraw)|passkey|sign\\/|settings|updates\\/run|admin\\/|health\\/run|tracks\\/|sessions\\/(?:start|stop|send|choose|peek)(?=[^A-Za-z0-9_.-]|$)|tickets\\/|findings\\/|memory\\/(?:forget|ruling)|jobs\\/|away(?=[^A-Za-z0-9_.-]|$)|roles(?=[^A-Za-z0-9_.-]|$))`),
+    callsOwnerRoute,
     "Only the owner answers decisions, changes settings and roles, runs maintenance and takes the page's actions on tracks, sessions, tickets, findings, jobs and away mode, and retires repo memory facts there, on the inbox page; owner rulings are signed only on the Memory page, with the owner's passkey.",
   ],
   [new RegExp(`${START}gh\\s+api\\b.*\\/statuses\\/`), "Klyro's quality gate statuses are set only by `klyro check report`, from a checked findings file."],
@@ -476,7 +736,6 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
     new RegExp(`${START}(?:curl|wget|http|xh)\\b.*api\\.github\\.com.*\\/statuses\\/`),
     "Klyro's quality gate statuses are set only by `klyro check report`, from a checked findings file.",
   ],
-  [new RegExp(`${START}(?:curl|wget|http|xh)\\b.*\\/api\\/settings\\b`), "Only the owner changes settings on the web page; ask the owner, or use `klyro` if your playbook allows it."],
   [
     new RegExp(`${GIT}(?:push|fetch|pull|ls-remote|clone)\\b.*\\s--(?:receive-pack|upload-pack|exec)(?=[\\s=]|$)`),
     "A session never names the program git runs on the other side (--receive-pack, --upload-pack, --exec).",
@@ -494,8 +753,15 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   ],
 ];
 
-/** Where a gh option reads a local file: a PR or issue body, an API body, or an `@file` field. */
-const GH_FILE_OPTION = /^(?:--body-file|--input|-F|--field)$/;
+/** Every match of any owner-call rule in RULES, so the text ownerCallText masks is exactly what those rules refuse. */
+const ANY_OWNER_CALL = new RegExp(RULES.flatMap(([rule]) => ("ownerCall" in rule ? [`(?:${rule.ownerCall.source})`] : [])).join("|"), "gi");
+
+/**
+ * Where a gh option reads a local file (a PR or issue body, an API body, or an
+ * `@file` field), with its value when it is in the same word. `-F` also counts
+ * after gh's short options that take no value (`-dF f`).
+ */
+const GH_FILE_OPTION = /^(--(?:body-file|input|recover|field)(?==|$)|-[defiw]*F)(.+)?$/;
 
 /**
  * A worker's gh call runs outside the sandbox, so a file it uploads must be
@@ -518,23 +784,24 @@ function ghFileReason(part: string, context: GuardContext): string | undefined {
 }
 
 /**
- * The local files one gh part sends: `--body-file f`, `--input f`, `-F f` on
- * `gh pr|issue comment`, and `-F`/`--field name=@f`. `-` is stdin.
+ * The local files one gh part sends: `--body-file f`, `--input f`, `--recover f`
+ * (gh pr|issue create reads its title and body back from it), `-F f` on
+ * every command but `gh api`, and `gh api`'s `-F`/`--field name=@f`. `-` is stdin.
  */
 function ghSentFiles(part: string): string[] {
   const words = part.split(/\s+/);
+  const api = /^gh\s+api\b/.test(part.replace(new RegExp(`^(?:[^\\s=]+=\\S*\\s+)*`), ""));
   const files: string[] = [];
   for (let i = 0; i < words.length; i += 1) {
-    const word = words[i] ?? "";
-    const inline = /^(?:--body-file|--input|--field|-F)=?(.+)$/.exec(word);
-    const value = GH_FILE_OPTION.test(word) ? words[i + 1] : word.startsWith("-F") || word.startsWith("--") ? inline?.[1] : undefined;
-    if (value === undefined) continue;
-    // `-F key=@file` and `--field key=@file` read the file; `--body-file f` and `--input f` read it whole.
-    const at = /^[^=]*=@(.*)$/.exec(value);
-    if (at !== null) files.push(at[1] ?? "");
-    else if (/^(?:--body-file|--input)/.test(word) || (/^-F/.test(word) && !/^gh\s+api\b/.test(part.replace(new RegExp(`^(?:\\S+=\\S*\\s+)*`), "")))) {
-      if (!value.includes("=")) files.push(value);
-    }
+    const option = GH_FILE_OPTION.exec(words[i] ?? "");
+    if (option === null) continue;
+    const value = option[2] === undefined ? words[i + 1] : option[2].replace(/^=/, "");
+    if (value === undefined || value === "") continue;
+    // `gh api -F key=@file` and `--field key=@file` read the file after `=@`; every other option names the file itself, `=` and all.
+    if (option[1] === "--field" || (api && !option[1]?.startsWith("--"))) {
+      const at = /^[^=]*=@(.*)$/.exec(value);
+      if (at !== null) files.push(at[1] ?? "");
+    } else files.push(value);
   }
   return files;
 }
@@ -542,6 +809,9 @@ function ghSentFiles(part: string): string[] {
 /** The text a result comment starts with, without its comment brackets. */
 const RESULT_TEXT = "klyro:result";
 export const GH_RESULT_REASON = 'A worker posts its result only with klyro worker report (write "klyro result" to mention the marker).';
+/** A comment body the guard cannot read before gh sends it: the fix differs from a body that holds the marker. */
+export const GH_UNCHECKED_REASON =
+  "The guard reads a comment's body before gh sends it, and it cannot read this one (a file this same command writes, a file that is not a plain small file, or stdin from a pipe or redirect). Write the body to a file in your worktree first, in its own command or with the Write tool, then pass that file to gh: --body-file for a comment command, -F body=@<file> or --input <file> for an API call. A short body can go inline instead: --body, or -f body=... for an API call. A worker's result still goes only through klyro worker report.";
 
 /** Where a file's real path is against the session's real root; `missing` when it cannot be resolved (it may not exist yet). */
 function realPlace(path: string, root: string | undefined): "inside" | "outside" | "missing" {
@@ -556,7 +826,7 @@ function realPlace(path: string, root: string | undefined): "inside" | "outside"
 
 /** A gh part that posts or edits an issue or PR comment. */
 function postsComment(part: string): boolean {
-  const call = part.replace(new RegExp(`^(?:\\S+=\\S*\\s+)*`), "");
+  const call = part.replace(new RegExp(`^(?:[^\\s=]+=\\S*\\s+)*`), "");
   if (/^gh\s+(?:pr|issue)\s+comment\b/.test(call)) return true;
   if (!/^gh\s+api\b/.test(call)) return false;
   if (/\/issues\/(?:[^/\s]+\/comments|comments\/[^/\s]+)/.test(call)) return true;
@@ -590,7 +860,7 @@ function ghResultReason(command: string, stripped: string, part: string, afterPi
   for (const file of ghSentFiles(part)) {
     if (file === "") continue;
     if (file === "-") {
-      if (comment && hiddenStdin(part, afterPipe)) return GH_RESULT_REASON;
+      if (comment && hiddenStdin(part, afterPipe)) return GH_UNCHECKED_REASON;
       continue;
     }
     if (!isAbsolute(file) && base === undefined) continue;
@@ -606,7 +876,7 @@ function ghResultReason(command: string, stripped: string, part: string, afterPi
     } else if (comment) {
       // Not a regular file, too big, or not readable yet: the same call may
       // write it before gh reads it.
-      return GH_RESULT_REASON;
+      return GH_UNCHECKED_REASON;
     }
   }
   return undefined;
@@ -618,7 +888,7 @@ const WORKER_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [
     // `VAR=value gh …`, and `env [options] VAR=value gh …`: an option's own
     // argument (`-u HOME`) has no `=`.
-    new RegExp(`^(?:(?:\\S+=\\S*\\s+)+|(?:\\S+=\\S*\\s+)*(?:\\S*\\/)?env(?:\\s+-\\S*(?:\\s+[^\\s=-][^\\s=]*)?)*(?:\\s+\\S+=\\S*)+\\s+)(?:gh|klyro)\\b`),
+    new RegExp(`^(?:(?:[^\\s=]+=\\S*\\s+)+|(?:[^\\s=]+=\\S*\\s+)*(?:\\S*\\/)?env(?:\\s+-\\S*(?:\\s+[^\\s=-][^\\s=]*)?)*(?:\\s+[^\\s=]+=\\S*)+\\s+)(?:gh|klyro)\\b`),
     "Run gh and klyro without leading VAR=value assignments: they run outside the sandbox, and a variable can make them run other code.",
   ],
   [
@@ -626,6 +896,11 @@ const WORKER_RULES: ReadonlyArray<readonly [RegExp, string]> = [
     "A worker never changes gh's aliases, extensions, config or sign-in, and never makes gists.",
   ],
   [new RegExp(`${START}gh\\s+pr\\s+checkout\\b`), "Check out branches with git inside the sandbox, not `gh pr checkout`."],
+  // gh's own hint after `gh pr create` names it, but it is not an excluded command, so in the sandbox it cannot read gh's sign-in.
+  [
+    new RegExp(`${START}gh\\s+event\\b`),
+    "`gh event` runs inside the sandbox, without gh's sign-in. To wait for a review, run `klyro worker wait-review` in the background and end your turn.",
+  ],
   [new RegExp(`${START}gh\\s.*\\s--hostname(?=[\\s=]|$)`), "gh talks only to github.com in a Klyro session."],
   [new RegExp(`${START}klyro\\s+brief\\s+write\\b`), "A worker never edits its brief; send the change to the manager with `klyro worker ask`."],
   [new RegExp(`${START}klyro\\s+ticket\\s+status\\b`), "The runner and the clerk set a worker's ticket status."],
@@ -636,12 +911,27 @@ const WORKER_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [new RegExp(`${START}klyro\\s+session\\s+(?:choose|send)\\b`), "A worker never answers another session's prompts; its manager does."],
   [
     new RegExp(`${START}klyro\\s+(?:track\\s+(?:add|remove|set)|finding\\s+(?:dismiss|promote)|overlaps|config|away|remote|install|uninstall|update|decision|passkey|identity|ticket|session|runner|clerk|role|janitor|hook|repo-trust)\\b`),
-    "A worker runs only `klyro worker`, `klyro brief show`, `klyro events`, `klyro friction`, `klyro finding add`, `klyro remember`, `klyro recall`, `klyro forget`, `klyro check` and `klyro track list`; switches, away mode, remote access, the jobs, decisions, standing folder-trust approvals and dismissing or promoting a finding are the owner's and the manager's.",
+    "A worker runs only `klyro worker`, `klyro brief show`, `klyro events`, `klyro friction`, `klyro finding add`, `klyro remember`, `klyro recall`, `klyro forget`, `klyro check`, `klyro change view`, `klyro change checks`, `klyro change list`, `klyro change open` and `klyro track list`; track switches are the owner's alone, and away mode, remote access, the jobs, decisions, standing folder-trust approvals and dismissing or promoting a finding are the owner's and the manager's.",
   ],
 ];
 
-function guardOne(part: string, role: string | undefined): string | undefined {
-  for (const [pattern, reason] of RULES) if (pattern.test(part)) return reason;
+/**
+ * The rules on one part. The owner-call rules read quoted text too, since a
+ * wrapper such as `sh -c` runs it, except that for a text command that stands
+ * alone they read its ownerCallText. `ownerPart` is what they read here,
+ * undefined when they have nothing to read with this part. `plainPost` turns
+ * off only the rule on `klyro decision post`.
+ */
+function guardOne(part: string, role: string | undefined, ownerPart: string | undefined, plainPost: boolean): string | undefined {
+  for (const [rule, reason] of RULES) {
+    if (typeof rule === "function") {
+      if (rule(part)) return reason;
+    } else if ("ownerCall" in rule) {
+      if (plainPost && rule.plainAllowed === true) continue;
+      const found = ownerPart === undefined ? null : rule.ownerCall.exec(ownerPart);
+      if (found !== null) return reason + mentionHint(part, found[0]);
+    } else if (rule.test(part)) return reason;
+  }
   if (role === "worker") for (const [pattern, reason] of WORKER_RULES) if (pattern.test(part)) return reason;
   return undefined;
 }

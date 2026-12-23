@@ -175,6 +175,7 @@ describe("GitHubCodeHost", () => {
           author: { login: "owner" },
           commits: { nodes: [{ commit: { oid: HEAD, statusCheckRollup: { state: "SUCCESS" } } }] },
           reviews: { nodes: [{ id: "R1", state: "APPROVED", author: { login: "bee[bot]" }, commit: { oid: HEAD } }] },
+          comments: { nodes: [] },
         },
       },
     };
@@ -263,7 +264,7 @@ describe("klyro check report through the code host", () => {
     const w = await world("owner");
     const fetch: typeof w.gh.fetch = async (input, init) => {
       const response = await w.gh.fetch(input, init);
-      if (w.gh.requests.at(-1)?.operation === "KlyroLinkedPulls") w.pull.headRefOid = NEXT;
+      if (w.gh.requests.at(-1)?.operation === "KlyroPullDetails") w.pull.headRefOid = NEXT;
       return response;
     };
     await expect(w.report(fetch)).rejects.toThrow(/got a new push meanwhile/);

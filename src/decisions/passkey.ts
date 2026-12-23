@@ -290,13 +290,15 @@ export const RULING_LOCAL_ONLY = "an owner ruling is signed only on the localhos
 /** Why a ruling cannot be signed before a passkey exists. */
 export const RULING_NEEDS_PASSKEY = "an owner ruling needs your passkey; register one under Passkey in Settings first";
 
-/** An action other than a decision answer that a remote device signs: a settings change, starting an update, or away mode on or off. */
+/** An action other than a decision answer that a device signs: a settings change, starting an update, away mode on or off, an admin action or, over Tailscale, a role's prompt. */
 export type SignedAction =
   | { readonly kind: "settings"; readonly change: Readonly<Record<string, unknown>> }
   | { readonly kind: "update" }
   | { readonly kind: "away"; readonly on: boolean }
-  /** An admin action on the localhost page, such as replacing the passkey or turning remote access off (src/web/shared-admin.ts). */
-  | { readonly kind: "admin"; readonly action: AdminAction };
+  /** An admin action, such as replacing the passkey or turning remote access off (src/web/shared-admin.ts); a phone signs only some. */
+  | { readonly kind: "admin"; readonly action: AdminAction }
+  /** A role's prompt additions, as `checkAdditions` returns them, signed over Tailscale; the localhost page has promptOptions. */
+  | { readonly kind: "prompt"; readonly role: string; readonly text: string };
 
 /** One JSON text per action, whatever order its keys came in. */
 export function canonicalAction(action: SignedAction): string {
@@ -335,10 +337,10 @@ export function signInChallenge(nonce: Uint8Array, origin: string): Uint8Array<A
 
 type Issued =
   /**
-   * `replace`: issued after the current passkey signed its own replacement.
+   * `replace`: issued after the current passkey signed its own replacement; the id of that passkey.
    * `codeTaken`: issued after the server took a one-time enrollment code.
    */
-  | { readonly kind: "register"; readonly expires: number; readonly replace?: true; readonly codeTaken?: true }
+  | { readonly kind: "register"; readonly expires: number; readonly replace?: string; readonly codeTaken?: true }
   | { readonly kind: "sign-in"; readonly expires: number }
   | { readonly kind: "prompt"; readonly expires: number; readonly role: string; readonly text: string }
   | {
@@ -355,6 +357,9 @@ type Issued =
   | { readonly kind: "ruling" | "ruling-retire"; readonly expires: number; readonly content: string; readonly nonce: string }
   | { readonly kind: "batch"; readonly expires: number; readonly list: readonly BatchEntry[]; readonly nonce: string };
 
+/** A registration challenge a caller can name: `code` was issued with `codeTaken`, `replacement` with `replace`. A plain one, issued with neither, has no name, so a restricted registration never takes it. */
+export type RegistrationChallenge = "code" | "replacement";
+
 /** A public key that signs on one page. */
 interface SigningKey {
   readonly id: string;
@@ -362,6 +367,9 @@ interface SigningKey {
   readonly counter: number;
   readonly transports?: readonly string[] | undefined;
 }
+
+/** Why the localhost page gives no options for a first passkey once one is registered. */
+export const PASSKEY_REGISTERED = "a passkey is already registered; replace it in Settings, or remove it with `klyro passkey remove` in a terminal";
 
 export interface SignerDeps {
   readonly clock: Clock;
@@ -439,11 +447,11 @@ export class Signer {
    */
   async registrationOptions(options: { readonly codeTaken?: boolean } = {}): Promise<PublicKeyCredentialCreationOptionsJSON> {
     const existing = await this.keys();
-    if (this.local && existing.length > 0) throw new SignatureError("a passkey is already registered; replace it in Settings, or remove it with `klyro passkey remove` in a terminal");
+    if (this.local && existing.length > 0) throw new SignatureError(PASSKEY_REGISTERED);
     if (!this.local && (await this.deps.remoteKeys?.list() ?? []).length >= MAX_REMOTE_KEYS) {
       throw new SignatureError(`at most ${MAX_REMOTE_KEYS} remote passkeys; remove one on Klyro's local Settings page first`);
     }
-    return this.newRegistration(existing.map((k) => ({ id: k.id })), false, options.codeTaken === true);
+    return this.newRegistration(existing.map((k) => ({ id: k.id })), undefined, options.codeTaken === true);
   }
 
   /**
@@ -453,12 +461,13 @@ export class Signer {
    */
   async replaceOptions(): Promise<PublicKeyCredentialCreationOptionsJSON> {
     if (!this.local) throw new SignatureError("the passkey is replaced only on the localhost page");
-    if (!(await this.registered())) throw new SignatureError("no passkey is registered; register one instead");
-    return this.newRegistration([], true, false);
+    const [current] = await this.keys();
+    if (current === undefined) throw new SignatureError("no passkey is registered; register one instead");
+    return this.newRegistration([], current.id, false);
   }
 
   /** One set of registration rules for a first passkey and a replacement alike. */
-  private async newRegistration(exclude: Array<{ id: string }>, replace: boolean, codeTaken: boolean): Promise<PublicKeyCredentialCreationOptionsJSON> {
+  private async newRegistration(exclude: Array<{ id: string }>, replace: string | undefined, codeTaken: boolean): Promise<PublicKeyCredentialCreationOptionsJSON> {
     const options = await generateRegistrationOptions({
       rpName: "Klyro",
       rpID: this.rpId,
@@ -472,7 +481,7 @@ export class Signer {
     this.remember(options.challenge, {
       kind: "register",
       expires: this.deps.clock.now() + CHALLENGE_TTL_MS,
-      ...(replace ? { replace: true } : {}),
+      ...(replace !== undefined ? { replace } : {}),
       ...(codeTaken ? { codeTaken: true } : {}),
     });
     return options;
@@ -481,13 +490,23 @@ export class Signer {
   /**
    * Registers a passkey with options this signer issued. Returns its id,
    * whether its options were issued after an enrollment code was taken, and,
-   * after a replacement, the id of the local passkey it replaced.
+   * after a replacement, the id of the local passkey it replaced. With `only`,
+   * any challenge it does not name, a plain first registration's included, is
+   * refused before the response is verified or anything is saved. The challenge
+   * is used up either way.
    */
-  async register(response: RegistrationResponseJSON, label = "remote passkey"): Promise<{ id: string; codeTaken: boolean; replaced?: string }> {
-    const challenge = clientChallenge(response.response.clientDataJSON);
+  async register(
+    response: RegistrationResponseJSON,
+    { label = "remote passkey", only }: { readonly label?: string; readonly only?: readonly RegistrationChallenge[] } = {},
+  ): Promise<{ id: string; codeTaken: boolean; replaced?: string }> {
+    const challenge = clientChallenge(response);
     const issued = this.take(challenge, "register");
-    const replacing = issued.kind === "register" && issued.replace === true;
+    const replaces = issued.kind === "register" ? issued.replace : undefined;
+    const replacing = replaces !== undefined;
     const codeTaken = issued.kind === "register" && issued.codeTaken === true;
+    if (only !== undefined && !(codeTaken && only.includes("code")) && !(replacing && only.includes("replacement"))) {
+      throw new SignatureError("the passkey was not registered: this page does not take that kind of registration; start again");
+    }
     if (this.local && !replacing && (await this.registered())) throw new SignatureError("a passkey is already registered");
     let verification;
     try {
@@ -510,7 +529,11 @@ export class Signer {
     const publicKey = Buffer.from(credential.publicKey).toString("base64url");
     let replaced: string | undefined;
     if (this.local) {
-      if (replacing) replaced = (await this.deps.passkeys?.read().catch(() => undefined))?.id;
+      if (replacing) {
+        replaced = (await this.deps.passkeys?.read().catch(() => undefined))?.id;
+        // Only the passkey that signed for it is replaced: one removed since, or registered since, is not its to give away.
+        if (replaced !== replaces) throw new SignatureError("the passkey was not registered: the one it replaces is no longer registered; start again");
+      }
       await this.deps.passkeys?.save({ id: credential.id, publicKey, counter: credential.counter, ...transports, registeredAt: at });
     } else {
       // A remote key never takes the local passkey's id: a stored signature names its key by id alone.
@@ -546,7 +569,7 @@ export class Signer {
   /** Checks a sign-in assertion against a challenge issued for sign-in on this page; returns the key that signed. */
   verifySignIn(assertion: AuthenticationResponseJSON): Promise<{ credentialId: string }> {
     return this.serial(async () => {
-      const challenge = clientChallenge(assertion.response.clientDataJSON);
+      const challenge = clientChallenge(assertion);
       const issued = this.take(challenge, "sign-in");
       if (issued.kind !== "sign-in") throw new SignatureError("that challenge was not issued for sign-in");
       const key = await this.keyFor(assertion);
@@ -604,7 +627,7 @@ export class Signer {
       // Refused before the challenge is taken, so a bad request does not use it up.
       const kind = batchKindProblem(decisions);
       if (kind !== undefined) throw new SignatureError(kind);
-      const challenge = clientChallenge(assertion.response.clientDataJSON);
+      const challenge = clientChallenge(assertion);
       const issued = this.take(challenge, "batch");
       if (issued.kind !== "batch") throw new SignatureError("that challenge was not issued for a batch answer");
       const list = batchList(decisions, chosen);
@@ -639,7 +662,7 @@ export class Signer {
   /** Checks that `assertion` signs exactly `action`; returns the key that signed it. */
   verifyAction(action: SignedAction, assertion: AuthenticationResponseJSON): Promise<{ credentialId: string }> {
     return this.serial(async () => {
-      const challenge = clientChallenge(assertion.response.clientDataJSON);
+      const challenge = clientChallenge(assertion);
       const issued = this.take(challenge, "action");
       if (issued.kind !== "action" || issued.action !== canonicalAction(action)) throw new SignatureError("the signature is for another change");
       const key = await this.keyFor(assertion);
@@ -673,7 +696,7 @@ export class Signer {
   }
 
   private async verifyAnswerNow(decision: Decision, chosen: string, note: string, assertion: AuthenticationResponseJSON): Promise<AnswerSignature> {
-    const challenge = clientChallenge(assertion.response.clientDataJSON);
+    const challenge = clientChallenge(assertion);
     const issued = this.take(challenge, "answer");
     if (issued.kind !== "answer") throw new SignatureError("that challenge was not issued for an answer");
     if (issued.id !== decision.posted.id || issued.chosen !== chosen || issued.note !== note) {
@@ -689,7 +712,7 @@ export class Signer {
 
   /** Options to sign one change of a role's prompt additions (SPEC "Roles"). */
   async promptOptions(role: string, text: string): Promise<PublicKeyCredentialRequestOptionsJSON> {
-    // A prompt reaches every later session of its role: only the localhost page changes one.
+    // The localhost page's own prompt challenge; a remote passkey signs a prompt as an action.
     if (!this.local) throw new SignatureError("a role's prompt is changed only on the localhost page");
     const key = await this.deps.passkeys?.read();
     if (key === undefined) throw new SignatureError("no passkey is registered yet; register one on the inbox page");
@@ -709,7 +732,7 @@ export class Signer {
       if (!this.local) throw new SignatureError("a role's prompt is changed only on the localhost page");
       const key = await this.deps.passkeys?.read();
       if (key === undefined) throw new SignatureError("no passkey is registered");
-      const challenge = clientChallenge(assertion.response.clientDataJSON);
+      const challenge = clientChallenge(assertion);
       const issued = this.take(challenge, "prompt");
       if (issued.kind !== "prompt" || issued.role !== role || issued.text !== text) throw new SignatureError("the signature is for another change");
       const verified = await verifyAssertion(assertion, challenge, this.deps.origin, this.rpId, key, key.counter);
@@ -764,7 +787,7 @@ export class Signer {
       if (!this.local) throw new SignatureError(RULING_LOCAL_ONLY);
       const key = await this.deps.passkeys?.read();
       if (key === undefined) throw new SignatureError(RULING_NEEDS_PASSKEY);
-      const challenge = clientChallenge(assertion.response.clientDataJSON);
+      const challenge = clientChallenge(assertion);
       const issued = this.take(challenge, kind);
       if (issued.kind !== kind || issued.content !== canonicalJson(content)) throw new SignatureError("the signature is for another ruling");
       // The challenge is rebuilt from the issued nonce, so a signature over any other nonce is refused too.
@@ -798,19 +821,44 @@ export class Signer {
   }
 }
 
-function clientChallenge(clientDataJSON: string): string {
-  try {
-    const data = JSON.parse(Buffer.from(clientDataJSON, "base64url").toString("utf8")) as { challenge?: unknown };
-    if (typeof data.challenge === "string") return data.challenge;
-  } catch {
-    // reported below
+/**
+ * The client data of a browser's passkey response. The response comes from a
+ * request body or a stored file, so it may have any shape: client data that is
+ * not a JSON object in base64url text is a SignatureError, never another error.
+ */
+function clientData(response: unknown): { readonly challenge?: unknown; readonly origin?: unknown } {
+  const encoded = (response as { response?: { clientDataJSON?: unknown } | null } | null | undefined)?.response?.clientDataJSON;
+  if (typeof encoded === "string") {
+    try {
+      const data: unknown = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+      if (typeof data === "object" && data !== null && !Array.isArray(data)) return data;
+    } catch {
+      // reported below
+    }
   }
-  throw new SignatureError("the passkey response has no readable challenge");
+  throw new SignatureError("the passkey response cannot be read");
 }
 
-function clientOrigin(clientDataJSON: string): string {
-  const data = JSON.parse(Buffer.from(clientDataJSON, "base64url").toString("utf8")) as { origin?: unknown };
-  return typeof data.origin === "string" ? data.origin : "";
+/**
+ * An assertion from a request body as the type the signer checks. The body's
+ * schema only says it is an object: the signer refuses one it cannot read, and
+ * the WebAuthn library checks its fields.
+ */
+export function assertionOf(body: Readonly<Record<string, unknown>>): AuthenticationResponseJSON {
+  return body as unknown as AuthenticationResponseJSON;
+}
+
+/** The challenge a browser's response answers; a response without a readable one is a SignatureError. */
+function clientChallenge(response: unknown): string {
+  const { challenge } = clientData(response);
+  if (typeof challenge !== "string") throw new SignatureError("the passkey response has no readable challenge");
+  return challenge;
+}
+
+/** The page a browser's response was made on, or "" when its client data names none. */
+function clientOrigin(response: unknown): string {
+  const { origin } = clientData(response);
+  return typeof origin === "string" ? origin : "";
 }
 
 async function verifyAssertion(
@@ -865,7 +913,7 @@ export async function checkSignedAnswer(decision: Decision, passkeys: PasskeySto
   if (local?.id !== answer.signature.credentialId && remote === undefined) return { state: "invalid", why: "signed with another passkey than the registered one" };
   const assertion = answer.signature.assertion as unknown as AuthenticationResponseJSON;
   try {
-    const origin = clientOrigin(assertion.response.clientDataJSON);
+    const origin = clientOrigin(assertion);
     if (remote === undefined) {
       if (!ORIGIN.test(origin)) return { state: "invalid", why: `signed on ${origin || "an unknown page"}, not the local inbox` };
     } else if (origin !== remote.origin) {
@@ -907,7 +955,7 @@ export async function checkSignedRuling(repo: string, fact: RulingFact, key: Own
   if (key.id !== ruling.credentialId) return { state: "invalid", why: "signed with another passkey than the registered one" };
   try {
     const assertion = ruling.assertion as unknown as AuthenticationResponseJSON;
-    const origin = clientOrigin(assertion.response.clientDataJSON);
+    const origin = clientOrigin(assertion);
     if (!ORIGIN.test(origin)) return { state: "invalid", why: "not signed on the localhost page" };
     const nonce = Buffer.from(ruling.nonce, "base64url");
     const challenge = Buffer.from(rulingChallenge(nonce, { repo, id: fact.id, text: fact.text, at: ruling.at })).toString("base64url");

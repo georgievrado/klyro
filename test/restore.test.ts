@@ -45,6 +45,9 @@ import type { Ticket, Track } from "../src/tickets/model.js";
 import { githubParts } from "../src/github/refs.js";
 import { formatTicketRef, parseTicketRef, type TicketRef } from "../src/refs.js";
 import { projectFolderName } from "../src/runtimes/claude-code/transcripts.js";
+import { transcriptSources } from "../src/runtimes/index.js";
+import { sessionRuntimesFile } from "../src/session-runtimes.js";
+import { readTokenCost } from "../src/token-cost.js";
 import { FakeClock, tempDir, tempPaths } from "./helpers.js";
 
 const noRun: Runner = () => Promise.reject(new Error("no program runs here"));
@@ -137,6 +140,19 @@ async function world(config: Record<string, unknown> = {}, extra: Partial<Sessio
       clock,
     });
 
+  /** The session service as restore sees it, with some of its members replaced. */
+  const sessionsWith = (over: Partial<RestoreDeps["sessions"]>): RestoreDeps["sessions"] => ({
+    list: (o) => svc.list(o),
+    launchCurrent: (r) => svc.launchCurrent(r),
+    runtimeOf: (id) => svc.runtimeOf(id),
+    capabilityRefusalFor: () => undefined,
+    sandboxSupport: () => svc.sandboxSupport(),
+    transcriptsFor: (role) => svc.transcriptsFor(role),
+    stateDir,
+    resume: (n, s, start) => svc.resume(n, s, start),
+    ...over,
+  });
+
   /** Writes the session's activity record, `at` one second from now. */
   const activity = async (name: string, record: Record<string, unknown>) => {
     clock.advance(1000);
@@ -177,6 +193,7 @@ async function world(config: Record<string, unknown> = {}, extra: Partial<Sessio
     svc,
     counts,
     restore,
+    sessionsWith,
     activity,
     transcript,
     gone,
@@ -213,6 +230,24 @@ describe("restore: starts what a reboot ended", () => {
     expect(started?.command).toEqual(["/usr/bin/caffeinate", "-i", ...launch.argv, "--resume", id, "--", RESTORE_PROMPT.worker]);
     expect(started?.cwd).toBe(launch.cwd);
     expect(started?.env).toEqual(launch.env);
+  });
+
+  it("records no new runtime for a restored session, and its transcript keeps the original start's", async () => {
+    const config = { runtimes: { second: { kind: "claude-code" } }, sessions: { worker: { runtime: "second" } } };
+    const w = await world(config);
+    const startedAt = w.clock.now();
+    const { name, record } = await w.gone("worker");
+    const file = sessionRuntimesFile(w.stateDir);
+    const before = await readFile(file, "utf8");
+    expect(before).toBe(`${JSON.stringify({ at: startedAt, cwd: record.cwd, runtime: "second" })}\n`);
+    expect((await w.restore().run({ dryRun: false })).restored.map((r) => r.session)).toEqual([name]);
+    expect(await readFile(file, "utf8")).toBe(before);
+
+    const line = { type: "assistant", timestamp: iso(startedAt + 1), requestId: "r", cwd: record.cwd, message: { model: "m", usage: { output_tokens: 1 } } };
+    await writeFile(join(w.projects, projectFolderName(record.cwd), "own.jsonl"), JSON.stringify(line));
+    const transcripts = transcriptSources(parseConfig(config), { CLAUDE_CONFIG_DIR: dirname(w.projects) }, w.home);
+    const cost = await readTokenCost({ transcripts, stateDir: w.stateDir, events: [], now: w.clock.now() + 1, days: 7 });
+    expect(cost).toMatchObject({ byRuntime: [{ label: "Worker", runtime: "second", model: "m" }] });
   });
 
   it("starts a gone manager of a registered, open track with the manager prompt", async () => {
@@ -438,15 +473,7 @@ describe("restore: reported reasons", () => {
     const { name, record } = await w.gone("worker");
     await rm(activityFile(w.stateDir, name));
     const { resumeArgs: _resume, ...noResume } = w.svc.runtimeOf("claude-code");
-    const sessions: RestoreDeps["sessions"] = {
-      list: (o) => w.svc.list(o),
-      launchCurrent: (r) => w.svc.launchCurrent(r),
-      runtimeOf: () => noResume as ReturnType<SessionService["runtimeOf"]>,
-      sandboxSupport: () => w.svc.sandboxSupport(),
-      transcriptsFor: (role) => w.svc.transcriptsFor(role),
-      stateDir: w.stateDir,
-      resume: (n, s, start) => w.svc.resume(n, s, start),
-    };
+    const sessions = w.sessionsWith({ runtimeOf: () => noResume as ReturnType<SessionService["runtimeOf"]> });
     const reason = "its runtime claude-code cannot resume a session";
     expect(await w.restore(sessions).resumeStart(record)).toEqual({ fail: reason });
     // With resume, the same session fails on its missing conversation instead.
@@ -457,15 +484,7 @@ describe("restore: reported reasons", () => {
   it("finds no conversation to resume, and starts nothing, when the role's runtime has no transcripts", async () => {
     const w = await world();
     const { name, record } = await w.gone("worker");
-    const sessions: RestoreDeps["sessions"] = {
-      list: (o) => w.svc.list(o),
-      launchCurrent: (r) => w.svc.launchCurrent(r),
-      runtimeOf: (id) => w.svc.runtimeOf(id),
-      sandboxSupport: () => w.svc.sandboxSupport(),
-      transcriptsFor: () => undefined,
-      stateDir: w.stateDir,
-      resume: (n, s, start) => w.svc.resume(n, s, start),
-    };
+    const sessions = w.sessionsWith({ transcriptsFor: () => undefined });
     // With the Claude source, the same session resumes.
     expect(await w.restore().resumeStart(record)).toHaveProperty("start");
     expect(await w.restore(sessions).resumeStart(record)).toEqual({ fail: "no conversation to resume" });
@@ -616,7 +635,22 @@ describe("resume: never two copies", () => {
   it("starts a session once when two runs start together", async () => {
     const w = await world();
     const { name } = await w.gone("worker");
-    const [a, b] = await Promise.all([w.restore().run({ dryRun: false }), w.restore().run({ dryRun: false })]);
+    // Both runs read tmux before either resumes, as two runs starting together do; without this a slow start lets one
+    // run list the session already running again, and it has nothing to skip.
+    let listed = 0;
+    let bothListed: () => void = () => {};
+    const barrier = new Promise<void>((resolve) => (bothListed = resolve));
+    const sessions = w.sessionsWith({
+      list: async (o) => {
+        const views = await w.svc.list(o);
+        if (++listed === 2) bothListed();
+        await barrier;
+        return views;
+      },
+    });
+    // A run that ends without listing opens the barrier too, so the test fails on its assertions, not on a timeout.
+    const run = () => w.restore(sessions).run({ dryRun: false }).finally(bothListed);
+    const [a, b] = await Promise.all([run(), run()]);
     expect(w.tmux.started).toHaveLength(1);
     expect([...a.restored, ...b.restored]).toEqual([{ session: name, ref: "o/r#12" }]);
     expect([...a.skipped, ...b.skipped]).toEqual([{ session: name, ref: "o/r#12", why: NOT_GONE }]);
@@ -625,18 +659,12 @@ describe("resume: never two copies", () => {
   it("starts nothing and reports nothing when the record's startedAt changed between the scan and the lock", async () => {
     const w = await world();
     const { name, record } = await w.gone("worker");
-    const sessions: RestoreDeps["sessions"] = {
-      list: (o) => w.svc.list(o),
-      launchCurrent: (r) => w.svc.launchCurrent(r),
-      runtimeOf: (id) => w.svc.runtimeOf(id),
-      sandboxSupport: () => w.svc.sandboxSupport(),
-      transcriptsFor: (role) => w.svc.transcriptsFor(role),
-      stateDir: w.stateDir,
+    const sessions = w.sessionsWith({
       resume: async (n, s, start) => {
         await w.registry.put({ ...record, startedAt: iso(w.clock.now() + 60_000) });
         return w.svc.resume(n, s, start);
       },
-    };
+    });
     const report = await w.restore(sessions).run({ dryRun: false });
     expect(w.tmux.started).toEqual([]);
     expect(report.failed).toEqual([]);
@@ -813,15 +841,7 @@ describe("SessionRestore and the restart outcomes", () => {
   ])("reports %o as %s", async (outcome, how) => {
     const w = await world();
     const { name } = await w.gone("worker");
-    const sessions: RestoreDeps["sessions"] = {
-      list: (o) => w.svc.list(o),
-      launchCurrent: (r) => w.svc.launchCurrent(r),
-      runtimeOf: (id) => w.svc.runtimeOf(id),
-      sandboxSupport: () => w.svc.sandboxSupport(),
-      transcriptsFor: (role) => w.svc.transcriptsFor(role),
-      stateDir: w.stateDir,
-      resume: async () => outcome,
-    };
+    const sessions = w.sessionsWith({ resume: async () => outcome });
     const report = await w.restore(sessions).run({ dryRun: false });
     if (how === "failed") expect(report.failed).toEqual([{ session: name, ref: "o/r#12", reason: "tmux could not stop it: no server" }]);
     else expect(report.skipped).toEqual([{ session: name, ref: "o/r#12", why: NOT_GONE }]);
@@ -995,7 +1015,7 @@ describe("workers never restore or write another session's activity", () => {
   });
 
   it("denies klyro hook to a worker's Bash", () => {
-    expect(WORKER_DENY).toContain("Bash(klyro hook*)");
+    expect(WORKER_DENY).toContain("klyro hook*");
   });
 });
 

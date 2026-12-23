@@ -193,9 +193,11 @@ export interface SwitchValues {
 }
 
 export interface RoleValues {
+  /** The configured `sessions.<role>.runtime`; null: the fallback (`defaultRuntime`, or for the triage the manager's). `choices.runtime` is the effective id. */
+  readonly runtime: string | null;
   readonly model: string | null;
   readonly effort: string | null;
-  /** Compact at this percentage of the window; null: Claude Code's own threshold. */
+  /** Compact at this percentage of the window; null: the runtime's own threshold. */
   readonly autoCompactPercent: number | null;
   /** Claude Code's Remote Control at start; "owner" follows the owner's own setting. */
   readonly remoteControl: RemoteControl;
@@ -218,6 +220,8 @@ export interface WebSettings {
   readonly worker: RoleValues & { readonly small: SmallWorkerValues };
   /** An unset model or effort uses the manager's; the other fields never do. */
   readonly triage: RoleValues;
+  /** The configured runtime ids, `claude-code` first; `sessionIds`, those a session role may run on; the default runtime; and the blind pick's own runtime (null: the default). */
+  readonly runtimes: { readonly ids: readonly string[]; readonly sessionIds: readonly string[]; readonly default: string; readonly blindPick: string | null };
 }
 
 export interface SettingsLogEntry {
@@ -232,10 +236,10 @@ export interface SettingsLogEntry {
 export interface RoleView {
   readonly name: string;
   readonly kind: "session" | "agent";
-  /** Sessions: model and effort (null: Claude Code's default; for these two the triage falls back to the manager's). */
+  /** Sessions: model and effort (null: the runtime's default; for these two the triage falls back to the manager's). */
   readonly model: string | null;
   readonly effort?: string | null;
-  /** Sessions: null is Claude Code's own threshold, for the triage too. */
+  /** Sessions: null is the runtime's own threshold, for the triage too. */
   readonly autoCompactPercent?: number | null;
   /** Sessions only. */
   readonly remoteControl?: RemoteControl;
@@ -290,9 +294,16 @@ export function roleCommand(change: RoleChange): string {
   return words.map((w) => (w === "<file>" ? w : shellQuote(w))).join(" ");
 }
 
+/** A track's gate that is looser than its default, and what loosens it: the track's own switch or the config's `gates`. */
+export interface LooserGate {
+  /** One of config.ts's GATE_NAMES: schemas.ts's check fails to compile when the two differ. */
+  readonly name: Extract<SwitchKey, "autoMerge" | "holdNewDependencies" | "requireSignature">;
+  readonly from: "track" | "gates";
+}
+
 export interface SettingsView {
   readonly settings: WebSettings;
-  readonly tracks: ReadonlyArray<{ readonly ref: string; readonly switches: SwitchValues }>;
+  readonly tracks: ReadonlyArray<{ readonly ref: string; readonly switches: SwitchValues; readonly looser: readonly LooserGate[] }>;
   readonly log: readonly SettingsLogEntry[];
   /** Each setting's default, in the form the page sends it: config values as `klyro config set` takes them, and the track switches. */
   readonly defaults: { readonly config: Readonly<Record<WebConfigKey, string>>; readonly switches: SwitchValues };
@@ -468,6 +479,9 @@ export const AUTO_SKIP_THRESHOLD = 3;
 
 /** How often the `autoupdate` job runs its tick, in minutes (src/install.ts JOBS). */
 export const AUTO_TICK_MINUTES = 10;
+
+/** How often the `runner` job runs its tick, in minutes (src/install.ts JOBS), and the least `runner.intervalMinutes`. A run starts at the first tick that long after the last one, so a new interval needs no `klyro install`. */
+export const RUNNER_TICK_MINUTES = 5;
 
 /** What one auto update check found (update/auto.json `last.outcome`). */
 export const AUTO_OUTCOMES = ["current", "started", "skipped", "waiting"] as const;

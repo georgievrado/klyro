@@ -1,4 +1,3 @@
-import { catalog, capabilities } from "./local-pi/index.js";
 /**
  * Each runtime kind's models, effort levels and capabilities, and the checks
  * that keep a config within them (SPEC "AI runtime", Binding). It imports
@@ -7,18 +6,19 @@ import { catalog, capabilities } from "./local-pi/index.js";
  */
 import { CLAUDE_CODE_CAPABILITIES, CLAUDE_CODE_CATALOG } from "./claude-code/index.js";
 import type { RoleChoices } from "./choices.js";
+import { LOCAL_PI_CAPABILITIES, LOCAL_PI_CATALOG } from "./local-pi/index.js";
 import { DEFAULT_RUNTIME_ID, type RuntimeCapability, type RuntimeCatalog, type RuntimeKind } from "./types.js";
 
 /** Each runtime kind's models and effort levels. */
 export const RUNTIME_CATALOGS: Readonly<Record<RuntimeKind, RuntimeCatalog>> = {
   "claude-code": CLAUDE_CODE_CATALOG,
-  "local-pi": catalog,
+  "local-pi": LOCAL_PI_CATALOG,
 };
 
 /** Each runtime kind's capabilities, the same set its runtime declares. */
 export const RUNTIME_CAPABILITY_SETS: Readonly<Record<RuntimeKind, ReadonlySet<RuntimeCapability>>> = {
   "claude-code": CLAUDE_CODE_CAPABILITIES,
-  "local-pi": capabilities,
+  "local-pi": LOCAL_PI_CAPABILITIES,
 };
 
 /** What a catalog check needs to know of the runtime under an id. */
@@ -209,21 +209,37 @@ export function configRuntimeOf(config: Pick<CapabilityConfig, "runtimes">): Run
 }
 
 /**
- * A role's `autoCompactPercent` and `remoteControl` as a session uses them:
- * null and `off` where its runtime lacks `auto-compact` or `remote-control`,
- * else the configured values.
+ * `autoCompactPercent` and `remoteControl` on a runtime with these
+ * capabilities: null and `off` where it lacks `auto-compact` or
+ * `remote-control`, else as given.
  */
+export function capabilitySettings<R extends string>(
+  settings: { readonly autoCompactPercent: number | null; readonly remoteControl: R },
+  capabilities: ReadonlySet<RuntimeCapability>,
+): { autoCompactPercent: number | null; remoteControl: R | "off" } {
+  return {
+    autoCompactPercent: capabilities.has("auto-compact") ? settings.autoCompactPercent : null,
+    remoteControl: capabilities.has("remote-control") ? settings.remoteControl : "off",
+  };
+}
+
+/** A role's `capabilitySettings` on the runtime the config binds it to. */
 export function effectiveCapabilitySettings(
   config: CapabilityConfig,
   role: CatalogSessionRole,
   runtimeOf: RuntimeOf = configRuntimeOf(config),
 ): { autoCompactPercent: number | null; remoteControl: string } {
   const { capabilities } = runtimeOf(sessionRoleRuntime(config, role));
-  const own = config.sessions[role];
-  return {
-    autoCompactPercent: capabilities.has("auto-compact") ? own.autoCompactPercent : null,
-    remoteControl: capabilities.has("remote-control") ? own.remoteControl : "off",
-  };
+  return capabilitySettings(config.sessions[role], capabilities);
+}
+
+/**
+ * Whether a session role may run on a runtime with these traits. Every role
+ * needs the guard (src/runtimes/capabilities.ts), so one without
+ * `pre-tool-hook` answers one-shot asks only.
+ */
+export function runsSessions({ capabilities }: Pick<RuntimeTraits, "capabilities">): boolean {
+  return capabilities.has("pre-tool-hook");
 }
 
 /** What the pages may offer a session role, from its runtime. */

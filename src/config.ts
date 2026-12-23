@@ -1,18 +1,21 @@
-import { settings as localSettings, type LocalSettings } from "./runtimes/local-pi/index.js";
 import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { ensurePrivateDir, isNotFound, writeFileAtomic } from "./fsutil.js";
 import { DEFAULT_GUARD_PERCENT, MAX_GUARD_PERCENT } from "./github/budget-guard-limits.js";
+import { CLOCK_TIME, REPO_NAME, REPO_NUMBER } from "./patterns.js";
 import { PROVIDER_IDS, type ProviderId } from "./refs.js";
 import { catalogProblem, configRuntimeOf, ROLE_CAPABILITY_DEFAULTS } from "./runtimes/catalog.js";
 import { CLAUDE_CODE_CATALOG, CLAUDE_CODE_DEFAULTS, type ClaudeCodeSettings, PERMISSION_MODES } from "./runtimes/claude-code/index.js";
+import { LOCAL_PI_SETTINGS, type LocalPiSettings } from "./runtimes/local-pi/index.js";
 import { DEFAULT_RUNTIME_ID, RUNTIME_KINDS } from "./runtimes/types.js";
-import { REMOTE_CONTROL, type RemoteControl } from "./web/shared.js";
+import { REMOTE_CONTROL, type RemoteControl, RUNNER_TICK_MINUTES } from "./web/shared.js";
+import { GITHUB_ACTIONS_APP_ID, GITHUB_ACTIONS_APP_REFUSED } from "./web/shared-settings-help.js";
 
 const clockTime = z
   .string()
-  .regex(/^([01]\d|2[0-3]):[0-5]\d$/, "must be a 24-hour time such as 23:00");
+  .regex(CLOCK_TIME, "must be a 24-hour time such as 23:00");
 
 const timeZone = z.string().refine(isValidTimeZone, "must be an IANA time zone such as Europe/Sofia");
 
@@ -61,18 +64,14 @@ const workerSettings = z
   })
   .prefault({});
 
-/** The numeric id of the GitHub Actions App, whose check runs any workflow in a PR can create. */
-export const GITHUB_ACTIONS_APP_ID = 15368;
-
 /** A runtime id, as `runtimes` keys one. */
-const RUNTIME_ID = /^[a-z][a-z0-9-]{0,31}$/;
+export const RUNTIME_ID = /^[a-z][a-z0-9-]{0,31}$/;
 
 /**
  * A `runtimes.<id>` entry: a kind Klyro has and that kind's settings, each
  * optional with no default, so a setting counts as set only when the file has it.
  */
 const runtimeEntry = z.strictObject({
-  local: localSettings.optional(),
   kind: z.enum(RUNTIME_KINDS, { error: () => `must be a runtime kind Klyro has: ${RUNTIME_KINDS.join(", ")}` }),
   /** The Claude Code CLI to run; a name on PATH or an absolute path. */
   command: z.string().min(1).optional(),
@@ -80,6 +79,8 @@ const runtimeEntry = z.strictObject({
   permissionMode: z.enum(PERMISSION_MODES).nullable().optional(),
   /** Load Klyro's Claude Code plugin (rules, playbooks, guards) into every session. */
   plugin: z.boolean().optional(),
+  /** A `local-pi` runtime's server and model, its only setting; no other kind takes it. */
+  local: LOCAL_PI_SETTINGS.optional(),
 });
 
 /** A provider id: only one Klyro has passes, so an unknown id never reaches a provider lookup. */
@@ -104,7 +105,7 @@ export const configSchema = z.strictObject({
   /**
    * Globs of files, relative to a repo's top folder, whose change the clerk
    * always asks you about before it merges, in every repo. They add to the
-   * built-in list (src/pipeline/sensitive-paths.ts) and never remove from it.
+   * built-in list (src/pipeline/sensitive-paths.ts) and never remove from it; `gates.sensitiveExcept` does.
    */
   sensitivePaths: z
     .array(
@@ -116,6 +117,54 @@ export const configSchema = z.strictObject({
     )
     .max(200)
     .default([]),
+  /**
+   * The owner-decision gates for every track; a track's own switch of the same
+   * name, where there is one, overrides it. Only the owner changes them (src/owner-only.ts).
+   */
+  gates: z
+    .strictObject({
+      /** Merge green and approved PRs without asking; on is looser. */
+      autoMerge: z.boolean().default(false),
+      /** Name the dependencies a PR adds or changes when asking about it; the sensitive-path gate asks about dependency files either way, but for those `sensitiveExcept` names. */
+      holdNewDependencies: z.boolean().default(true),
+      /** An "ask me first" answer needs the owner's passkey signature; off is looser. */
+      requireSignature: z.boolean().default(true),
+      /**
+       * `auto`: the clerk accepts a `ships: none` result whose acceptance list
+       * marks every item PASS without asking (src/pipeline/acceptance.ts);
+       * looser. It has no track switch.
+       */
+      acceptResults: z.enum(["ask", "auto"]).default("ask"),
+      /**
+       * Globs of files on the built-in sensitive list whose change needs no
+       * question (src/pipeline/sensitive-paths.ts); any entry is looser. One
+       * that starts with `owner/repo:` holds for that repo only. The owner's
+       * own `sensitivePaths` win over it. It has no track switch.
+       */
+      sensitiveExcept: z
+        .array(
+          z
+            .string()
+            .max(200)
+            // The page checks an entry the same way (web/src/views/settings/validate.ts).
+            .refine((entry) => !/^(?:[A-Za-z0-9-]+\/[A-Za-z0-9._-]+:)?(?:\.{0,2}\/|$)/.test(entry), "must be a glob relative to the repo's top folder, with no leading /, ./ or ../, and may start with owner/repo: to hold for that repo only"),
+        )
+        .max(200)
+        .default([]),
+      /**
+       * `decide`: a track's manager decides whether to message someone other
+       * than the owner and Klyro's sessions without asking the owner; looser.
+       * Each use is recorded, and workers and triage still ask. It has no track switch.
+       */
+      messagePeople: z.enum(["ask", "decide"]).default("ask"),
+      /**
+       * `decide`: a track's manager decides whether to change a public contract
+       * in a way that breaks existing users without asking the owner; looser.
+       * Each use is recorded, and workers and triage still ask. It has no track switch.
+       */
+      breakingChanges: z.enum(["ask", "decide"]).default("ask"),
+    })
+    .prefault({}),
   sessions: z
     .strictObject({
       /** Read for compatibility: `runtimes.claude-code.command` (LEGACY_RUNTIME_KEYS). */
@@ -172,7 +221,8 @@ export const configSchema = z.strictObject({
   snapshots: z
     .strictObject({
       /** Where daily snapshots go: an absolute path outside Klyro's own folders. Unset: ~/klyro-snapshots. */
-      dir: z.string().refine((p) => p.startsWith("/"), "must be an absolute path").nullable().default(null),
+      // A pattern, not a refine: zod's JSON schema of a refined nullable string is one the settings page's field list cannot read.
+      dir: z.string().regex(/^\//, "must be an absolute path").nullable().default(null),
       /** How many days of snapshots to keep. */
       keepDays: z.number().int().min(1).max(365).default(14),
     })
@@ -182,7 +232,7 @@ export const configSchema = z.strictObject({
       /** Run the daily friction triage and the weekly scorecard. */
       enabled: z.boolean().default(true),
       /** The Klyro repository the triage sends fixes to, as owner/repo; usually your own fork or clone's origin. */
-      repo: z.string().regex(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/, "must be owner/repo").default("klyro-sh/klyro"),
+      repo: z.string().regex(REPO_NAME, "must be owner/repo").default("klyro-sh/klyro"),
       /**
        * The triage's stop rule: after this many runs in a row that fixed nothing
        * and opened no PR or issue, it stops starting sessions until
@@ -202,7 +252,7 @@ export const configSchema = z.strictObject({
        */
       track: z
         .string()
-        .regex(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+#[1-9][0-9]*$/, "must be owner/repo#number")
+        .regex(REPO_NUMBER, "must be owner/repo#number")
         .nullable()
         .default(null),
     })
@@ -232,10 +282,21 @@ export const configSchema = z.strictObject({
        * every localhost route, the actions and the web terminal, to the same
        * login on an untagged device. Registering or replacing the local passkey,
        * enrollment codes and the local passkey challenges stay on the localhost
-       * page, and an action that needs the local passkey is refused remotely
-       * once one is registered.
+       * page. Once a local passkey is registered, what it guards there is signed
+       * over Tailscale with the device's own passkey, except what stays on the
+       * Mac (configStaysOnMac in src/web/shared-admin.ts, and remote setup).
        */
       full: z.boolean().default(false),
+    })
+    .prefault({}),
+  identity: z
+    .strictObject({
+      /**
+       * Ask for the owner's passkey on the localhost page: every API call but
+       * the sign-in and registration routes, and the web terminal, then needs a
+       * session token (SPEC "Identity"). `signInConfig` in src/context.ts reads it.
+       */
+      signIn: z.boolean().default(false),
     })
     .prefault({}),
   qualityGate: z
@@ -265,7 +326,7 @@ export const configSchema = z.strictObject({
        * the owner chose so: `klyro doctor` names the bypass without a warning.
        * Every other gap in the branch's rules still warns.
        */
-      acceptedBypass: z.array(z.string().regex(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/, "must be owner/repo")).default([]),
+      acceptedBypass: z.array(z.string().regex(REPO_NAME, "must be owner/repo")).default([]),
       /**
        * The owner's own Klyro GitHub App. With its numeric App id set, the clerk
        * also counts that App's newest check run on a PR's head for each quality
@@ -280,7 +341,7 @@ export const configSchema = z.strictObject({
             .int()
             .positive()
             // GitHub Actions' own App: a PR's workflow could post its runs, so it can never be the trusted App.
-            .refine((id) => id !== GITHUB_ACTIONS_APP_ID, "must be your own Klyro GitHub App's id, not GitHub Actions' (15368)")
+            .refine((id) => id !== GITHUB_ACTIONS_APP_ID, GITHUB_ACTIONS_APP_REFUSED)
             .nullable()
             .default(null),
         })
@@ -340,8 +401,14 @@ export const configSchema = z.strictObject({
         .default([
           "node_modules", "dist", "build", "out", ".next", ".nuxt", "target", ".venv", "venv", "__pycache__", "coverage",
           ".turbo", ".cache", ".parcel-cache", ".pytest_cache", ".mypy_cache", ".gradle", ".DS_Store", ".eslintcache",
-          ".zuke", "*.log", "*.tsbuildinfo", "*.pyc",
+          ".zuke", ".dart_tool", "*.log", "*.tsbuildinfo", "*.pyc",
         ]),
+    })
+    .prefault({}),
+  runner: z
+    .strictObject({
+      /** How often the scheduled runner looks for tickets to start. The job ticks every `RUNNER_TICK_MINUTES` (src/web/shared.ts), so a run starts at the first tick after this. */
+      intervalMinutes: z.number().int().min(RUNNER_TICK_MINUTES).max(60).default(15),
     })
     .prefault({}),
   updates: z
@@ -360,6 +427,25 @@ export const configSchema = z.strictObject({
 });
 
 export type KlyroConfig = z.infer<typeof configSchema>;
+
+/** The gates of the `gates` section that are also track switches. */
+export const GATE_NAMES = ["autoMerge", "holdNewDependencies", "requireSignature"] as const;
+export type GateName = (typeof GATE_NAMES)[number];
+
+/** The gates of the `gates` section with no track switch: they hold for every track. */
+export const GLOBAL_GATE_NAMES = ["acceptResults", "sensitiveExcept", "messagePeople", "breakingChanges"] as const;
+export type GlobalGateName = (typeof GLOBAL_GATE_NAMES)[number];
+
+/** The `askFirst` items a manager may decide itself, each with the gate that lets it. Every other item always asks. */
+export const ASK_FIRST_GATES = { "message-people": "messagePeople", "breaking-changes": "breakingChanges" } as const;
+export type DecidableAskFirst = keyof typeof ASK_FIRST_GATES;
+
+const DEFAULT_GATES: Readonly<KlyroConfig["gates"]> = configSchema.shape.gates.parse(undefined);
+
+/** Whether a gate set to `value` lets more go ahead than its default does. */
+export function gateLooser<N extends GateName | GlobalGateName>(name: N, value: KlyroConfig["gates"][N]): boolean {
+  return !isDeepStrictEqual(value, DEFAULT_GATES[name]);
+}
 
 /**
  * The config file as written: only the settings the owner set. Defaults are
@@ -405,6 +491,17 @@ export async function loadConfig(file: string): Promise<LoadedConfig> {
   return { config: parseConfig(raw, file), raw, exists: true };
 }
 
+/** Reads `gates` afresh on each call. A config that cannot be read gives the defaults, so it never loosens a gate; `klyro doctor`'s config check fails with the reason. */
+export function gatesReader(file: string): () => Promise<KlyroConfig["gates"]> {
+  return async () => {
+    try {
+      return (await loadConfig(file)).config.gates;
+    } catch {
+      return { ...DEFAULT_GATES };
+    }
+  };
+}
+
 export function parseConfig(raw: unknown, file = "config"): KlyroConfig {
   // zod drops an own `__proto__` record key without an error, so refuse one anywhere first.
   const protoAt = findProtoKey(raw, "config");
@@ -412,19 +509,32 @@ export function parseConfig(raw: unknown, file = "config"): KlyroConfig {
   const result = configSchema.safeParse(raw);
   if (!result.success) throw new ConfigError(file, `\n${z.prettifyError(result.error)}`);
   const config = result.data;
-  for (const [id, entry] of Object.entries(config.runtimes)) {
-    if (entry.kind === "local-pi") {
-      if (!entry.local || id === DEFAULT_RUNTIME_ID || entry.command !== undefined || entry.permissionMode !== undefined || entry.plugin !== undefined)
-        throw new ConfigError(file, `runtimes.${id} requires a distinct id and only local settings`);
-      if (config.defaultRuntime === id || [config.sessions.worker, config.sessions.manager, config.sessions.triage].some(role => role.runtime === id))
-        throw new ConfigError(file, `runtimes.${id} supports only one-shot calls`);
-      if (config.inbox.blindPickRuntime === id && config.inbox.blindPickModel !== null && config.inbox.blindPickModel !== entry.local.model)
-        throw new ConfigError(file, "inbox.blindPickModel must match the configured local model");
-    } else if (entry.local) throw new ConfigError(file, "local settings require local-pi");
-  }
-  const problem = legacyConflict(config) ?? unknownRuntime(config) ?? catalogProblem({ ...config, runtimeOf: configRuntimeOf(config) });
+  const problem = localPiProblem(config) ?? legacyConflict(config) ?? unknownRuntime(config) ?? catalogProblem({ ...config, runtimeOf: configRuntimeOf(config) });
   if (problem !== undefined) throw new ConfigError(file, problem);
   return config;
+}
+
+/** Why a `local-pi` entry is wrong, or is named where only a session runtime may be, or undefined. */
+function localPiProblem(config: KlyroConfig): string | undefined {
+  const { manager, worker, triage } = config.sessions;
+  for (const [id, entry] of Object.entries(config.runtimes)) {
+    if (entry.kind !== "local-pi") {
+      if (entry.local !== undefined) return `runtimes.${id}.local: only a local-pi runtime takes it`;
+      continue;
+    }
+    if (id === DEFAULT_RUNTIME_ID) return `runtimes.${id}: this id is Claude Code's; give the local-pi runtime another`;
+    if (entry.local === undefined) return `runtimes.${id}.local: a local-pi runtime needs its server and model`;
+    const other = (["command", "permissionMode", "plugin"] as const).find((setting) => entry[setting] !== undefined);
+    if (other !== undefined) return `runtimes.${id}.${other}: a local-pi runtime takes only local`;
+    if (config.defaultRuntime === id) return `defaultRuntime: ${id} answers one-shot prompts only, so it cannot run sessions`;
+    const role = Object.entries({ manager, worker, triage }).find(([, values]) => values.runtime === id)?.[0];
+    if (role !== undefined) return `sessions.${role}.runtime: ${id} answers one-shot prompts only, so it cannot run sessions`;
+    const { blindPickRuntime, blindPickModel } = config.inbox;
+    if (blindPickRuntime === id && blindPickModel !== null && blindPickModel !== entry.local.model) {
+      return `inbox.blindPickModel: it must match ${id}'s model, ${entry.local.model}, or be null`;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -499,7 +609,7 @@ function firstSet<T>(...values: [...(T | undefined)[], T]): T {
 }
 
 /** A configured runtime's kind and its settings, resolved. */
-export type RuntimeEntry = ({ readonly kind: "claude-code" } & ClaudeCodeSettings) | { readonly kind: "local-pi"; readonly local: LocalSettings };
+export type RuntimeEntry = ({ readonly kind: "claude-code" } & ClaudeCodeSettings) | { readonly kind: "local-pi"; readonly local: LocalPiSettings };
 
 /**
  * Every configured runtime by id, its settings resolved: the `runtimes`
@@ -514,7 +624,8 @@ export function runtimeEntries(config: KlyroConfig): Readonly<Record<string, Run
   const none: Partial<KlyroConfig["sessions"]> = {};
   for (const [id, entry] of Object.entries(configured)) {
     if (entry.kind === "local-pi") {
-      entries[id] = { kind: "local-pi", local: entry.local! };
+      // parseConfig refuses an entry without its settings.
+      if (entry.local !== undefined) entries[id] = { kind: "local-pi", local: entry.local };
       continue;
     }
     const legacy = id === DEFAULT_RUNTIME_ID ? config.sessions : none;

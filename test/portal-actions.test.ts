@@ -9,10 +9,13 @@ import { DecisionStore } from "../src/decisions/store.js";
 import { EventBus } from "../src/events/bus.js";
 import { SessionError, SessionService, type SessionView } from "../src/sessions/service.js";
 import { InvalidRequest, Refusal } from "../src/refusal.js";
+import { RoleError } from "../src/role-error.js";
 import { parseBrief, withBrief } from "../src/tickets/brief.js";
 import { SettingsService } from "../src/settings.js";
 import { parseTicketRef } from "../src/refs.js";
 import { TrackRegistry } from "../src/tracks/registry.js";
+import { TrackService } from "../src/tracks/service.js";
+import { StatusConflictError } from "../src/tracker/tracker.js";
 import { awayControl, type AwayControl, type PortalActions, portalActions } from "../src/web/actions.js";
 import { API_ROUTES, matchRoute, type RouteContext } from "../src/web/api.js";
 import { actionResultSchema, awayResultSchema, awaySchema } from "../src/web/schemas-actions.js";
@@ -22,10 +25,12 @@ import { actionCommand } from "../src/web/shared-actions.js";
 import type { AwayView } from "../src/web/shared-actions.js";
 import { WebViews } from "../src/web/views.js";
 import { loadConfig } from "../src/config.js";
+import { buildProgram } from "../src/cli.js";
 import { sampleDecision } from "./decision-fixtures.js";
 import { FakeClock, fakeRunner, tempDir, tempPaths } from "./helpers.js";
 import { FakeGitHub } from "./fake-github.js";
-import { findingStore, klyroFiles } from "../src/context.js";
+import { findingStore, klyroFiles, trackRegistry } from "../src/context.js";
+import { IdentityStore } from "../src/identity/store.js";
 import { findingsFile, type LoggedFinding } from "../src/findings.js";
 import { promotedBody } from "../src/findings-promote.js";
 import { buildOpenApi } from "../src/web/api.js";
@@ -132,6 +137,9 @@ async function local(options: { actions?: boolean; real?: PortalActions } = {}) 
     port: 0,
     views: b.views,
     settings: b.settings,
+    identity: new IdentityStore(b.dir, b.clock),
+    identityCodes: new EnrollmentStore(join(b.dir, "identity", "enroll.json"), b.clock),
+    signInConfig: { signInOn: async () => false, remoteOn: async () => false },
     ...(options.actions !== false ? { actions, away } : {}),
   });
   closing.push(server);
@@ -415,6 +423,141 @@ describe("the real owner actions, on a fake GitHub", () => {
   });
 });
 
+describe("a worker started by hand, on a fake GitHub", () => {
+  /** Track o/r#1 with ticket o/r#2 in `status`; the session service's start is faked, so no worktree or tmux runs. */
+  async function hand(status: string, startError?: unknown) {
+    const gh = new FakeGitHub();
+    gh.addIssue("o/r#1", { title: "Track", subIssues: ["o/r#2"] });
+    gh.addIssue("o/r#2", { title: "Ticket", labels: [`klyro:${status}`] });
+    gh.addIssue("o/r#3", { title: "Loose" });
+    const paths = await tempPaths();
+    const runner = fakeRunner((program) => (program === "tmux" ? { code: 1, stderr: "no server running on /tmp/tmux-501/default" } : undefined));
+    const deps = { env: { GITHUB_TOKEN: "t" }, paths, run: runner.run, clock: new FakeClock(), github: { fetch: gh.fetch, throttle: false } };
+    const actions = portalActions(deps);
+    await actions.addTrack("o/r#1");
+    const start = vi.spyOn(SessionService.prototype, "startWorker").mockImplementation(async (ref) => {
+      if (startError !== undefined) throw startError;
+      return { record: { name: `klyro-worker-${ref.key.replace(/[^a-z0-9]/gi, "-")}` } } as SessionView;
+    });
+    const events = () => new EventBus({ dir: join(paths.stateDir, "events"), clock: deps.clock }).read(parseTicketRef("o/r#1"));
+    return { gh, actions, start, events, deps };
+  }
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it("names the ticket's parent track and moves a ready ticket to working, telling the track it was claimed", async () => {
+    const { gh, actions, start, events } = await hand("ready");
+    const started = await actions.startSession("worker", "o/r#2");
+    expect(started.lines).toEqual(["Moved o/r#2 from ready to working, so the clerk follows its PR.", "Its track is o/r#1."]);
+    expect(start.mock.calls.map(([ref, options]) => [ref.key, options?.track?.key])).toEqual([["o/r#2", "o/r#1"]]);
+    expect(gh.issue("o/r#2").labels).toEqual(["klyro:working"]);
+    expect((await events()).map((e) => [e.type, e.ticket])).toEqual([["claimed", "o/r#2"]]);
+  });
+
+  it("leaves a working ticket's status alone and sends no event, and keeps a named track", async () => {
+    const { gh, actions, start, events } = await hand("working");
+    await actions.startSession("worker", "o/r#2", "o/r#1");
+    expect(start.mock.calls.map(([ref, options]) => [ref.key, options?.track?.key])).toEqual([["o/r#2", "o/r#1"]]);
+    expect(gh.issue("o/r#2").labels).toEqual(["klyro:working"]);
+    expect(await events()).toEqual([]);
+  });
+
+  it("gives a ready ticket back when its worker does not start", async () => {
+    const { gh, actions, events } = await hand("ready", new SessionError("3 workers are running, the most maxWorkingSessions allows (3)"));
+    await expect(actions.startSession("worker", "o/r#2")).rejects.toThrow("the most maxWorkingSessions allows (3); o/r#2 is ready again");
+    expect(gh.issue("o/r#2").labels).toEqual(["klyro:ready"]);
+    expect(await events()).toEqual([]);
+  });
+
+  it("gives a ready ticket back when the start fails with something other than an Error", async () => {
+    const { gh, actions } = await hand("ready", "no Error");
+    await expect(actions.startSession("worker", "o/r#2")).rejects.toBe("no Error");
+    expect(gh.issue("o/r#2").labels).toEqual(["klyro:ready"]);
+  });
+
+  it("starts no worker when a ready ticket cannot be moved to working", async () => {
+    const { gh, actions, start, events } = await hand("ready");
+    vi.spyOn(TrackService.prototype, "setStatus").mockRejectedValue(new StatusConflictError("o/r#2 is working, not ready"));
+    const refused = actions.startSession("worker", "o/r#2");
+    await expect(refused).rejects.toThrow("o/r#2 could not be moved from ready to working (o/r#2 is working, not ready); no worker was started, so try again");
+    await expect(refused).rejects.toBeInstanceOf(Refusal);
+    expect(start).not.toHaveBeenCalled();
+    expect(gh.issue("o/r#2").labels).toEqual(["klyro:ready"]);
+    expect(await events()).toEqual([]);
+  });
+
+  it("starts a worker on an issue with no track, with no track, and says its questions reach no manager", async () => {
+    const { actions, start } = await hand("ready");
+    const started = await actions.startSession("worker", "o/r#3");
+    expect(started.lines).toEqual(["  no track: `klyro worker ask` in this worker reaches no manager; name one with --track <track>"]);
+    expect(start.mock.calls.map(([ref, options]) => [ref.key, options?.track])).toEqual([["o/r#3", undefined]]);
+  });
+
+  it("leaves a ready ticket ready when no track registered here can follow it", async () => {
+    const { gh, actions, start, events } = await hand("ready");
+    gh.addIssue("o/r#8", { title: "Not a track here", subIssues: ["o/r#9"] });
+    gh.addIssue("o/r#9", { title: "Ticket", labels: ["klyro:ready"] });
+    const stays = "  o/r#9 stays ready: the clerk follows only the PRs of tracks registered here";
+    expect((await actions.startSession("worker", "o/r#9")).lines).toEqual([
+      "  its parent o/r#8 is not a track here",
+      "  no track: `klyro worker ask` in this worker reaches no manager; name one with --track <track>",
+      stays,
+    ]);
+    // A named track that is not registered here does not follow it either.
+    expect((await actions.startSession("worker", "o/r#9", "o/r#8")).lines).toEqual(["Its track is o/r#8.", "  its parent o/r#8 is not a track here", stays]);
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(gh.issue("o/r#9").labels).toEqual(["klyro:ready"]);
+    expect(await events()).toEqual([]);
+  });
+
+  it("leaves a ready ticket ready, and tells no track, when the named track is not its parent", async () => {
+    const { gh, actions, events, deps } = await hand("ready");
+    gh.addIssue("o/r#8", { title: "Another track", subIssues: [] });
+    await actions.addTrack("o/r#8");
+    expect((await actions.startSession("worker", "o/r#2", "o/r#8")).lines).toEqual([
+      "Its track is o/r#8.",
+      "  o/r#2 stays ready: its track is o/r#1, not the one named; stop this worker and start it again without --track",
+    ]);
+    expect(gh.issue("o/r#2").labels).toEqual(["klyro:ready"]);
+    expect(await events()).toEqual([]);
+    expect(await new EventBus({ dir: join(deps.paths.stateDir, "events"), clock: deps.clock }).read(parseTicketRef("o/r#8"))).toEqual([]);
+  });
+
+  it("says where the ticket is left in a new error, and leaves the start's own error as it was", async () => {
+    const slots = new SessionError("no slot");
+    const refused = (await hand("ready", slots)).actions.startSession("worker", "o/r#2");
+    await expect(refused).rejects.toMatchObject({ message: "no slot; o/r#2 is ready again" });
+    await expect(refused).rejects.toBeInstanceOf(Refusal);
+    expect(slots.message).toBe("no slot");
+    vi.restoreAllMocks();
+    // A role's bad settings are a reason too, not a server error.
+    await expect((await hand("ready", new RoleError("bad model"))).actions.startSession("worker", "o/r#2")).rejects.toBeInstanceOf(Refusal);
+    vi.restoreAllMocks();
+    // An unexpected failure is no refusal: the page answers it as a failure of its own.
+    const broken = new TypeError("x is not a function");
+    const failed = (await hand("ready", broken)).actions.startSession("worker", "o/r#2");
+    await expect(failed).rejects.toMatchObject({ message: "x is not a function; o/r#2 is ready again", cause: broken });
+    await expect(failed).rejects.not.toBeInstanceOf(Refusal);
+    expect(broken.message).toBe("x is not a function");
+  });
+
+
+  it("lets `klyro worker ask` in a worker started without a track find it from the ticket's parent", async () => {
+    const { deps, events } = await hand("working");
+    const program = buildProgram({
+      ...deps,
+      env: { ...deps.env, KLYRO_SESSION: "klyro-worker-a", KLYRO_ROLE: "worker", KLYRO_REF: "o/r#2" },
+      out: () => {},
+      fail: () => {},
+      interactive: async () => 0,
+      stdin: async () => "",
+    });
+    program.exitOverride();
+    await program.parseAsync(["node", "klyro", "worker", "ask", "Which cache?"]);
+    expect((await events()).map((e) => [e.type, e.ticket])).toEqual([["worker-question", "o/r#2"]]);
+  });
+});
+
 describe("findings on the localhost page, on a fake GitHub", () => {
   const TOKEN = "ghp_findingsPageTestToken0123456789";
 
@@ -514,5 +657,39 @@ describe("findings on the localhost page, on a fake GitHub", () => {
     const doc = buildOpenApi() as { paths: Record<string, Record<string, Record<string, unknown>>> };
     expect(doc.paths["/findings/promote"]?.post?.["x-klyro-remote"]).toBe("local-only");
     expect(doc.paths["/findings/dismiss"]?.post?.["x-klyro-remote"]).toBe("local-only");
+  });
+});
+
+describe("removing a track on the localhost page", () => {
+  async function removal(own: Record<string, string>, config: object = {}) {
+    const gh = new FakeGitHub();
+    gh.addIssue("o/r#1", { labels: ["klyro:track"] });
+    const paths = await tempPaths();
+    await mkdir(paths.configDir, { recursive: true });
+    await writeFile(paths.configFile, JSON.stringify(config));
+    const registry = trackRegistry(paths);
+    await registry.add(parseTicketRef("o/r#1"), new Date(0));
+    for (const [name, value] of Object.entries(own)) await registry.setSwitch(parseTicketRef("o/r#1"), name, value);
+    const actions = portalActions({ env: { GITHUB_TOKEN: "t" }, paths, run: fakeRunner(() => undefined).run, clock: new FakeClock(), github: { fetch: gh.fetch, throttle: false } });
+    const s = await local({ real: actions });
+    const tracks = () => readFile(klyroFiles.tracks(paths.configDir), "utf8");
+    return { gh, tracks, remove: () => s.api("/api/v1/tracks/remove", { issue: "o/r#1" }) };
+  }
+
+  it.each([{ gates: { autoMerge: true } }, {}])("refuses one whose own gate is not looser than its default, with the config %j", async (config) => {
+    const w = await removal({ requireSignature: "true", autoMerge: "false" }, config);
+    const before = await w.tracks();
+    expect(await w.remove()).toEqual({
+      status: 409,
+      body: { error: "o/r#1 has its own autoMerge setting, which removing the track would drop; remove it in a terminal with klyro track remove o/r#1" },
+    });
+    expect(await w.tracks()).toBe(before);
+    expect(w.gh.requests).toEqual([]);
+  });
+
+  it.each<Record<string, string>>([{}, { autoMerge: "true" }, { paused: "true" }])("removes one whose own switches are %j", async (own) => {
+    const w = await removal(own, { gates: { autoMerge: true } });
+    expect((await w.remove()).status).toBe(200);
+    expect(JSON.parse(await w.tracks()).tracks).toEqual([]);
   });
 });

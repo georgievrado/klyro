@@ -69,6 +69,13 @@ export const QUIET_MS = 10 * 60_000;
  * own lines just after the hook ran.
  */
 export const RECORD_TOLERANCE_MS = 15_000;
+/**
+ * A background shell started longer ago than this no longer keeps an idle
+ * session waiting, ended or not: `klyro prove` waits at most 80 minutes and
+ * runs the test command at most twice for an hour, and `klyro worker
+ * wait-review` takes at most two hours.
+ */
+export const BACKGROUND_SHELL_MAX_MS = 4 * 60 * 60_000;
 /** A retry that has not resumed the session this long after it was due is not coming: the session is stalled. */
 export const RETRY_GRACE_MS = 2 * 60_000;
 
@@ -106,6 +113,13 @@ export interface SessionActivity {
   readonly since: number;
   /** The prompt's text or the question, when there is one. */
   readonly detail?: string;
+  /** For `waiting-manager`: when the turn that asked ended, as epoch milliseconds. Unset while it may still run. */
+  readonly turnEndedAt?: number;
+  /**
+   * For `idle` and `waiting-manager`: background shells the session started that have not ended.
+   * The runtime resumes the turn when each ends, so the session is waiting, not idle.
+   */
+  readonly background?: number;
   /** For `retrying` and `stalled`: the run of API errors it is in. */
   readonly failure?: {
     /** Automatic retries scheduled before this failure. */
@@ -117,6 +131,11 @@ export interface SessionActivity {
     /** The API error word, when the record has one. */
     readonly error?: ApiErrorWord;
   };
+}
+
+/** An idle session with background shells still running: its runtime resumes the turn when they end. */
+export function waitsOnBackgroundShells(activity: SessionActivity): boolean {
+  return activity.state === "idle" && (activity.background ?? 0) > 0;
 }
 
 /** Session names are tmux-safe (`[A-Za-z0-9_-]`); anything else is never used as a path. */
@@ -172,7 +191,10 @@ export interface ActivityInput {
  *   record until a typed message (the answer) or a new start replaces it;
  * - a Stop or an API error while a question is open records the worker as waiting
  *   on its manager again, from when it asked, with the time of the Stop;
- * - an idle-prompt notification does not replace a wait or a Stop already recorded;
+ * - a notification that asks for nothing (an idle prompt, or any type Klyro
+ *   does not know) does not replace a wait or a Stop already recorded: Claude
+ *   Code sends some while no turn runs, and a Stop it replaced would read as
+ *   working, then quiet;
  * - only a notification that asks for something replaces an API error, so the
  *   scheduled retry still finds its record;
  * - a start from a compaction keeps whatever was recorded before it (a Stop,
@@ -200,7 +222,7 @@ export async function recordActivity(stateDir: string, session: string, input: A
     input.event === "notification" &&
     (previous.event === "stop-failure"
       ? !asksForSomething(input.notificationType)
-      : notificationNeed(input.notificationType) === "idle" && previous.event !== "start" && previous.event !== "prompt")
+      : !asksForSomething(input.notificationType) && previous.event !== "start" && previous.event !== "prompt")
   ) {
     record = { ...previous, ...path };
   } else if (input.event === "stop-failure" && input.failure !== undefined) {
@@ -325,8 +347,11 @@ export function deriveActivity(input: DeriveInput): SessionActivity {
       }
       case "ask":
         return { state: "waiting-input", since: recordAt, ...detail };
-      case "worker-ask":
-        return { state: "waiting-manager", since: Date.parse(record.askedAt ?? record.at), ...detail };
+      case "worker-ask": {
+        const askedAt = Date.parse(record.askedAt ?? record.at);
+        // The question is recorded in the middle of a turn; the Stop hook then writes the record again with its own time.
+        return { state: "waiting-manager", since: askedAt, ...detail, ...(recordAt > askedAt ? { turnEndedAt: recordAt } : {}) };
+      }
       case "stop":
       case "session-end":
         return { state: "idle", since: recordAt };

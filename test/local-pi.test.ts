@@ -6,7 +6,9 @@ import { runBlindPick } from "../src/decisions/blind.js";
 import { DecisionStore } from "../src/decisions/store.js";
 import { sampleDecision } from "./decision-fixtures.js";
 import { FakeClock, tempDir } from "./helpers.js";
-import { askLocal, checkLocal, readReply, settings } from "../src/runtimes/local-pi/index.js";
+import { askLocal, LOCAL_PI_SETTINGS } from "../src/runtimes/local-pi/index.js";
+import { localReadiness } from "../src/runtimes/local-pi/readiness.js";
+import { readReply } from "../src/runtimes/local-pi/reply.js";
 import type { Runner } from "../src/exec.js";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -110,7 +112,7 @@ it("keeps malformed Pi output out of local-ask errors", async () => {
       out: () => { throw new Error("unexpected output"); }, fail: () => {},
     });
     await expect(program.parseAsync(["node", "klyro", "local-ask", "offline"]))
-      .rejects.toThrow(/^Local Pi unavailable or result invalid\. Check the configured model with klyro doctor\.$/);
+      .rejects.toThrow(/^Local Pi \(offline\): Pi's reply was incomplete or in a form Klyro cannot read \(known to work with Pi 1\.10\.0\)$/);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -156,29 +158,34 @@ it("runs standalone Pi with the discovered model in its private directory", asyn
     expect(models.providers.local).toMatchObject({ baseUrl: config.baseUrl, models: [{ id: config.model }] });
     return ok(output.replaceAll('"rec"', '"local"').replaceAll('"flint"', '"fixture"'));
   };
-  const answer = await askLocal(run, config, input, undefined, async () => Response.json({ data: [{ id: "fixture" }] }));
+  const answer = await askLocal(run, config, input, { request: async () => Response.json({ data: [{ id: "fixture" }] }) });
   expect(answer).toMatchObject({ model: "fixture", reply: "answer", costUsd: 0 });
 });
 
 it("checks the exact loopback model and forbids redirects", async () => {
   const config = compatible;
   const run: Runner = async () => ok("1.10.0");
-  await checkLocal(run, config, async (url, opts) => {
+  const check = (request: typeof fetch) => localReadiness(run, config, request);
+  expect(await check(async (url, opts) => {
     expect(url).toBe(config.baseUrl + "/models");
     expect(opts?.redirect).toBe("error");
     return Response.json({ data: [{ id: "fixture" }] });
-  });
-  await expect(checkLocal(run, config, async () => Response.json({ data: [] }))).rejects.toThrow("does not list");
-  await expect(checkLocal(run, config, async () => Response.json({ data: [{ id: "other" }] }))).rejects.toThrow("does not list");
+  })).toMatchObject({ state: "ready", version: "1.10.0" });
+  for (const data of [[], [{ id: "other" }]]) {
+    expect(await check(async () => Response.json({ data }))).toMatchObject({ state: "not-ready", problem: expect.stringContaining("does not list fixture") });
+  }
   for (const baseUrl of ["https://example.com/v1", "http://127.0.0.1:99999/v1", "http://127.0.0.1:1234/v1?token=x"])
-    expect(settings.safeParse({ ...config, baseUrl }).success).toBe(false);
+    expect(LOCAL_PI_SETTINGS.safeParse({ ...config, baseUrl }).success).toBe(false);
 });
 
+const UNREADABLE = "Pi's reply was incomplete or in a form Klyro cannot read (known to work with Pi 1.10.0)";
+
 it.each([
-  { failure: "nonzero exit despite valid output", code: 7, stdout: output },
-  { failure: "malformed JSON", code: 0, stdout: "private output" },
-  { failure: "incomplete response", code: 0, stdout: output.replace("agent_end", "error") },
-])("removes the directory and reports a safe error for $failure", async ({ code, stdout }) => {
+  { failure: "nonzero exit despite valid output", code: 7, stdout: output, error: "rec exited 7 during the request" },
+  { failure: "a killed run", code: 124, stdout: output, error: "timed out after 2 s" },
+  { failure: "malformed JSON", code: 0, stdout: "private output", error: UNREADABLE },
+  { failure: "incomplete response", code: 0, stdout: output.replace("agent_end", "error"), error: UNREADABLE },
+])("removes the directory and names the step for $failure", async ({ code, stdout, error }) => {
   const rt = resolveRuntime(parseConfig({ runtimes }), "offline");
   let directory = "";
   const run: Runner = async (_, args, options) => {
@@ -186,9 +193,7 @@ it.each([
     directory = options!.cwd!;
     return { code, stdout, stderr: "private diagnostics " + input.prompt };
   };
-  expect(await rt.ask(run, input)).toEqual({
-    ok: false, error: "Local Pi unavailable or result invalid. Check the configured model with klyro doctor.",
-  });
+  expect(await rt.ask(run, input)).toEqual({ ok: false, error: `Local Pi (offline): ${error}` });
   expect(directory).toBeTruthy();
   await expect(stat(directory)).rejects.toMatchObject({ code: "ENOENT" });
 });
@@ -204,15 +209,71 @@ it("charges readiness against the Pi timeout and skips launch when time runs out
     now += elapsed;
     return ok(status);
   };
-  await askLocal(run, local, input, clock);
+  await askLocal(run, local, input, { clock });
   expect(budgets).toEqual([2000, 1250]);
   await expect(askLocal(async (_, args) => {
     if (args[0] === "status") return ok(status);
     now += input.timeoutMs + 1;
     return ok(output);
-  }, local, input, clock)).rejects.toThrow("Local Pi timed out");
+  }, local, input, { clock })).rejects.toThrow("timed out after 2 s");
   budgets.length = 0;
   elapsed = input.timeoutMs;
-  await expect(askLocal(run, local, input, clock)).rejects.toThrow("Local Pi timed out");
+  await expect(askLocal(run, local, input, { clock })).rejects.toThrow("timed out after 2 s");
   expect(budgets).toEqual([2000]);
+});
+
+const DESK = { desk: { kind: "local-pi", local: compatible } };
+const listed = async () => Response.json({ data: [{ id: "fixture" }] });
+
+it.each<{ step: string; run: Runner; request?: typeof fetch; error: string }>([
+  { step: "Pi missing", run: async () => ({ code: 127, stdout: "", stderr: "" }), error: "pi not found or not working; install Pi: https://pi.dev" },
+  { step: "server unreachable", run: async () => ok("1.10.0"), request: async () => { throw new TypeError("private cause"); }, error: "no model server answers at http://127.0.0.1:11434/v1; start it" },
+  { step: "server error", run: async () => ok("1.10.0"), request: async () => new Response("private body", { status: 500 }), error: "the model server at http://127.0.0.1:11434/v1 answered HTTP 500 for its model list" },
+  { step: "unreadable model list", run: async () => ok("1.10.0"), request: async () => new Response("private body"), error: "the model server at http://127.0.0.1:11434/v1 gave a model list Klyro cannot read" },
+  { step: "model not listed", run: async () => ok("1.10.0"), request: async () => Response.json({ data: [{ id: "other" }] }), error: "the model server at http://127.0.0.1:11434/v1 does not list fixture" },
+  { step: "a reply from an unknown Pi version", run: async (_, args) => ok(args[0] === "--version" ? "pi 9.9.9" : "private reply"), error: "Pi's reply was incomplete or in a form Klyro cannot read (Pi 9.9.9, known to work with Pi 1.10.0)" },
+])("names the failing step without private text: $step", async ({ run, request, error }) => {
+  const runtime = resolveRuntime(parseConfig({ runtimes: DESK }), "desk", { request: request ?? listed });
+  expect(await runtime.ask(run, input)).toEqual({ ok: false, error: `Local Pi (desk): ${error}` });
+});
+
+it("takes its deadline from the clock the caller passes", async () => {
+  const clock = new FakeClock();
+  const runtime = resolveRuntime(parseConfig({ runtimes }), "offline", { clock });
+  const run: Runner = async (_, args) => {
+    if (args[0] !== "status") throw new Error("Pi must not start");
+    await clock.sleep(input.timeoutMs);
+    return ok(status);
+  };
+  expect(await runtime.ask(run, input)).toEqual({ ok: false, error: "Local Pi (offline): timed out after 2 s" });
+});
+
+it("refuses an empty prompt, another model and a prompt over the context before inference", async () => {
+  const run: Runner = async (_, args) => (args[0] === "status" ? ok(status.replace("262144", "4")) : expect.fail("Pi must not start"));
+  const refused = async (over: Partial<typeof input> | { model: string }) => askLocal(run, local, { ...input, ...over }).then(() => "accepted", (error: Error) => error.message);
+  expect(await refused({ prompt: " \n" })).toBe("the prompt is empty");
+  expect(await refused({ model: "other" })).toBe("it runs only its configured model, flint");
+  expect(await refused({})).toBe("the prompt is over 8 bytes, the most this model takes");
+});
+
+it.each([
+  [{ runtimes: { "claude-code": { kind: "local-pi", local } } }, "runtimes.claude-code: this id is Claude Code's"],
+  [{ runtimes: { offline: { kind: "local-pi" } } }, "runtimes.offline.local: a local-pi runtime needs its server and model"],
+  [{ runtimes: { offline: { kind: "local-pi", local, plugin: false } } }, "runtimes.offline.plugin: a local-pi runtime takes only local"],
+  [{ runtimes: { second: { kind: "claude-code", local } } }, "runtimes.second.local: only a local-pi runtime takes it"],
+])("refuses a wrong entry, naming the key: %j", (config, message) => {
+  expect(() => parseConfig(config)).toThrow(message);
+});
+
+it("refuses local-ask on a runtime that is not local-pi, before it reads the prompt", async () => {
+  const dir = await tempDir();
+  const paths = resolvePaths({ KLYRO_CONFIG_DIR: dir }, dir);
+  await writeFile(paths.configFile, JSON.stringify({ runtimes }));
+  const program = buildProgram({
+    paths, env: input.env, stdin: async () => expect.fail("read the prompt"), interactive: async () => 0,
+    run: async () => expect.fail("ran a program"), out: () => {}, fail: () => {},
+  });
+  for (const id of ["claude-code", "gone"]) {
+    await expect(program.parseAsync(["node", "klyro", "local-ask", id])).rejects.toThrow(`"${id}" is not a local-pi runtime; configured: offline`);
+  }
 });

@@ -1,9 +1,10 @@
 import { join } from "node:path";
 import type { Command } from "commander";
 import { systemClock } from "../clock.js";
+import { withLock } from "../lock.js";
 import { repoAccess } from "../codehost/access.js";
-import { type ContextDeps, createRestore, createSessionService, createTrackService, eventBus, signInCodeHosts, trackRegistry } from "../context.js";
-import { WAIT_TIMEOUT_MAX_MS, WAIT_TIMEOUT_MS, waitBudget, waitForReview, waitOutcomeText, workerOpenPull } from "../sessions/wait-review.js";
+import { clerkStateStore, type ContextDeps, createRestore, createSessionService, createTrackService, eventBus, signInCodeHosts, trackRegistry } from "../context.js";
+import { addTold, readTold, WAIT_TIMEOUT_MAX_MS, WAIT_TIMEOUT_MS, waitBudget, waitForReview, waitingSession, waitOutcomeText, workerOpenPull } from "../sessions/wait-review.js";
 import { loadConfig } from "../config.js";
 import { reportResult } from "../sessions/report.js";
 import { restoreJson, restoreLines } from "../sessions/restore.js";
@@ -11,11 +12,13 @@ import { activityJson, readActivity, recordActivity } from "../sessions/activity
 import { InvalidRequest, Refusal } from "../refusal.js";
 import { carryOnPrompt } from "../sessions/failures.js";
 import { type Role, SessionRegistry } from "../sessions/registry.js";
-import { SessionError, type SessionView } from "../sessions/service.js";
+import { SessionError, SessionService, type SessionView } from "../sessions/service.js";
 import { activityText } from "../web/shared.js";
 import { guardRepo, openWorktree, ownerGitEnv, SAFE_GIT_CONFIG, SAFE_GIT_NETWORK, trustWorktree } from "../sessions/safe-git.js";
-import { COMPACT_DONE_LINE, compactWaitPending, readWait, recordWait, sendOnce, WAIT_KINDS, waitLock, type Wait, type WaitKind } from "../sessions/wait.js";
+import { COMPACT_DONE_LINE, compactWaitPending, readWait, recordWait, sendOnce, WAIT_KINDS, waitedTicket, waitLock, type Wait, type WaitKind } from "../sessions/wait.js";
 import type { CommandIo } from "./tracks.js";
+import { isOver, isUnderWay } from "../pipeline/ticket-wait.js";
+import { handStartLines, parentTrack, startWorkerByHand } from "../pipeline/actions.js";
 import { formatTicketRef, parseTicketRef, sameTicket, ticketIdentity, type TicketRef } from "../refs.js";
 
 export interface SessionCommandIo extends CommandIo {
@@ -34,16 +37,22 @@ export function registerSessionCommands(program: Command, deps: ContextDeps, io:
     .command("start <role> <issue>")
     .description("Start a worker for a ticket (in its own git worktree) or a manager for a track")
     .option("--prompt <text>", "the first message, in place of the default")
-    .option("--track <issue>", "for a worker: the track its ticket belongs to, so `klyro worker ask` reaches its manager")
+    .option("--track <issue>", "for a worker: the track its ticket belongs to, so `klyro worker ask` reaches its manager (default: the registered track that is the ticket's parent)")
     .action(async (role: string, issue: string, options: { prompt?: string; track?: string }) => {
       if (role !== "manager" && role !== "worker") throw new Error(`role must be manager or worker, not "${role}"; \`klyro triage\` starts the triage session`);
       const ref = parseTicketRef(issue);
-      const svc = await service();
       const start = {
         ...(options.prompt !== undefined ? { prompt: options.prompt } : {}),
         ...(options.track !== undefined ? { track: parseTicketRef(options.track) } : {}),
       };
-      const started = (role as Role) === "worker" ? await svc.startWorker(ref, start) : await svc.startManager(ref, start);
+      let started: SessionView;
+      if ((role as Role) === "worker") {
+        const hand = await startWorkerByHand(deps, ref, start);
+        started = hand.view;
+        for (const line of handStartLines(ref, hand)) print(line);
+      } else {
+        started = await (await service()).startManager(ref, start);
+      }
       print(`Started ${started.record.name} in ${started.record.cwd}.`);
       print(`Watch it with \`klyro session attach ${started.record.name}\`; detach with Ctrl-b d.`);
       print("The first session in a repo stops at Claude Code's folder-trust prompt until you answer it there; `klyro session list` shows needs-trust.");
@@ -270,18 +279,23 @@ export function registerWorkerCommands(program: Command, deps: ContextDeps, io: 
     .command("wait-review")
     .description("Wait, in code, for the review of this worker's PR head and its checks; run it as a background shell after a push or a review request")
     .option("--timeout <minutes>", `give up after this many minutes (1 to ${WAIT_TIMEOUT_MAX_MS / 60_000})`, String(WAIT_TIMEOUT_MS / 60_000))
-    .action(async (options: { timeout: string }) => {
+    .option("--after-request", "the wait follows a review request with nothing to push: a change request older than your newest comment on the PR does not end it")
+    .action(async (options: { timeout: string; afterRequest?: boolean }) => {
       const minutes = Number(options.timeout);
       if (!Number.isInteger(minutes) || minutes < 1 || minutes * 60_000 > WAIT_TIMEOUT_MAX_MS) {
         throw new InvalidRequest(`--timeout takes whole minutes from 1 to ${WAIT_TIMEOUT_MAX_MS / 60_000}`);
       }
+      const session = waitingSession(deps.env);
       // GitHub-only until a repo can name its code host (klyro-sh/klyro#161): the ticket is read from the session record inside workerOpenPull.
       const host = (await signInCodeHosts(deps)).github;
       const pr = await workerOpenPull({ env: deps.env, stateDir: deps.paths.stateDir, cacheDir: deps.paths.cacheDir, ...(deps.clock !== undefined ? { clock: deps.clock } : {}) }, host);
       const clock = deps.clock ?? systemClock;
       const { config } = await loadConfig(deps.paths.configFile);
       const budget = waitBudget(deps.paths.stateDir, clock, config.github.budgetGuardPercent, (line) => process.stderr.write(line));
-      const outcome = await waitForReview({ read: () => host.readReview(pr), clock, timeoutMs: minutes * 60_000, budget });
+      const told = await readTold(deps.paths.stateDir, session).catch(() => new Set<string>());
+      const outcome = await waitForReview({ read: () => host.readReview(pr), clock, timeoutMs: minutes * 60_000, budget, told, afterRequest: options.afterRequest === true });
+      // Best effort: a review not marked as told wakes the next wait on the same head once more, nothing worse.
+      if (outcome.kind === "reviewed") await addTold(deps.paths.stateDir, session, outcome.fresh, clock).catch(() => undefined);
       const text = waitOutcomeText(pr, outcome);
       // A timeout exits non-zero, so the worker can tell it from a review that landed.
       if (outcome.kind === "timeout") throw new Refusal(text);
@@ -289,11 +303,11 @@ export function registerWorkerCommands(program: Command, deps: ContextDeps, io: 
     });
 
   worker
-    .command("waiting <on>")
-    .description("Record what you wait on before ending your turn: ci, review or compact; Klyro tells you when to carry on (push first)")
-    .action(async (on: string) => {
-      const recorded = await recordWorkerWait(deps, on);
-      print(`Recorded: you wait on ${recorded.on}. End your turn now; Klyro tells you when to carry on.`);
+    .command("waiting <on> [ticket]")
+    .description("Record what you wait on before ending your turn: ci, review, compact, or ticket <owner/repo#n> for another ticket to be done; Klyro tells you when to carry on (push first)")
+    .action(async (on: string, ticket: string | undefined) => {
+      const recorded = await recordWorkerWait(deps, on, ticket);
+      print(`Recorded: you wait on ${recorded.ticket ?? recorded.on}. End your turn now; Klyro tells you when to carry on.`);
     });
 
   worker
@@ -334,22 +348,58 @@ async function checkCompactCaller(deps: Pick<ContextDeps, "env" | "paths">, svc:
 /**
  * `klyro worker waiting <on>`: records the wait for the worker session the
  * environment names, which must have a worker record. For ci and review it
- * keeps the worktree's HEAD, read through Klyro's checked git.
+ * keeps the worktree's HEAD, read through Klyro's checked git; for ticket, the
+ * other ticket, which the clerk must follow.
  */
-async function recordWorkerWait(deps: ContextDeps, on: string): Promise<Wait> {
+async function recordWorkerWait(deps: ContextDeps, on: string, ticket?: string): Promise<Wait> {
   const refused = "`klyro worker waiting` runs only inside a Klyro worker session";
   const session = deps.env.KLYRO_SESSION;
   if (deps.env.KLYRO_ROLE !== "worker" || session === undefined || session === "") throw new Refusal(refused);
   const record = await new SessionRegistry(join(deps.paths.stateDir, "sessions.json")).get(session);
   if (record?.role !== "worker") throw new Refusal(refused);
-  if (!(WAIT_KINDS as readonly string[]).includes(on)) throw new InvalidRequest(`<on> is ci, review or compact, not "${on.slice(0, 40)}"`);
+  if (!(WAIT_KINDS as readonly string[]).includes(on)) throw new InvalidRequest(`<on> is ci, review, compact or ticket, not "${on.slice(0, 40)}"`);
   const kind = on as WaitKind;
   const clock = deps.clock ?? systemClock;
   const now = clock.now();
+  if (kind === "ticket") {
+    // One lock for every worker's ticket wait, over the check and the write, so two workers cannot each miss the other's.
+    return withLock(join(deps.paths.stateDir, "ticket-waits.lock"), waitLock(clock), async () => {
+      const other = await checkWaitedTicket(deps, record.ref, ticket);
+      return recordWait(deps.paths.stateDir, session, { on: kind, at: now, ticket: other }, waitLock(clock));
+    });
+  }
+  if (ticket !== undefined) throw new InvalidRequest(`only \`klyro worker waiting ticket\` takes a ticket, not \`${kind}\``);
   if (kind === "compact") return recordWait(deps.paths.stateDir, session, { on: kind, at: now }, waitLock(clock));
   const head = record.worktree !== undefined ? await worktreeHead(deps, record.worktree) : undefined;
   if (head === undefined) throw new Refusal("could not read your worktree's HEAD; nothing was recorded");
   return recordWait(deps.paths.stateDir, session, { on: kind, at: now, head }, waitLock(clock));
+}
+
+/** How many ticket waits in a row are followed to find one that leads back to the worker that asks. */
+const WAIT_CHAIN_MAX = 50;
+
+/**
+ * The ticket a worker may sleep on, as text. It must be another ticket that
+ * the clerk follows, that is under way and not over, or nothing would ever wake the
+ * worker; and its worker must not wait on this one, itself or through others.
+ */
+async function checkWaitedTicket(deps: Pick<ContextDeps, "paths">, own: string, text: string | undefined): Promise<string> {
+  if (text === undefined) throw new InvalidRequest("name the ticket you wait for: `klyro worker waiting ticket <owner/repo#n>`");
+  const other = parseTicketRef(text);
+  const name = formatTicketRef(other);
+  if (sameTicket(other, parseTicketRef(own))) throw new Refusal(`${name} is your own ticket; nothing was recorded`);
+  const { tickets } = await clerkStateStore(deps).read();
+  const info = tickets[name.toLowerCase()];
+  if (info === undefined) throw new Refusal(`${name} is not a ticket of any track here, so Klyro could not wake you; ask your manager with \`klyro worker ask\``);
+  if (isOver(info)) throw new Refusal(`${name} is already done or closed; carry on with your ticket's next step`);
+  if (!isUnderWay(info)) throw new Refusal(`${name} is ${info.status}: no one works on it yet, so it may wait on yours; ask your manager with \`klyro worker ask\``);
+  let next: string | undefined = name;
+  for (let i = 0; next !== undefined && i < WAIT_CHAIN_MAX; i++) {
+    const ref: TicketRef = parseTicketRef(next);
+    if (sameTicket(ref, parseTicketRef(own))) throw new Refusal(`${name}'s worker waits on your ticket, itself or through others; ask your manager with \`klyro worker ask\` which goes first`);
+    next = waitedTicket(await readWait(deps.paths.stateDir, SessionService.nameFor("worker", ref)));
+  }
+  return name;
 }
 
 /** The commit a worker's worktree is on, read with Klyro's checked git; undefined when it cannot be read. */
@@ -436,18 +486,22 @@ export async function workerPush(deps: WorkerGitDeps, options: { forceWithLease?
  * `klyro worker fetch`: origin's branches into `origin/*` over HTTPS with
  * gh's credentials, which a sandboxed `git fetch` cannot read for a private
  * repo. No hooks, no submodules, no tags. Rebase afterwards as its own
- * sandboxed command.
+ * sandboxed command. A clone that a `git fetch --depth` in some worktree
+ * made shallow gets its full history back (`--unshallow`): without it
+ * `git merge-base` and `klyro prove` find no merge base.
  */
 export async function workerFetch(deps: WorkerGitDeps): Promise<string> {
   const { raw, url } = await workerGit(deps);
-  const result = await raw(["fetch", "--no-tags", "--no-recurse-submodules", "--prune", url, "+refs/heads/*:refs/remotes/origin/*"], 10 * 60_000);
+  const shallow = (await raw(["rev-parse", "--is-shallow-repository"])).stdout.trim() === "true";
+  const result = await raw(["fetch", "--no-tags", "--no-recurse-submodules", "--prune", ...(shallow ? ["--unshallow"] : []), url, "+refs/heads/*:refs/remotes/origin/*"], 10 * 60_000);
   if (result.code !== 0) throw new Error(`the fetch from ${url} failed: ${result.stderr.trim() || result.stdout.trim()}`);
-  return `Fetched ${url} into origin/*.`;
+  return shallow ? `Fetched ${url} into origin/*, with the full history: the clone was shallow.` : `Fetched ${url} into origin/*.`;
 }
 
 /**
  * The track a worker's ticket belongs to: from the environment or the session
- * record the runner wrote, else the track whose events name the ticket.
+ * record the runner wrote, else the track whose events name the ticket, else
+ * the registered track that is the ticket's parent issue.
  */
 async function workerTrack(deps: ContextDeps, session: string, ticket: string): Promise<TicketRef> {
   const record = await new SessionRegistry(join(deps.paths.stateDir, "sessions.json")).get(session).catch(() => undefined);
@@ -459,5 +513,13 @@ async function workerTrack(deps: ContextDeps, session: string, ticket: string): 
     const events = await bus.read(entry.ref).catch(() => []);
     if (events.some((e) => e.ticket?.toLowerCase() === wanted)) return entry.ref;
   }
-  throw new Error(`no track here names ${ticket}; ask the owner to start this worker through the runner`);
+  // A worker started by hand on a ticket whose track has no event about it yet: its parent issue on GitHub.
+  let why = "";
+  try {
+    const parent = await parentTrack(deps, parseTicketRef(ticket));
+    if (parent !== undefined) return parent;
+  } catch (error) {
+    why = ` (its parent issue could not be read: ${(error as Error).message})`;
+  }
+  throw new Error(`no track here names ${ticket}${why}; ask the owner to start this worker through the runner`);
 }

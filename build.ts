@@ -10,6 +10,7 @@ import { NpmTasks } from "@zuke/npm";
 import { TscTasks } from "@zuke/tsc";
 import { ViteTasks } from "@zuke/vite";
 import { VitestTasks } from "@zuke/vitest";
+import { z } from "zod";
 
 /**
  * The branch a pull request merges into (GITHUB_BASE_REF on a pull_request
@@ -40,6 +41,202 @@ export async function auditDependencies(githubActions: string | undefined): Prom
   } else {
     console.log("audit: registry signatures (npm audit signatures) are checked on CI only.");
   }
+}
+
+/** The account the AI review decides as, as GraphQL names it (REST adds a `[bot]` suffix). */
+const REVIEW_APP = "klyro-worker-bee";
+
+/** A comment that starts with one of these asks the reviewer for something: ai-review.yml's `if` matches the same two, in any case. */
+const REVIEW_COMMANDS = [`@${REVIEW_APP} review`, `@${REVIEW_APP} accept`];
+
+const CommitSha = z.string().regex(/^[0-9a-f]{40}$/);
+
+/** The part of GitHub's event payload that says what started the run. */
+const EventAction = z.object({ action: z.string() });
+
+/** The part of a `ready_for_review` payload that names the pull request and its head. */
+const ReadyEvent = z.object({ pull_request: z.object({ number: z.number().int().positive(), head: z.object({ sha: CommitSha }) }) });
+
+const RepositoryName = z.string().regex(/^[\w.-]+\/[\w.-]+$/);
+
+const GitHubTime = z.iso.datetime().transform((time) => Date.parse(time));
+
+/**
+ * What the skip decision asks GitHub. The base changes are read as `nodes`,
+ * because the timeline's `totalCount` counts every event, whatever the filter.
+ */
+const REVIEW_STATE_QUERY = `query ($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      headRefOid
+      reviews(last: 100) { nodes { state submittedAt body author { __typename login } commit { oid } } }
+      comments(last: 100) { pageInfo { hasPreviousPage } nodes { createdAt body } }
+      timelineItems(first: 1, itemTypes: [BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT, BASE_REF_FORCE_PUSHED_EVENT]) {
+        nodes { __typename }
+      }
+    }
+  }
+}`;
+
+const ReviewState = z.object({
+  // GitHub answers a partial failure with `errors` beside `data`: that is a failed read.
+  errors: z.undefined().optional(),
+  data: z.object({
+    repository: z.object({
+      pullRequest: z.object({
+        headRefOid: CommitSha,
+        reviews: z.object({
+          nodes: z.array(
+            z.object({
+              state: z.string(),
+              submittedAt: GitHubTime.nullable(),
+              body: z.string(),
+              author: z.object({ __typename: z.string(), login: z.string() }).nullable(),
+              commit: z.object({ oid: CommitSha }).nullable(),
+            }),
+          ),
+        }),
+        comments: z.object({
+          pageInfo: z.object({ hasPreviousPage: z.boolean() }),
+          nodes: z.array(z.object({ createdAt: GitHubTime, body: z.string() })),
+        }),
+        timelineItems: z.object({ nodes: z.array(z.object({ __typename: z.string() })) }),
+      }),
+    }),
+  }),
+});
+
+type ReviewedPull = z.infer<typeof ReviewState>["data"]["repository"]["pullRequest"];
+
+/** Whether the App's newest decision approves exactly `head`, on a base that never changed, with no request to the App since. */
+function approvalStands(pull: ReviewedPull, head: string): boolean {
+  if (pull.headRefOid !== head || pull.timelineItems.nodes.length > 0) return false;
+  const decisions = pull.reviews.nodes.filter(
+    (review) =>
+      review.author?.__typename === "Bot" &&
+      review.author.login === REVIEW_APP &&
+      ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state),
+  );
+  // On a tie the later entry wins: GitHub lists reviews oldest first.
+  const newest = decisions.reduce<(typeof decisions)[number] | undefined>(
+    (best, review) => (best === undefined || (review.submittedAt ?? Infinity) >= (best.submittedAt ?? Infinity) ? review : best),
+    undefined,
+  );
+  if (newest?.state !== "APPROVED" || newest.submittedAt === null || newest.commit?.oid !== head) return false;
+  // After a clean merge of the base branch GitHub moves an older approval to
+  // the new head; only the body still names the commit that was reviewed.
+  // The texts are those of @zuke/ai 2.19.1 (src/approval.js, src/hosts/github_pull_reviews.js):
+  // when a release rewords them, nothing matches and every run reviews until this follows.
+  // test/review-skip.test.ts reads them from the installed package, so such an update fails the tests.
+  if (!newest.body.startsWith("<!-- zuke-ai-decision:APPROVE -->") || !newest.body.includes(`passed on \`${head}\``)) return false;
+  const approvedAt = newest.submittedAt;
+  // GitHub's times are whole seconds, so a comment in the approval's own second counts as newer.
+  const { pageInfo, nodes: comments } = pull.comments;
+  if (pageInfo.hasPreviousPage && !comments.some((comment) => comment.createdAt < approvedAt)) return false;
+  return !comments.some(
+    (comment) => comment.createdAt >= approvedAt && REVIEW_COMMANDS.some((command) => comment.body.toLowerCase().startsWith(command)),
+  );
+}
+
+/**
+ * Whether the `review` target runs its reviewers: false only for the run that
+ * marking a pull request ready starts, when the App already approved exactly
+ * its head and nothing since asks for another look. An approval counts towards
+ * a merge, so every doubt and every fact that cannot be read means a review.
+ * It never throws, and prints only fixed text and the head's short SHA: the
+ * token, a review, a comment and an error's message can all hold something a
+ * log must not. `env` reads the run's environment and `request` makes the one
+ * call to GitHub. Exported for test/review-skip.test.ts.
+ */
+export async function needsReview(env: (name: string) => string | undefined, request: typeof fetch): Promise<boolean> {
+  if (env("GITHUB_EVENT_NAME") !== "pull_request_target") return true;
+  let ready: z.infer<typeof ReadyEvent>["pull_request"];
+  try {
+    const payload: unknown = JSON.parse(await readFile(env("GITHUB_EVENT_PATH") ?? "", "utf8"));
+    if (EventAction.parse(payload).action !== "ready_for_review") return true;
+    ready = ReadyEvent.parse(payload).pull_request;
+  } catch {
+    console.log("review: cannot read the event payload (GITHUB_EVENT_PATH), so the review runs.");
+    return true;
+  }
+  if (env("ZUKE_REVIEW_PR") !== String(ready.number)) {
+    console.log("review: the event payload names another pull request than ZUKE_REVIEW_PR, so the review runs.");
+    return true;
+  }
+  const token = env("GITHUB_TOKEN") ?? "";
+  if (token === "") {
+    console.log("review: GITHUB_TOKEN is not set, so the pull request's reviews cannot be read and the review runs.");
+    return true;
+  }
+  const head = ready.head.sha;
+  try {
+    const [owner, name] = RepositoryName.parse(env("GITHUB_REPOSITORY")).split("/");
+    const response = await request("https://api.github.com/graphql", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "klyro-build" },
+      body: JSON.stringify({ query: REVIEW_STATE_QUERY, variables: { owner, name, number: ready.number } }),
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (response.status !== 200) throw new Error("unexpected status");
+    if (!approvalStands(ReviewState.parse(await response.json()).data.repository.pullRequest, head)) {
+      console.log(`review: ${REVIEW_APP} has no approval of ${head.slice(0, 7)} that still stands, so the review runs.`);
+      return true;
+    }
+  } catch {
+    console.log("review: cannot read the pull request's reviews and comments from GitHub, so the review runs.");
+    return true;
+  }
+  console.log(`review: ${REVIEW_APP} already approved ${head.slice(0, 7)}, so this run skips the review.`);
+  return false;
+}
+
+/** Dependabot's login. GitHub allows no brackets in a person's login, so only the app has it. */
+const DEPENDABOT = "dependabot[bot]";
+
+/** The part of GitHub's pull_request event payload the changelog target reads. */
+const PullRequestEvent = z.object({
+  pull_request: z.object({ user: z.object({ login: z.string() }).nullish() }).optional(),
+});
+
+/**
+ * Who opened the pull request, from the event payload GitHub writes for the
+ * run (the file at GITHUB_EVENT_PATH). Undefined when there is no payload or
+ * it names no pull request author; throws when the payload cannot be read.
+ */
+async function pullRequestAuthor(eventPath: string | undefined): Promise<string | undefined> {
+  if (eventPath === undefined || eventPath === "") return undefined;
+  try {
+    return PullRequestEvent.parse(JSON.parse(await readFile(eventPath, "utf8"))).pull_request?.user?.login;
+  } catch (error) {
+    throw new Error(
+      `cannot read the pull request's author from GitHub's event payload at ${eventPath} (GITHUB_EVENT_PATH): ${(error as Error).message}. Re-run the job, or add a changelog entry, which needs no author.`,
+      { cause: error },
+    );
+  }
+}
+
+/**
+ * The changelog target's body: on a pull request, fails unless it adds an
+ * entry under changes/ or Dependabot opened it, since Dependabot cannot write
+ * one. The author comes from GitHub's event payload, never from the branch
+ * name or a commit, which a contributor chooses. `baseRef` and `eventPath` are
+ * the GITHUB_BASE_REF and GITHUB_EVENT_PATH values the target reads. Exported
+ * for test/changelog-target.test.ts.
+ */
+export async function checkChangelogEntry(baseRef: string | undefined, eventPath: string | undefined): Promise<void> {
+  if ((baseRef ?? "") === "") return;
+  // CI checks out the PR's merge commit, whose first parent is the base branch.
+  const added = await GitTasks.diffNames((s) => s.commits("HEAD^1", "HEAD").diffFilter("A").paths("changes/"));
+  // The same rule as isEntryFile in src/changelog.ts: a Markdown file directly in changes/, not its README.
+  if (added.some((file) => /^changes\/[^/]+\.md$/.test(file) && file !== "changes/README.md")) return;
+  if ((await pullRequestAuthor(eventPath)) === DEPENDABOT) {
+    console.log("changelog: Dependabot opened this pull request, so it needs no entry.");
+    return;
+  }
+  throw new Error(
+    "this pull request adds no changelog entry: add changes/<branch-name>.md with a `---`/`type: feature | fix | change`/`---` header and a sentence or two for the owner",
+  );
 }
 
 /**
@@ -113,6 +310,12 @@ async function curlBytes(url: string): Promise<Uint8Array> {
   return out.stdout;
 }
 
+/** Whether this checkout's clone is shallow; false when git cannot say. */
+async function isShallowClone(): Promise<boolean> {
+  const out = await ProcessTasks.run("git", (s) => s.args("rev-parse", "--is-shallow-repository").stdout("piped"));
+  return out.code === 0 && new TextDecoder().decode(out.stdout).trim() === "true";
+}
+
 async function exists(path: string): Promise<boolean> {
   try {
     await access(path);
@@ -182,6 +385,84 @@ export async function lintWorkflows(deps: Partial<LintWorkflowsDeps> = {}): Prom
   if (code !== 0) throw new Error(`zizmor found problems (exit ${code})`);
 }
 
+/** How the title of every issue `reportMainFailure` files starts; an open one is commented on, not filed twice. */
+export const MAIN_FAILURE_TITLE = "CI failed on main";
+
+/** The login gh reports for an issue the workflow's own token opened. */
+const ACTIONS_AUTHOR = "app/github-actions";
+
+/** The track a failed main's issue goes to, so its manager briefs it and a worker fixes it: klyro-sh/klyro#14. */
+const MAIN_FAILURE_TRACK = 14;
+
+/** The macOS job's name, a required check on main; src/pipeline/macos-rerun.ts matches the same name. */
+const MACOS_CHECK = "Full check (macos-latest)";
+
+/** The fields of GitHub's "list jobs for a workflow run attempt" the report reads. */
+const runJobsSchema = z.object({
+  jobs: z.array(z.object({ name: z.string(), conclusion: z.string().nullable(), runner_name: z.string().nullable(), html_url: z.string() })),
+});
+
+/** What the issue says about a job, by its conclusion. */
+const FAILURE_WORDS: Record<string, string> = { failure: "failed", timed_out: "timed out" };
+
+/**
+ * The `reportMainFailure` target's body: reads the jobs of the CI run it is
+ * part of and files one issue for those that failed, or comments on the one
+ * still open. A job cancelled after it got a runner most likely timed out, so it
+ * counts as failed. One cancelled without a runner tested nothing and does not count:
+ * GitHub is short of macOS runners, and no change to Klyro fixes that.
+ * Exported so test/main-failure.test.ts can run it.
+ */
+export async function reportMainFailure(env: (name: string) => string | undefined = (name) => EnvTasks.get(name)): Promise<void> {
+  const need = (name: string): string => {
+    const value = env(name);
+    if (value === undefined || value === "") throw new Error(`reportMainFailure runs in CI only: ${name} is not set`);
+    return value;
+  };
+  const repo = need("GITHUB_REPOSITORY");
+  const sha = need("GITHUB_SHA");
+  const runId = need("GITHUB_RUN_ID");
+  const attempt = need("GITHUB_RUN_ATTEMPT");
+  const listed = await GhTasks.api(`repos/${repo}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100`);
+  const failed = runJobsSchema
+    .parse(JSON.parse(listed.stdout))
+    .jobs.filter((job) => job.conclusion === "failure" || job.conclusion === "timed_out" || (job.conclusion === "cancelled" && (job.runner_name ?? "") !== ""));
+  if (failed.length === 0) {
+    console.log("No job failed: nothing to report. A job cancelled for want of a runner does not count.");
+    return;
+  }
+  const facts = [
+    `CI failed on \`main\` at ${sha}.`,
+    "",
+    ...failed.map((job) => `- [${job.name}](${job.html_url}): ${FAILURE_WORDS[job.conclusion ?? ""] ?? "cancelled while it ran, most likely a timeout"}`),
+    "",
+    `Run: https://github.com/${repo}/actions/runs/${runId}/attempts/${attempt}`,
+  ].join("\n");
+  const open = await GhTasks.issueListEntries((s) => s.repo(repo).state("open").limit(1000));
+  const known = open.find((issue) => issue.author === ACTIONS_AUTHOR && issue.title?.startsWith(MAIN_FAILURE_TITLE) === true);
+  if (known?.number !== undefined) {
+    const { number } = known;
+    await GhTasks.issueComment((s) => s.repo(repo).selector(number).body(facts));
+    return;
+  }
+  const macosNote = "\n\nThe macOS check runs only on `main`, so this failure may come from an earlier merge whose macOS job got no runner.";
+  const body = failed.some((job) => job.name === MACOS_CHECK) ? facts + macosNote : facts;
+  // gh refuses the whole issue for a label the repo does not have, and Klyro creates klyro:urgent only when it next changes a ticket.
+  // Any failed read counts as no label: the issue matters more than its place in the queue.
+  const urgent = await GhTasks.api(`repos/${repo}/labels/klyro%3Aurgent`).then(
+    () => ["klyro:urgent"],
+    () => [],
+  );
+  await GhTasks.issueCreate((s) =>
+    s
+      .repo(repo)
+      .title(`${MAIN_FAILURE_TITLE}: ${failed.map((job) => job.name).join(", ")}`)
+      .label("klyro:new", ...urgent)
+      .parent(MAIN_FAILURE_TRACK)
+      .body(body),
+  );
+}
+
 /**
  * Klyro's whole build. The ./zuke launcher installs the exact dependencies in
  * package-lock.json (npm ci) before the build starts, and only again when the
@@ -196,7 +477,9 @@ class KlyroBuild extends Build {
    * .github/workflows/ci.yml, and on CI the build fails if the committed file
    * is stale. Each full-check job runs `./zuke`. macOS is where Klyro
    * runs today; Ubuntu keeps it honest for the Linux adapter to come. macOS
-   * runs only after Ubuntu passes, to spare scarce macOS runners. On main each
+   * runs on main only, after Ubuntu passes: GitHub is short of macOS runners,
+   * and a PR waited hours for one. When a job fails on main, reportFailure
+   * files an issue on Klyro's own track. On main each
    * commit gets its own concurrency group, so merges never cancel each other's
    * run; a PR branch keeps one group, and a new push cancels its older run.
    */
@@ -223,13 +506,14 @@ class KlyroBuild extends Build {
           permissions: { contents: "read" },
         },
         {
-          // The same full check on macOS, once Ubuntu passes: macOS runners are
-          // scarce, so a PR that fails on Ubuntu does not hold one. Both names
-          // are required checks on main; keep them exact.
+          // The same full check on macOS, on main only, once Ubuntu passes. On a
+          // PR it is skipped, which the ruleset counts as passed. Both names are
+          // required checks on main; keep them exact.
           id: "checkMacos",
-          name: "Full check (macos-latest)",
+          name: MACOS_CHECK,
           runsOn: "macos-latest",
           needs: ["check"],
+          if: "github.event_name == 'push' && github.ref == 'refs/heads/main'",
           timeoutMinutes: 20,
           permissions: { contents: "read" },
         },
@@ -262,6 +546,26 @@ class KlyroBuild extends Build {
               with: { name: "webshots", path: "dist/webshots/", "if-no-files-found": "ignore", "retention-days": "7", overwrite: "true" },
             },
           ],
+        },
+        {
+          // Files an issue when a job of this run failed on main, or comments on
+          // the open one. Not for a run someone cancelled: cancelled() is about the
+          // whole run. A cancelled job counts here because a timeout reads as one.
+          // When the macOS job gets no runner, GitHub concludes that job
+          // `cancelled` but the run `failure` (runs 51130543101, 51130992190 and
+          // 51131974629), so cancelled() is false and another job's failure is
+          // still reported. On its own the lost job starts no report: `needs` gives
+          // it neither `failure` nor `cancelled` (run 51140057795, attempt 1,
+          // skipped this job under always()). Should GitHub change that, the target
+          // drops the job. The clerk re-runs it (src/pipeline/macos-rerun.ts). Klyro's own repository only: a fork has no such track.
+          id: "reportFailure",
+          name: "Report a failed main",
+          runsOn: "ubuntu-latest",
+          needs: ["check", "checkMacos", "workflowLint", "web"],
+          if: "!cancelled() && github.repository == 'klyro-sh/klyro' && github.event_name == 'push' && github.ref == 'refs/heads/main' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))",
+          timeoutMinutes: 10,
+          permissions: { actions: "read", contents: "read", issues: "write" },
+          steps: [{ name: "File the issue", run: "./zuke reportMainFailure", env: { GH_TOKEN: "${{ github.token }}" } }],
         },
       ],
     },
@@ -366,6 +670,9 @@ class KlyroBuild extends Build {
       await assertFileExists("dist/ui/index.html");
       // The theme script must run before first paint (docs/design.md): before every stylesheet and module script.
       await assertFileExists("dist/ui/theme.js");
+      // The font's licence travels with it: Vite bundles the font, not the text beside it.
+      await FileTasks.copy("web/src/fonts/OFL.txt", "dist/ui/OFL.txt");
+      await assertFileExists("dist/ui/OFL.txt");
       const order = (await import("./web/theme-order" + ".ts")) as typeof import("./web/theme-order.js");
       const problem = order.themeScriptOrderProblem(await FileTasks.readText("dist/ui/index.html"));
       if (problem !== undefined) throw new Error(`dist/ui/index.html: ${problem}`);
@@ -453,21 +760,12 @@ class KlyroBuild extends Build {
   /**
    * Every PR leaves a line for the owner in changes/, which the web app's
    * Updates page lists before they update. The test suite checks each entry's
-   * format; this checks that a pull request adds one.
+   * format; this checks that a pull request adds one, unless Dependabot opened
+   * it.
    */
   changelog = target()
-    .description("On a pull request, fail unless it adds a changelog entry under changes/")
-    .executes(async () => {
-      if ((EnvTasks.get("GITHUB_BASE_REF") ?? "") === "") return;
-      // CI checks out the PR's merge commit, whose first parent is the base branch.
-      const added = await GitTasks.diffNames((s) => s.commits("HEAD^1", "HEAD").diffFilter("A").paths("changes/"));
-      // The same rule as isEntryFile in src/changelog.ts: a Markdown file directly in changes/, not its README.
-      if (!added.some((file) => /^changes\/[^/]+\.md$/.test(file) && file !== "changes/README.md")) {
-        throw new Error(
-          "this pull request adds no changelog entry: add changes/<branch-name>.md with a `---`/`type: feature | fix | change`/`---` header and a sentence or two for the owner",
-        );
-      }
-    });
+    .description("On a pull request, fail unless it adds a changelog entry under changes/ or Dependabot opened it")
+    .executes(() => checkChangelogEntry(EnvTasks.get("GITHUB_BASE_REF"), EnvTasks.get("GITHUB_EVENT_PATH")));
 
   // --- AI review -----------------------------------------------------------
   //
@@ -557,11 +855,16 @@ class KlyroBuild extends Build {
     .description("Fetch the base branch the AI review diffs against")
     .executes(async () => {
       const branch = reviewBaseBranch();
+      // Only a clone that is already shallow (CI's checkout) fetches one commit deep. In a
+      // full clone, such as Klyro's shared clone under a worker's worktree, `--depth 1`
+      // would make it shallow and cut the history `git merge-base` and `klyro prove` need.
+      const shallow = await isShallowClone();
       // Forced (`+`): a shallow fetch is not a fast-forward of the checkout's own copy.
       // A failed fetch does not fail the review: it diffs against whatever base is already present.
-      const { code } = await GitTasks.fetch((s) =>
-        s.remote("origin").refspec(`+${branch}:refs/remotes/origin/${branch}`).noTags().depth(1).noThrow().quiet(),
-      );
+      const { code } = await GitTasks.fetch((s) => {
+        const fetch = s.remote("origin").refspec(`+${branch}:refs/remotes/origin/${branch}`).noTags().noThrow().quiet();
+        return shallow ? fetch.depth(1) : fetch;
+      });
       console.log(
         code === 0
           ? `Fetched origin/${branch} for the review diff.`
@@ -569,9 +872,20 @@ class KlyroBuild extends Build {
       );
     });
 
+  /**
+   * Marking a pull request ready starts a run of its own. That run skips the
+   * reviewers when the App already approved exactly this head, the base branch
+   * was never changed and nobody asked the reviewer for anything since: a
+   * second look at the same code could only take the approval back. The
+   * approval's body is compared too, because GitHub moves an older approval to
+   * the new head after a clean merge of the base branch, and only the body
+   * still names the commit that was reviewed. Any other run, and any fact that
+   * cannot be read, means a review (`needsReview`).
+   */
   review = target()
     .description("AI review of the diff against the PR's base branch, main locally (security and code quality); needs a model key")
     .dependsOn(this.reviewBase)
+    .onlyWhen(() => needsReview((name) => EnvTasks.get(name), fetch))
     .validateBefore(this.securityReview, this.generalReview)
     .executes(() => {});
 
@@ -634,6 +948,10 @@ class KlyroBuild extends Build {
   lintWorkflows = target()
     .description("Lint .github/workflows and Dependabot's config with zizmor (downloads a pinned, hash-checked build)")
     .executes(() => lintWorkflows());
+
+  reportMainFailure = target()
+    .description("CI only: file an issue for the jobs that failed in this run on main, or comment on the open one")
+    .executes(() => reportMainFailure());
 
   /** The full check: what CI runs on every push and pull request. */
   default = target()

@@ -1,5 +1,5 @@
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -22,7 +22,7 @@ import { parseBrief, renderBrief } from "../src/tickets/brief.js";
 import { type Ticket, type Track, whyNotStartable } from "../src/tickets/model.js";
 import { githubParts } from "../src/github/refs.js";
 import { parseTicketRef } from "../src/refs.js";
-import { DEFAULT_SWITCHES, type TrackEntry } from "../src/tracks/registry.js";
+import { DEFAULT_GATE_SOURCES, DEFAULT_SWITCHES, type TrackEntry } from "../src/tracks/registry.js";
 import type { TrackService } from "../src/tracks/service.js";
 import { sampleDecision } from "./decision-fixtures.js";
 import { FakeClock, fakeRunner, tempDir, tempPaths } from "./helpers.js";
@@ -67,8 +67,8 @@ const TRACK: Track = {
 };
 
 const ENTRIES: TrackEntry[] = [
-  { ref: parseTicketRef("o/r#1"), addedAt: "2026-12-01T00:00:00.000Z", switches: DEFAULT_SWITCHES },
-  { ref: parseTicketRef("o/s#7"), addedAt: "2026-12-02T00:00:00.000Z", switches: { ...DEFAULT_SWITCHES, paused: true } },
+  { ref: parseTicketRef("o/r#1"), addedAt: "2026-12-01T00:00:00.000Z", switches: DEFAULT_SWITCHES, gateSources: DEFAULT_GATE_SOURCES },
+  { ref: parseTicketRef("o/s#7"), addedAt: "2026-12-02T00:00:00.000Z", switches: { ...DEFAULT_SWITCHES, paused: true }, gateSources: DEFAULT_GATE_SOURCES },
 ];
 
 type TrackReads = Pick<TrackService, "read" | "readTicket" | "readBrief">;
@@ -669,7 +669,15 @@ describe("runMcpServer", () => {
 
 describe("klyro mcp", () => {
   async function run(env: Record<string, string>, ...args: string[]) {
+    return runWith(undefined, env, ...args);
+  }
+
+  async function runWith(config: unknown, env: Record<string, string>, ...args: string[]) {
     const paths = await tempPaths();
+    if (config !== undefined) {
+      await mkdir(dirname(paths.configFile), { recursive: true });
+      await writeFile(paths.configFile, JSON.stringify(config));
+    }
     const out = vi.fn();
     const program = buildProgram({ env, paths, clock: new FakeClock(), run: fakeRunner(() => undefined).run, out, fail: () => {}, interactive: async () => 0 });
     program.exitOverride();
@@ -762,6 +770,31 @@ describe("klyro mcp", () => {
     expect(await listed(paths.configDir)).toEqual([]);
     expect(await listed(paths.stateDir)).toEqual([]);
   });
+
+  const installLines = async (config: unknown) => {
+    const { result, out } = await runWith(config, {}, "--install");
+    await result;
+    expect(out).toHaveBeenCalledTimes(1);
+    return String(out.mock.calls[0]?.[0]).split("\n").filter((l) => l !== "");
+  };
+
+  it("--install names the configured runtime command, quoted for the shell", async () => {
+    const lines = await installLines({ runtimes: { "claude-code": { kind: "claude-code", command: "/opt/cc/bin/claude" } } });
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.startsWith("/opt/cc/bin/claude mcp add --transport stdio --scope user klyro -- ")).toBe(true);
+    const odd = await installLines({ runtimes: { "claude-code": { kind: "claude-code", command: "/opt/my cc/cl'aude;x" } } });
+    expect(odd).toHaveLength(1);
+    expect(odd[0]?.startsWith("'/opt/my cc/cl'\\''aude;x' mcp add ")).toBe(true);
+  });
+
+  it("--install prints one line per runtime that is an MCP client, and identical lines once", async () => {
+    const two = await installLines({ runtimes: { cc2: { kind: "claude-code", command: "/x/claude" } } });
+    expect(two).toHaveLength(2);
+    expect(two[0]?.startsWith("/x/claude mcp add ")).toBe(true);
+    expect(two[1]?.startsWith("claude mcp add ")).toBe(true);
+    const same = await installLines({ runtimes: { cc2: { kind: "claude-code", permissionMode: "plan" } } });
+    expect(same).toHaveLength(1);
+  });
 });
 
 describe("sessions and klyro mcp", () => {
@@ -784,9 +817,9 @@ describe("sessions and klyro mcp", () => {
   });
 
   it("denies klyro mcp to a worker", () => {
-    expect(WORKER_DENY).toContain("Bash(klyro mcp*)");
-    expect(WORKER_DENY).toContain("Bash(*dist/bin.js mcp*)");
-    expect(WORKER_DENY).toContain("Bash(env * klyro mcp*)");
+    expect(WORKER_DENY).toContain("klyro mcp*");
+    expect(WORKER_DENY).toContain("*dist/bin.js mcp*");
+    expect(WORKER_DENY).toContain("env * klyro mcp*");
   });
 });
 
