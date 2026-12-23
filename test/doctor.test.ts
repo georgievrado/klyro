@@ -65,6 +65,23 @@ describe("runDoctor", () => {
     expect(check?.detail.includes("CODEX_HOME")).toBe(mode === "other home");
     expect(calls).toEqual(["cx-cli --version", "cx-cli login", ...(mode === "signed-out" ? [] : ["cx-cli sandbox"])]);
   });
+  it("names a role its runtime cannot run in the runtime's own row, and leaves the sandbox row to the sandbox", async () => {
+    const d = await deps();
+    await mkdir(dirname(d.paths.configFile), { recursive: true });
+    const rows = async (enabled: boolean) => {
+      await writeFile(d.paths.configFile, JSON.stringify({ runtimes: { cx: { kind: "codex" } }, sessions: { triage: { runtime: "cx" }, sandbox: { enabled } } }));
+      const checks = await runDoctor(d);
+      return (name: string) => checks.find((r) => r.name === name);
+    };
+    const on = await rows(true);
+    expect(on("runtime cx")).toMatchObject({ status: "fail", detail: expect.stringContaining("triage cannot run on runtime cx: it lacks file-deny-rules, pre-tool-hook") });
+    expect(on("runtime claude-code")?.status).toBe("ok");
+    expect(on("sandbox")?.status).toBe("ok");
+    const off = await rows(false);
+    expect(off("runtime cx")).toMatchObject({ status: "fail", detail: expect.stringContaining("triage cannot run on runtime cx: it lacks pre-tool-hook") });
+    expect(off("sandbox")).toMatchObject({ status: "warn", detail: expect.stringContaining("off (sessions.sandbox.enabled)") });
+  });
+
   it("passes every check on a healthy setup", async () => {
     const d = await deps();
     const home = dirname(d.paths.configDir);

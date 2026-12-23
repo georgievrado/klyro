@@ -14,7 +14,7 @@ async function probe(run: Runner) {
   const status = await probeSandbox("codex", async (command, args, options) => {
     root = dirname(options!.cwd!);
     return run(command, args, options);
-  }, resolvePaths());
+  }, { PATH: "/klyro-test/bin" }, resolvePaths({}));
   await expect(lstat(root)).rejects.toMatchObject({ code: "ENOENT" });
   return status.ok;
 }
@@ -30,7 +30,7 @@ it("checks the read-only profile on disposable files, with a home folder of its 
   const [command, args, options] = observed!;
   const cwd = options!.cwd!;
   const home = join(dirname(cwd), "home");
-  expect(options!.env).toMatchObject({ HOME: home, CODEX_HOME: home });
+  expect(options!.env).toEqual({ PATH: "/klyro-test/bin", HOME: home, CODEX_HOME: home });
   expect(command).toBe("codex");
   expect(args[0]).toBe("sandbox");
   const profile = args.join(" ");
@@ -47,12 +47,9 @@ it("fails on an exit code, another output or a program that throws", async () =>
 });
 
 it("fails, and runs nothing, when the blind pick's own profile cannot be built", async () => {
-  vi.stubEnv("KLYRO_STATE_DIR", "/example/[unsupported]");
-  try {
-    const run = vi.fn<Runner>();
-    expect((await probeSandbox("codex", run, resolvePaths())).ok).toBe(false);
-    expect(run).not.toHaveBeenCalled();
-  } finally { vi.unstubAllEnvs(); }
+  const run = vi.fn<Runner>();
+  expect((await probeSandbox("codex", run, {}, resolvePaths({ KLYRO_STATE_DIR: "/example/[unsupported]" }))).ok).toBe(false);
+  expect(run).not.toHaveBeenCalled();
 });
 
 it.each(["output", ".git/probe", "../outside"])("rejects a denied write that left %s behind, even empty", async path => {
@@ -71,13 +68,11 @@ it("rejects a run that changed the ordinary file", async () => {
 
 it("knows a CODEX_HOME that is not ~/.codex, by the real folder", async () => {
   const home = await tempDir();
-  vi.stubEnv("HOME", home);
-  try {
-    const own = join(home, ".codex");
-    await mkdir(own);
-    await mkdir(join(home, "other"));
-    await symlink(own, join(home, "link"), "dir");
-    for (const same of [undefined, "", own, `${own}/`, join(home, "link")]) expect(await codexHomeElsewhere({ CODEX_HOME: same }), String(same)).toBe(false);
-    for (const other of [join(home, "other"), join(home, "missing"), ".codex"]) expect(await codexHomeElsewhere({ CODEX_HOME: other }), other).toBe(true);
-  } finally { vi.unstubAllEnvs(); }
+  const own = join(home, ".codex");
+  await mkdir(own);
+  await mkdir(join(home, "other"));
+  await symlink(own, join(home, "link"), "dir");
+  const elsewhere = (folder: string | undefined) => codexHomeElsewhere({ HOME: home, CODEX_HOME: folder });
+  for (const same of [undefined, "", own, `${own}/`, join(home, "link")]) expect(await elsewhere(same), String(same)).toBe(false);
+  for (const other of [join(home, "other"), join(home, "missing"), ".codex"]) expect(await elsewhere(other), other).toBe(true);
 });

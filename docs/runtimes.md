@@ -61,7 +61,7 @@ Change these by hand too:
 - `KnownRuntime` in `src/runtimes/index.ts`: add the kind's runtime type to the union.
 - `runtimeEntry`, `RuntimeEntry` and `runtimeEntries` in `src/config.ts`: the kind's settings in the config file, their resolved type and their defaults.
 - `CREDENTIAL_SEGMENT` in `src/plugin/hooks.ts`: the guard's own credential pattern. Add the kind's credential files.
-- `PASSED_ENV` in `src/platform/index.ts`: only for a CLI whose config folder a variable names, as `CLAUDE_CONFIG_DIR` does for Claude Code and `CODEX_HOME` for Codex.
+- `PASSED_ENV` in `src/platform/index.ts`: only for a CLI whose config folder a variable names, as `CLAUDE_CONFIG_DIR` does for Claude Code. Codex's `CODEX_HOME` is left out on purpose: the deny rules cover its sign-in file only in `~/.codex`.
 - The `runtimes` help in `src/web/shared-settings-help.ts`: it names the kinds and their settings.
 
 No compile error catches a missing entry in `CREDENTIAL_SEGMENT`. Check it yourself and name it in the PR.

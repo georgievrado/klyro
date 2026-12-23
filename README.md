@@ -97,16 +97,7 @@ A role can run on its own runtime: set `sessions.<role>.runtime`. Today every ro
 
 ### Codex CLI preview
 
-Codex CLI can give the second opinion on a decision, the blind pick. Sign in to it, add these keys to `~/.config/klyro/config.json`, and run `klyro doctor`:
-
-```json
-{
-  "runtimes": { "cx": { "kind": "codex", "command": "codex" } },
-  "inbox": { "blindPickRuntime": "cx", "blindPickModel": null }
-}
-```
-
-Managers, workers, the triage and helpers do not run on Codex: Klyro refuses to start them. [The Codex page](docs/runtimes/codex.md) says what Codex receives and how to go back.
+Codex CLI can give the second opinion on a decision, the blind pick. [The Codex page](docs/runtimes/codex.md) says how to set it up, what Codex receives and how to go back.
 
 ## Features
 

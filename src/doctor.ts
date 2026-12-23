@@ -529,11 +529,6 @@ async function checkSandbox(deps: DoctorDeps): Promise<Omit<CheckResult, "name">
     if (error instanceof ConfigError) return { status: "warn", detail: "not checked: the config cannot be read" };
     throw error;
   }
-  for (const role of ["worker", "manager", "triage"] as const) {
-    const runtime = resolveRuntime(config, roleRuntime(config, role));
-    const missing = missingCapabilities(role, runtime, config);
-    if (missing.length > 0) return { status: "fail", detail: capabilityRefusal(role, runtime, missing) };
-  }
   const options = config.sessions.sandbox;
   if (!options.enabled) return { status: "warn", detail: "off (sessions.sandbox.enabled): workers run without deny rules or the Bash sandbox" };
   const support = await cachedReadiness(deps, resolveRuntime(config, roleRuntime(config, "worker")));
@@ -740,6 +735,11 @@ function runtimeChecks(deps: DoctorDeps, config: KlyroConfig): Array<Promise<Che
       if (probe === undefined) throw new Error("the probe did not run");
       if (probe.status === "rejected") throw probe.reason;
       const result = runtimeResult(runtime, probe.value);
+      const refusals = (["manager", "worker", "triage"] as const)
+        .filter((role) => roleRuntime(config, role) === id)
+        .map((role) => ({ role, missing: missingCapabilities(role, runtime, config) }))
+        .flatMap(({ role, missing }) => (missing.length > 0 ? [capabilityRefusal(role, runtime, missing)] : []));
+      if (refusals.length > 0) return { status: "fail", detail: [result.detail, ...refusals].join(". ") };
       if (runtime.askIsolation === undefined || result.status !== "ok") return result;
       const isolation = await runtime.askIsolation(deps.run, deps.env, deps.paths);
       return { status: isolation.status, detail: `${result.detail}. ${isolation.detail}` };

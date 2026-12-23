@@ -33,7 +33,7 @@ it("gives the blind pick nothing that reads files, runs commands, reaches the ne
   await codex().ask(async (_, args, options) => {
     seen = { args, env: options!.env, files: await readdir(options!.cwd!), cwd: options!.cwd! };
     return { code: 1, stdout: "", stderr: "" };
-  }, { prompt: "question", model: "gpt-x", env: { PATH: "/bin", CODEX_EXEC_SERVER_URL: "ws://elsewhere" }, timeoutMs: 2000 });
+  }, { prompt: "question", model: "gpt-x", env: { PATH: "/bin", HOME: "/klyro-test/home", CODEX_EXEC_SERVER_URL: "ws://elsewhere" }, timeoutMs: 2000 });
   const { args, env, files, cwd } = seen!;
   const after = (flag: string) => args.flatMap((arg, i) => (args[i - 1] === flag ? [arg] : []));
   expect(after("--disable").sort()).toEqual([
@@ -46,7 +46,9 @@ it("gives the blind pick nothing that reads files, runs commands, reaches the ne
   ]);
   expect(args.slice(0, 5)).toEqual(["exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check", "--json"]);
   expect(args.slice(-3)).toEqual(["--model", "gpt-x", "-"]);
-  expect(env).toEqual({ PATH: "/bin", CODEX_EXEC_SERVER_URL: "none" });
+  expect(after("-c")[1]).toContain('"/klyro-test/home/.codex/auth.json"="deny"');
+  expect(after("-c")[1]).toContain('"/klyro-test/home/.config/klyro"="deny"');
+  expect(env).toEqual({ PATH: "/bin", HOME: "/klyro-test/home", CODEX_EXEC_SERVER_URL: "none" });
   expect(files).toEqual([]);
   await expect(lstat(cwd)).rejects.toMatchObject({ code: "ENOENT" });
 });
@@ -140,7 +142,7 @@ it("never marks the native probe ready for a fake success marker without file ev
     await writeFile(join(options!.cwd!, "output"), "written");
     return { code: 0, stdout: "KLYRO_READ_ONLY_OK", stderr: "" };
   };
-  expect((await probeSandbox("codex", claims, resolvePaths())).ok).toBe(false);
+  expect((await probeSandbox("codex", claims, {}, resolvePaths({}))).ok).toBe(false);
 });
 
 it("reports parsed readiness without returning account details or inferring sign-in from exit alone", async () => {

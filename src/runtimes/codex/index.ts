@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import type { Runner } from "../../exec.js";
-import { type Env, type KlyroPaths, resolvePaths } from "../../paths.js";
+import type { Env, KlyroPaths } from "../../paths.js";
 import { DEFAULT_SCREEN_READER } from "../default-screen.js";
 import type { AgentRuntime, AskInput, AskIsolation, AskResult, RuntimeCapability } from "../types.js";
 import { codexProbe } from "./cli.js";
@@ -66,7 +66,7 @@ export function codexRuntime(id: string, { command }: CodexSettings): CodexRunti
 
 /** The isolation check, and a warning when Codex's sign-in is where no deny rule covers it. */
 async function codexIsolation(command: string, run: Runner, env: Env, paths: KlyroPaths): Promise<AskIsolation> {
-  const { ok, detail } = await probeSandbox(command, run, paths);
+  const { ok, detail } = await probeSandbox(command, run, env, paths);
   if (!ok) return { status: "fail", detail };
   if (!(await codexHomeElsewhere(env))) return { status: "ok", detail };
   return {
@@ -106,7 +106,7 @@ async function codexAsk(command: string, run: Runner, input: AskInput): Promise<
   try {
     const args = [
       "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check", "--json",
-      ...profileArgs(askProfile(resolvePaths(input.env))),
+      ...profileArgs(askProfile(input.env)),
       ...OFF_FEATURES.flatMap((feature) => ["--disable", feature]),
       ...OFF_SETTINGS.flatMap((setting) => ["-c", setting]),
       ...(input.model ? ["--model", input.model] : []),
