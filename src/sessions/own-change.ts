@@ -53,7 +53,9 @@ export function checkBody(body: string, file: string, ticket: TicketRef): void {
   const ref = closingReferences(body, ticket).find((found) => !sameTicket(found, ticket));
   const other = ref === undefined ? linearClosingsFor(body, ticket).find((id) => id !== ticketShortId(ticket)) : formatTicketRef(ref);
   if (other !== undefined) throw new Refusal(`${file} also closes ${other}, and a PR closes only its own ticket; reword that text`);
-  if (!hasClosingLine(body, ticket)) {
+  // The clerk reads a Linear ticket's closing by linearClosings, which hides more than GitHub does, such as what follows an open fence in a quote.
+  const unread = ticket.provider === "linear" && !linearClosings(body, ticket).includes(ticketShortId(ticket));
+  if (unread || !hasClosingLine(body, ticket)) {
     throw new Refusal(
       `${file} has no line that holds only "${ticketClosingLine(ticket)}" outside code and with no open <!-- before it (one in inline code counts too); put that line at the top of the file`,
     );

@@ -2,7 +2,13 @@ import { readFileSync, openSync, fstatSync, closeSync, constants } from "node:fs
 import { join } from "node:path";
 import { isNotFound } from "../fsutil.js";
 import { z } from "zod";
+import type { KlyroConfig } from "../config.js";
+import type { KlyroPaths } from "../paths.js";
 import { parseRepoName } from "../github/refs.js";
+import type { Mapping } from "./refs.js";
+
+/** What providers.linear holds, for messages. */
+export const MAPPING_FIELDS = "providers.linear with workspace, prefix, team (its UUID) and repo (owner/repo)";
 
 export const mappingSchema = z.strictObject({
   workspace: z.string().regex(/^[a-z0-9-]+$/),
@@ -13,15 +19,30 @@ export const mappingSchema = z.strictObject({
   }, "Use a lowercase GitHub owner/repo"),
 });
 
-export function loadLinear(dir: string) {
-  try {
-    const { providers } = z.object({ providers: z.object({ tracker: z.enum(["linear", "github"]).optional(), linear: mappingSchema.nullish() }).optional() })
-      .parse(JSON.parse(readFileSync(join(dir, "config.json"), "utf8")));
-    if (providers?.tracker === "linear") return mappingSchema.parse(providers.linear);
-  }
-  catch (error) {
-    if (!isNotFound(error)) throw new Error(`Check providers.linear in ${join(dir, "config.json")}. Set workspace, prefix, team UUID and repo (owner/repo).`);
-  }
+/** What the registries need for Linear tickets. `mapping` and `key` are asked for at the first Linear ticket, so a bad one stops no GitHub ticket. */
+export interface LinearSetup {
+  /** The mapping of config.json; throws what is wrong with the settings when there is none. */
+  mapping(): Mapping;
+  /** The API key; throws when there is no usable linear.key. */
+  key(): string;
+  readonly cacheDir: string;
+}
+
+/** `providers` is what loadConfig read, or the error it gave. */
+export function linearSetup(paths: Pick<KlyroPaths, "configDir" | "configFile" | "cacheDir">, providers: KlyroConfig["providers"] | Error): LinearSetup {
+  return {
+    mapping: () => {
+      if (providers instanceof Error) throw providers;
+      if (providers.tracker !== "linear" || providers.linear === null) throw new Error(`${paths.configFile}: Linear tickets need providers.tracker "linear" and ${MAPPING_FIELDS}`);
+      return providers.linear;
+    },
+    key: () => {
+      const key = linearKey(paths.configDir);
+      if (!key) throw new Error(`Put the Linear API key in ${join(paths.configDir, "linear.key")}`);
+      return key;
+    },
+    cacheDir: paths.cacheDir,
+  };
 }
 
 /** The API key, or undefined without a key file. A bad character in it would make fetch quote the whole key in its error. */

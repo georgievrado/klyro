@@ -84,7 +84,7 @@ export class GitHubCodeHost implements CodeHost {
   }
 
   private async ofLinear<T>(read: (owner: string, links: LinearLinks) => Promise<T>): Promise<T> {
-    if (this.linear === undefined) throw new Error("Linear tickets need the config folder to find their pull requests");
+    if (this.linear === undefined) throw new Error("This part of Klyro was started for GitHub tickets only. That is a fault in Klyro, not in your settings");
     this.login ??= this.owner().catch((error: unknown) => {
       this.login = undefined;
       throw error;

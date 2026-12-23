@@ -1,4 +1,4 @@
-import { mappingSchema } from "./linear/config.js";
+import { MAPPING_FIELDS, mappingSchema } from "./linear/config.js";
 import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -6,7 +6,7 @@ import { z } from "zod";
 import { ensurePrivateDir, isNotFound, writeFileAtomic } from "./fsutil.js";
 import { DEFAULT_GUARD_PERCENT, MAX_GUARD_PERCENT } from "./github/budget-guard-limits.js";
 import { CLOCK_TIME, REPO_NAME, REPO_NUMBER } from "./patterns.js";
-import { PROVIDER_IDS, type ProviderId } from "./refs.js";
+import { PROVIDER_IDS, type TrackerId } from "./refs.js";
 import { catalogProblem, configRuntimeOf, ROLE_CAPABILITY_DEFAULTS } from "./runtimes/catalog.js";
 import { CLAUDE_CODE_CATALOG, CLAUDE_CODE_DEFAULTS, type ClaudeCodeSettings, PERMISSION_MODES } from "./runtimes/claude-code/index.js";
 import { DEFAULT_RUNTIME_ID, RUNTIME_KINDS, type RuntimeKind } from "./runtimes/types.js";
@@ -508,7 +508,7 @@ export function parseConfig(raw: unknown, file = "config"): KlyroConfig {
   const result = configSchema.safeParse(raw);
   if (!result.success) throw new ConfigError(file, `\n${z.prettifyError(result.error)}`);
   const config = result.data;
-  if (config.providers.tracker === "linear" && !config.providers.linear) throw new ConfigError(file, "providers.linear is required for Linear");
+  if (config.providers.tracker === "linear" && !config.providers.linear) throw new ConfigError(file, `tracker "linear" needs ${MAPPING_FIELDS}`);
   const problem = legacyConflict(config) ?? unknownRuntime(config) ?? catalogProblem({ ...config, runtimeOf: configRuntimeOf(config) });
   if (problem !== undefined) throw new ConfigError(file, problem);
   return config;
@@ -634,7 +634,7 @@ function findProtoKey(value: unknown, path: string): string | undefined {
 }
 
 /** The distinct providers the config names, as tracker or code host, sorted. */
-export function providersInUse(config: KlyroConfig): (ProviderId | "linear")[] {
+export function providersInUse(config: KlyroConfig): TrackerId[] {
   const { tracker, codeHost, repoCodeHosts } = config.providers;
   return [...new Set([tracker, codeHost, ...Object.values(repoCodeHosts)])].sort();
 }

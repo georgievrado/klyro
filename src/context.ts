@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { readByProvider } from "./batch.js";
 import { type Clock, systemClock } from "./clock.js";
 import { configSchema, type KlyroConfig, loadConfig } from "./config.js";
+import { type LinearSetup, linearSetup } from "./linear/config.js";
 import { autoUpdateView } from "./autoupdate.js";
 import { runBlindPick } from "./decisions/blind.js";
 import { Inbox } from "./decisions/inbox.js";
@@ -134,7 +135,7 @@ export function findingPromoteDeps(deps: ContextDeps, by: string): PromoteDeps {
     registry: trackRegistry(deps.paths),
     stateDir: deps.paths.stateDir,
     clock: deps.clock ?? systemClock,
-    trackers: async () => createTrackers(await signIn(deps), deps.paths),
+    trackers: async () => createTrackers(await signIn(deps), linearSetup(deps.paths, await readProviders(deps))),
     role: deps.env.KLYRO_ROLE,
     by,
   };
@@ -147,16 +148,16 @@ export function overlapStore(deps: Pick<ContextDeps, "paths" | "clock">): Overla
 
 /** The overlap check, signed in to GitHub for reads, and the track service it reads through. */
 export async function createOverlapChecker(deps: ContextDeps): Promise<{ checker: OverlapChecker; tracks: TrackService }> {
-  await loadConfig(deps.paths.configFile);
+  const linear = linearSetup(deps.paths, (await loadConfig(deps.paths.configFile)).config.providers);
   const client = await signIn(deps);
-  const tracks = trackServiceFor(deps, client);
-  return { checker: overlapCheckerFor(deps, client, tracks), tracks };
+  const tracks = trackServiceFor(deps, client, linear);
+  return { checker: overlapCheckerFor(deps, client, tracks, linear), tracks };
 }
 
 /** The overlap check over one signed-in client and track service; `klyro overlaps` and the runner share it. */
-function overlapCheckerFor(deps: ContextDeps, client: GitHubClient, tracks: TrackService): OverlapChecker {
+function overlapCheckerFor(deps: ContextDeps, client: GitHubClient, tracks: TrackService, linear: LinearSetup): OverlapChecker {
   let login: string | undefined;
-  const hosts = createCodeHosts(client, deps.paths.configDir);
+  const hosts = createCodeHosts(client, linear);
   return new OverlapChecker({
     tracks,
     registry: trackRegistry(deps.paths),
@@ -249,7 +250,11 @@ export function createWebViews(deps: ContextDeps, inbox: Inbox): WebViews {
   return new WebViews({
     registry: trackRegistry(deps.paths),
     tracks: () => {
-      tracks ??= signIn(deps).then((client) => trackServiceFor(deps, client));
+      tracks ??= Promise.all([signIn(deps), readProviders(deps)]).then(([client, providers]) => {
+        // The next view reads a broken config again.
+        if (providers instanceof Error) tracks = undefined;
+        return trackServiceFor(deps, client, linearSetup(deps.paths, providers));
+      });
       // A failed sign-in is tried again on the next view.
       return tracks.catch((error: unknown) => {
         tracks = undefined;
@@ -325,8 +330,8 @@ export function mcpServices(deps: ContextDeps): McpReadServices {
 
 /** Builds the services a command needs, signed in to GitHub. */
 export async function createTrackService(deps: ContextDeps): Promise<TrackService> {
-  await loadConfig(deps.paths.configFile); // fail early on a broken config
-  return trackServiceFor(deps, await signIn(deps));
+  const { config } = await loadConfig(deps.paths.configFile); // fail early on a broken config
+  return trackServiceFor(deps, await signIn(deps), linearSetup(deps.paths, config.providers));
 }
 
 /** A GitHub client signed in with the owner's token. */
@@ -336,13 +341,18 @@ async function signIn(deps: ContextDeps): Promise<GitHubClient> {
 
 /** The code hosts, signed in with the owner's token. */
 export async function signInCodeHosts(deps: ContextDeps): Promise<CodeHosts> {
-  return createCodeHosts(await signIn(deps), deps.paths.configDir);
+  return createCodeHosts(await signIn(deps), linearSetup(deps.paths, await readProviders(deps)));
 }
 
-function trackServiceFor(deps: ContextDeps, client: GitHubClient): TrackService {
+/** The provider settings where a broken config stops nothing else: its error is kept for the first Linear ticket. */
+function readProviders(deps: ContextDeps): Promise<KlyroConfig["providers"] | Error> {
+  return loadConfig(deps.paths.configFile).then(({ config }) => config.providers, (error: Error) => error);
+}
+
+function trackServiceFor(deps: ContextDeps, client: GitHubClient, linear: LinearSetup): TrackService {
   const clock = deps.clock ?? systemClock;
   return new TrackService({
-    trackers: createTrackers(client, deps.paths),
+    trackers: createTrackers(client, linear),
     registry: trackRegistry(deps.paths),
     cache: createReadCache(deps.paths.cacheDir, clock),
     clock,
@@ -518,11 +528,12 @@ export async function createRunner(deps: ContextDeps): Promise<PipelineRunner> {
   const clock = deps.clock ?? systemClock;
   const { config } = await loadConfig(deps.paths.configFile);
   const client = await signIn(deps);
-  const tracks = trackServiceFor(deps, client);
+  const linear = linearSetup(deps.paths, config.providers);
+  const tracks = trackServiceFor(deps, client, linear);
   return new PipelineRunner({
     tracks,
     registry: trackRegistry(deps.paths),
-    overlaps: overlapCheckerFor(deps, client, tracks),
+    overlaps: overlapCheckerFor(deps, client, tracks, linear),
     sessions: await createSessionService(deps),
     events: eventBus(deps),
     stalls: async () => Object.values((await clerkStateStore(deps).read()).watchdog),
@@ -536,11 +547,12 @@ export async function createClerk(deps: ContextDeps, options: { dryRun?: boolean
   const clock = deps.clock ?? systemClock;
   const { config } = await loadConfig(deps.paths.configFile);
   const client = await signIn(deps);
-  const hosts = createCodeHosts(client, deps.paths.configDir);
-  const trackers = createTrackers(client, deps.paths);
+  const linear = linearSetup(deps.paths, config.providers);
+  const hosts = createCodeHosts(client, linear);
+  const trackers = createTrackers(client, linear);
   let login: string | undefined;
   return new Clerk({
-    tracks: trackServiceFor(deps, client),
+    tracks: trackServiceFor(deps, client, linear),
     registry: trackRegistry(deps.paths),
     sessions: await createSessionService(deps),
     restorer: await createRestore(deps),

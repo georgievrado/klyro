@@ -562,6 +562,7 @@ describe("klyro change open for a Linear ticket", () => {
 
   it.each([
     ["no closing line", TITLE, "Part of APP-42\n", 'no line that holds only "Fixes APP-42"'],
+    ["a line the clerk would not read, after an open fence in a quote", TITLE, "> ```\n> x\n\nFixes APP-42\n", 'no line that holds only "Fixes APP-42"'],
     ["the line of a longer id", TITLE, "Fixes APP-421\n", "also closes APP-421"],
     ["another issue closed too", TITLE, "Fixes APP-42\n\nCloses APP-7\n", "also closes APP-7"],
     ["a GitHub issue closed too", TITLE, "Fixes APP-42\n\nCloses #7\n", "also closes o/r#7"],

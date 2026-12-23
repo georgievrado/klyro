@@ -1,11 +1,11 @@
-import { loadLinear, linearKey } from "./linear/config.js";
+import { linearKey } from "./linear/config.js";
 import { linearQuery } from "./linear/attachments.js";
 import { RateLimitedError } from "./tracker/tracker.js";
 import { randomBytes } from "node:crypto";
 import { lstat, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ConfigError, GATE_NAMES, gateLooser, type GateName, GLOBAL_GATE_NAMES, type KlyroConfig, loadConfig, parseConfig, providersInUse } from "./config.js";
-import { formatTicketRef, type ProviderId, ticketRepoKey } from "./refs.js";
+import { formatTicketRef, type TrackerId, ticketRepoKey } from "./refs.js";
 import { type KnownRuntime, type RuntimeProbe, requirementText, resolveRuntime, roleRuntime, runtimesInUse, runtimeVerdict, versionText } from "./runtimes/index.js";
 import type { Runner } from "./exec.js";
 import { ensurePrivateDir, writeFileAtomic } from "./fsutil.js";
@@ -72,6 +72,8 @@ export interface DoctorDeps {
   readonly root?: string;
   /** Lets tests reach a fake GitHub. */
   readonly github?: Pick<GitHubConnection, "fetch" | "throttle">;
+  /** Lets tests reach a fake Linear. */
+  readonly linearFetch?: typeof fetch;
   /** Reads the TLS key exchange of a host's HTTPS port; tests pass a fake. Defaults to probeKeyExchange. */
   readonly keyExchange?: (host: string, port: number) => Promise<KeyExchange>;
   /** Node's OpenSSL version; defaults to process.versions.openssl. */
@@ -186,7 +188,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
     guard("identity", () => checkIdentity(deps)),
     guard("key exchange", () => checkKeyExchange(deps, remote)),
     guard("providers", async () => checkProviders(config, inUse)),
-    ...inUse.map((id) => PROVIDER_CHECKS[id](deps)),
+    ...inUse.map((id) => PROVIDER_CHECKS[id](deps, config)),
     guard(GITHUB_BUDGET_CHECK, () => checkGitHubBudget(deps)),
     guard("branch protection", () => checkBranchProtection(deps)),
     guard("checks app", () => checkChecksApp(deps)),
@@ -445,7 +447,7 @@ async function checkTriage(deps: DoctorDeps): Promise<Omit<CheckResult, "name">>
   return { status: "ok", detail: runs.length === 0 ? "no runs yet" : `${runs.length} run${runs.length === 1 ? "" : "s"} recorded` };
 }
 
-async function checkGitHub(deps: DoctorDeps): Promise<CheckResult> {
+async function checkGitHub(deps: DoctorDeps, config: KlyroConfig | undefined): Promise<CheckResult> {
   let credentials;
   try {
     credentials = await obtainCredentials(deps.env, deps.run, { ...deps.github, maxRetryAfterSeconds: 0, onWarn: () => {}, budget: budgetTarget(deps.paths.stateDir, deps.env, doctorClock(deps)) });
@@ -469,14 +471,9 @@ async function checkGitHub(deps: DoctorDeps): Promise<CheckResult> {
     const signedIn = `signed in as ${viewer.login} (token from ${credentials.source}); ${remaining}/${limit} API points left${low ? `, resets ${resetAt}` : ""}`;
     // The configured Linear repo is independent of the registry, which has its own check.
     if (low) return { status: "warn", detail: signedIn };
-    let repos: string[];
-    try {
-      repos = await trackRepos(deps).catch(() => []);
-      const mapping = loadLinear(deps.paths.configDir);
-      if (mapping) repos = [mapping.repo, ...repos.filter(repo => repo !== mapping.repo)];
-    } catch {
-      return { status: "ok", detail: signedIn };
-    }
+    let repos = await trackRepos(deps).catch((): string[] => []);
+    const mapped = config?.providers.tracker === "linear" ? config.providers.linear?.repo : undefined;
+    if (mapped !== undefined) repos = [mapped, ...repos.filter((repo) => repo !== mapped)];
     const lines: string[] = [];
     for (const repo of repos.slice(0, TOKEN_REPOS_MAX)) {
       const line = await tokenLine(deps, host, repo);
@@ -511,11 +508,11 @@ async function tokenLine(deps: DoctorDeps, host: GitHubCodeHost, repo: string): 
   }
 }
 
-/** Each provider's own reachable and signed-in check, one per `ProviderId`, so a new provider cannot compile without one. */
-const PROVIDER_CHECKS: Readonly<Record<ProviderId | "linear", (deps: DoctorDeps) => Promise<CheckResult>>> = {
+/** Each provider's own reachable and signed-in check, one per `TrackerId`, so a new provider cannot compile without one. */
+const PROVIDER_CHECKS: Readonly<Record<TrackerId, (deps: DoctorDeps, config: KlyroConfig | undefined) => Promise<CheckResult>>> = {
   github: checkGitHub,
-  linear: deps => guard("linear", async () => {
-    const mapping = loadLinear(deps.paths.configDir);
+  linear: (deps, config) => guard("linear", async () => {
+    const mapping = config?.providers.linear;
     if (!mapping) return { status: "fail", detail: "Configure providers.linear" };
     let key;
     try { key = linearKey(deps.paths.configDir); }
@@ -526,7 +523,7 @@ const PROVIDER_CHECKS: Readonly<Record<ProviderId | "linear", (deps: DoctorDeps)
         { id: mapping.team }, z.object({
           viewer: z.object({ organization: z.object({ urlKey: z.literal(mapping.workspace) }) }),
           team: z.object({ id: z.literal(mapping.team), key: z.literal(mapping.prefix) }),
-        }));
+        }), deps.linearFetch);
       return { status: "ok", detail: "Signed in to the configured Linear workspace and team with an owner-only key" };
     } catch (error) {
       if (error instanceof z.ZodError) return { status: "fail", detail: "Check the configured Linear workspace, team UUID and prefix" };
@@ -539,7 +536,7 @@ const PROVIDER_CHECKS: Readonly<Record<ProviderId | "linear", (deps: DoctorDeps)
 };
 
 /** Names the tracker, the default code host and the providers in use; the defaults when the config cannot be read. */
-function checkProviders(config: KlyroConfig | undefined, inUse: readonly (ProviderId | 'linear')[]): Omit<CheckResult, "name"> {
+function checkProviders(config: KlyroConfig | undefined, inUse: readonly TrackerId[]): Omit<CheckResult, "name"> {
   const ids = inUse.join(", ");
   if (config === undefined) return { status: "warn", detail: `not read: see the config check; checking the defaults (in use: ${ids})` };
   const { tracker, codeHost, repoCodeHosts } = config.providers;

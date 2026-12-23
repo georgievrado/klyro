@@ -5,18 +5,19 @@ import { ensurePrivateDir, isNotFound, writeFileAtomic } from "../fsutil.js";
 import { join } from "node:path";
 import { ticketShortId, ticketUrl, type TicketRef } from "../refs.js";
 import type { Ticket, Track } from "../tickets/model.js";
-import type { TicketStatus } from "../tickets/status.js";
+import { STATUSES, type TicketStatus } from "../tickets/status.js";
 import { marksFor } from "../tracker/marks.js";
 import { StatusConflictError, TicketNotFoundError, type Tracker, type SetStatusOptions } from "../tracker/tracker.js";
 import { createHash } from "node:crypto";
 import { RESULT_MARKER } from "../tickets/brief.js";
 import { type Mapping, linearRef } from "./refs.js";
 
-const states: Record<string, TicketStatus> = {
-  Backlog: "new", Todo: "ready", "In Progress": "working", "In Review": "review",
-  Done: "done", Canceled: "done", Duplicate: "done",
-};
 const marks = marksFor("linear");
+/** The status each workflow state means. Klyro writes the ones src/tracker/marks.ts names; held is a label there, and Linear can also end an issue as Canceled or Duplicate. */
+const states: Record<string, TicketStatus> = {
+  ...Object.fromEntries(STATUSES.filter(status => status !== "held").map(status => [marks.status(status), status])),
+  Canceled: "done", Duplicate: "done",
+};
 
 const id = z.string().min(1);
 const user = z.object({ id });
@@ -287,7 +288,7 @@ export class LinearTracker implements Tracker {
 
   private async create(repo: { owner: string; repo: string }, title: string, description: string, parentId?: string) {
     this.checkRepo(repo);
-    const input = { teamId: this.mapping.team, stateId: await this.stateId("Backlog"), title, description, parentId };
+    const input = { teamId: this.mapping.team, stateId: await this.stateId(marks.status("new")), title, description, parentId };
     const { issueCreate } = await this.api<{ issueCreate: { success: boolean; issue: z.infer<typeof node> } }>(queries.create, { input });
     if (!issueCreate.success) throw new Error("Linear creation failed");
     return this.ref(issueCreate.issue);

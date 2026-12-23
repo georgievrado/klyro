@@ -1410,6 +1410,55 @@ describe("the github check's token reads of track repos", () => {
     expect(fake.requests.some(r => r.path === "/repos/o/r")).toBe(true);
   });
 
+  describe("the linear check", () => {
+    const linear = { workspace: "example", prefix: "APP", team: "11111111-1111-4111-8111-111111111111", repo: "o/r" };
+    const signedIn = { viewer: { organization: { urlKey: "example" } }, team: { id: linear.team, key: "APP" } };
+    /** Every check with this key file and this answer of Linear's; `asked` counts the requests to it. */
+    async function linearCheck(options: { key?: string; mode?: number; answer?: () => Response; providers?: unknown } = {}) {
+      let asked = 0;
+      const d = await setup(fakeFetch({ "/repos/o/r": repo(true) }).fetch, []);
+      await writeFile(d.paths.configFile, JSON.stringify({ providers: options.providers ?? { tracker: "linear", linear } }));
+      if (options.key !== undefined) await writeFile(join(d.paths.configDir, "linear.key"), options.key, { mode: options.mode ?? 0o600 });
+      const linearFetch: typeof fetch = async () => {
+        asked += 1;
+        return (options.answer ?? (() => Response.json({ data: signedIn })))();
+      };
+      const results = await runDoctor({ ...d, linearFetch });
+      return { results, check: results.find((r) => r.name === "linear"), asked };
+    }
+
+    it("passes when the key reaches the configured workspace and team", async () => {
+      expect(await linearCheck({ key: "fake\n" })).toMatchObject({ check: { status: "ok" }, asked: 1 });
+    });
+
+    it("leaves a missing mapping to the config check, which names the fields", async () => {
+      const { results, check } = await linearCheck({ providers: { tracker: "linear" } });
+      expect(check).toBeUndefined();
+      expect(results.find((r) => r.name === "config")).toMatchObject({ status: "fail", detail: expect.stringContaining("providers.linear with workspace, prefix, team") });
+      expect(results.find((r) => r.name === "github")?.status).toBe("ok");
+    });
+
+    it.each([
+      ["no key file", {}, "Create a nonempty"],
+      ["an empty key", { key: "\n" }, "Create a nonempty"],
+      ["a key others can read", { key: "fake", mode: 0o644 }, "mode 0600"],
+      ["a key of two lines", { key: "fake\nsecond" }, "on one line"],
+    ])("fails on %s and asks Linear nothing", async (_, options, detail) => {
+      expect(await linearCheck(options)).toMatchObject({ check: { status: "fail", detail: expect.stringContaining(detail) }, asked: 0 });
+    });
+
+    it.each([
+      ["another workspace", () => Response.json({ data: { ...signedIn, viewer: { organization: { urlKey: "another" } } } }), "fail", "workspace, team UUID and prefix"],
+      ["another team", () => Response.json({ data: { ...signedIn, team: { id: linear.team, key: "ENG" } } }), "fail", "workspace, team UUID and prefix"],
+      ["a used up rate limit", () => new Response("", { status: 429 }), "warn", "not checked: Linear's rate limit is used up"],
+      ["HTTP 401", () => new Response("", { status: 401 }), "fail", "Linear denied access"],
+      ["HTTP 403", () => new Response("", { status: 403 }), "fail", "Linear denied access"],
+      ["HTTP 500", () => new Response("", { status: 500 }), "fail", "Could not read the Linear team"],
+    ])("reports %s", async (_, answer, status, detail) => {
+      expect((await linearCheck({ key: "fake", answer })).check).toMatchObject({ status, detail: expect.stringContaining(detail) });
+    });
+  });
+
   it("keeps today's detail when tracks.json cannot be read", async () => {
     const fake = fakeFetch({});
     const d = await deps({ env: { GITHUB_TOKEN: "fake-test-token" }, github: { fetch: fake.fetch, throttle: false }, now: NOW });

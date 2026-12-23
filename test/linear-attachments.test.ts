@@ -1,8 +1,12 @@
-import { chmod, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { inspect } from "node:util";
-import { tempDir } from "./helpers.js";
-import { linearKey, loadLinear } from "../src/linear/config.js";
+import { tempDir, tempPaths } from "./helpers.js";
+import { createCodeHosts } from "../src/codehost/registry.js";
+import { ConfigError, parseConfig } from "../src/config.js";
+import { parseTicketRef } from "../src/refs.js";
+import { createTrackers, trackerFor } from "../src/tracker/registry.js";
+import { linearKey, linearSetup } from "../src/linear/config.js";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { ChangeRefusedError } from "../src/codehost/codehost.js";
@@ -196,12 +200,29 @@ describe("linearQuery", () => {
   });
 });
 
-it("reads provider settings and refuses shared or symlinked API keys", async () => {
+it("leaves GitHub tickets alone while the Linear settings are bad, and says what is wrong at a Linear one", async () => {
+  const paths = await tempPaths();
+  const setup = (providers: Parameters<typeof linearSetup>[1]) => linearSetup(paths, providers);
+  const client = {} as GitHubClient;
+  const at = (linear?: ReturnType<typeof setup>) => {
+    const trackers = createTrackers(client, linear);
+    expect(trackerFor(trackers, parseTicketRef("o/r#1")).provider).toBe("github");
+    return () => trackerFor(trackers, ticket);
+  };
+  const good = parseConfig({ providers: { tracker: "linear", linear: mapping } }).providers;
+  expect(at(setup(new ConfigError(paths.configFile, "at providers.linear.team")))).toThrow(`${paths.configFile}: at providers.linear.team`);
+  expect(at(setup(parseConfig({}).providers))).toThrow(`${paths.configFile}: Linear tickets need providers.tracker "linear" and providers.linear with workspace, prefix, team`);
+  expect(at(setup(good))).toThrow(`Put the Linear API key in ${join(paths.configDir, "linear.key")}`);
+  await expect(createCodeHosts({ graphql: async () => ({ viewer: { login: "o" }, rateLimit: {} }) } as unknown as GitHubClient, setup(good)).github.changesClosing(ticket)).rejects.toThrow("Put the Linear API key in");
+  // A caller that passed no settings is at fault, not the owner.
+  expect(at()).toThrow("not in your settings");
+  await mkdir(paths.configDir, { recursive: true });
+  await writeFile(join(paths.configDir, "linear.key"), "fixture", { mode: 0o600 });
+  expect(at(setup(good))().provider).toBe("linear");
+});
+
+it("refuses shared or symlinked API keys", async () => {
   const dir = await tempDir();
-  await writeFile(join(dir, "config.json"), JSON.stringify({ providers: { tracker: "linear", linear: mapping } }));
-  expect(loadLinear(dir)).toEqual(mapping);
-  await writeFile(join(dir, "config.json"), JSON.stringify({ providers: { tracker: "linear", linear: { ...mapping, repo: "../other" } } }));
-  expect(() => loadLinear(dir)).toThrow("providers.linear");
   const key = join(dir, "linear.key");
   expect(linearKey(dir)).toBeUndefined();
   await writeFile(key, "fixture", { mode: 0o600 });

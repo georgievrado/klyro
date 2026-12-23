@@ -1,21 +1,19 @@
 import type { GitHubClient } from "../github/codehost.js";
 import { GitHubCodeHost } from "../github/codehost.js";
 import type { ChangeRef, ProviderId, TicketRef } from "../refs.js";
+import type { LinearSetup } from "../linear/config.js";
 import type { CodeHost } from "./codehost.js";
 
 /** One code host per provider id. */
 export type CodeHosts = Readonly<Record<ProviderId, CodeHost>>;
 
-/** `configDir` is where a Linear ticket's changes find the mapping and key; without it only GitHub tickets have changes. */
-export function createCodeHosts(client: GitHubClient, configDir?: string): CodeHosts {
-  if (configDir === undefined) return { github: new GitHubCodeHost(client) };
+/** `linear` gives the mapping and key a Linear ticket's changes are found with; without it only GitHub tickets have changes. */
+export function createCodeHosts(client: GitHubClient, linear?: LinearSetup): CodeHosts {
+  if (linear === undefined) return { github: new GitHubCodeHost(client) };
   // Loaded on the first Linear ticket, so an install without one reads nothing more.
   const links = async () => {
-    const [{ linearKey, loadLinear }, { LinearAttachments }] = await Promise.all([import("../linear/config.js"), import("../linear/attachments.js")]);
-    const mapping = loadLinear(configDir);
-    const key = linearKey(configDir);
-    if (mapping === undefined || key === undefined) throw new Error("Configure providers.linear and linear.key first");
-    return new LinearAttachments(mapping, key);
+    const { LinearAttachments } = await import("../linear/attachments.js");
+    return new LinearAttachments(linear.mapping(), linear.key());
   };
   return {
     github: new GitHubCodeHost(client, {
