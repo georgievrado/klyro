@@ -10,7 +10,7 @@ import { marksFor } from "../tracker/marks.js";
 import { StatusConflictError, TicketNotFoundError, type Tracker, type SetStatusOptions } from "../tracker/tracker.js";
 import { createHash } from "node:crypto";
 import { RESULT_MARKER } from "../tickets/brief.js";
-import type { Mapping } from "./config.js";
+import type { LinearSetup, Mapping } from "./config.js";
 import { linearRef } from "./refs.js";
 
 const marks = marksFor("linear");
@@ -96,7 +96,18 @@ export function commentId(uuid: string) {
 
 export class LinearTracker implements Tracker {
   readonly provider = "linear";
-  constructor(private readonly mapping: Mapping, private readonly cache: string, private readonly key: string, private readonly request = fetch) {}
+  constructor(private readonly setup: LinearSetup, private readonly request = fetch) {}
+
+  private settings: { mapping: Mapping; key: string } | undefined;
+
+  /** The mapping and the key, read together at the first use. A failure is not kept, so the next use reads them again. */
+  private read() {
+    return (this.settings ??= { mapping: this.setup.mapping(), key: this.setup.key() });
+  }
+
+  private get mapping() {
+    return this.read().mapping;
+  }
 
   private ref(n: z.infer<typeof node>) {
     if (n.team.id !== this.mapping.team) throw new Error(`${n.identifier} is not in the team of providers.linear`);
@@ -128,8 +139,8 @@ export class LinearTracker implements Tracker {
     };
   }
 
-  private api<T>(operation: LinearOperation<T>, variables: Record<string, unknown>): Promise<T> {
-    return linearQuery(this.key, operation, variables, this.request);
+  private async api<T>(operation: LinearOperation<T>, variables: Record<string, unknown>): Promise<T> {
+    return linearQuery(this.read().key, operation, variables, this.request);
   }
 
   private async detail(ref: TicketRef) {
@@ -223,7 +234,7 @@ export class LinearTracker implements Tracker {
   // body acknowledged by the API for this local owner and immutable issue ID.
   private receipt(d: Detail, viewer: string) {
     const hash = createHash("sha256").update(JSON.stringify([this.mapping, viewer, d.id])).digest("hex");
-    return join(this.cache, "linear-reviews", hash);
+    return join(this.setup.cacheDir, "linear-reviews", hash);
   }
 
   async writeBody(ref: TicketRef, body: string) {
@@ -231,7 +242,7 @@ export class LinearTracker implements Tracker {
     const d = await this.detail(ref);
     const updated = await this.update(d, { description: body });
     if (updated.description !== body) throw new Error("Linear changed the brief formatting. Review it again");
-    await ensurePrivateDir(join(this.cache, "linear-reviews"));
+    await ensurePrivateDir(join(this.setup.cacheDir, "linear-reviews"));
     await writeFileAtomic(this.receipt(updated, viewer), this.revision(updated));
   }
 

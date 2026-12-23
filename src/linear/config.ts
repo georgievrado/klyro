@@ -6,9 +6,6 @@ import type { KlyroConfig } from "../config.js";
 import type { KlyroPaths } from "../paths.js";
 import { parseRepoName } from "../github/refs.js";
 
-/** For a Linear ticket that reaches a tracker or code host made without a LinearSetup. */
-export const NO_SETUP = "This part of Klyro was started for GitHub tickets only. That is a fault in Klyro, not in your settings";
-
 /** What providers.linear holds, for messages. */
 export const MAPPING_FIELDS = "providers.linear with workspace, prefix, team (its UUID) and repo (owner/repo)";
 
@@ -32,6 +29,12 @@ export interface LinearSetup {
   key(): string;
   readonly cacheDir: string;
 }
+
+const notSetUp = (): never => {
+  throw new Error("This part of Klyro was started for GitHub tickets only. That is a fault in Klyro, not in your settings");
+};
+/** For a registry made without a LinearSetup: the first Linear ticket says so. */
+export const NO_SETUP: LinearSetup = { mapping: notSetUp, key: notSetUp, cacheDir: "" };
 
 /** `providers` is what loadConfig read, or the error it gave. */
 export function linearSetup(paths: Pick<KlyroPaths, "configDir" | "configFile" | "cacheDir">, providers: KlyroConfig["providers"] | Error): LinearSetup {

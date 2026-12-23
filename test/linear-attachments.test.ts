@@ -10,7 +10,7 @@ import { linearKey, linearSetup } from "../src/linear/config.js";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { ChangeRefusedError } from "../src/codehost/codehost.js";
-import { RateLimitedError } from "../src/tracker/tracker.js";
+import { RateLimitedError, TicketNotFoundError } from "../src/tracker/tracker.js";
 import { LinearAttachments } from "../src/linear/attachments.js";
 import { LinearHttpError, linearQuery } from "../src/linear/client.js";
 import { linearRef } from "../src/linear/refs.js";
@@ -216,18 +216,25 @@ it("leaves GitHub tickets alone while the Linear settings are bad, and says what
   const at = (linear?: ReturnType<typeof setup>) => {
     const trackers = createTrackers(client, linear);
     expect(trackerFor(trackers, parseTicketRef("o/r#1")).provider).toBe("github");
-    return () => trackerFor(trackers, ticket);
+    // The Linear tracker itself is always there to name or copy; only its methods read the settings.
+    const tracker = trackerFor({ ...trackers }, ticket);
+    expect(tracker.provider).toBe("linear");
+    return tracker.readTicket(ticket);
   };
   const good = parseConfig({ providers: { tracker: "linear", linear: mapping } }).providers;
-  expect(at(setup(new ConfigError(paths.configFile, "at providers.linear.team")))).toThrow(`${paths.configFile}: at providers.linear.team`);
-  expect(at(setup(parseConfig({}).providers))).toThrow(`${paths.configFile}: Linear tickets need providers.tracker "linear" and providers.linear with workspace, prefix, team`);
-  expect(at(setup(good))).toThrow(`Put the Linear API key in ${join(paths.configDir, "linear.key")}`);
+  await expect(at(setup(new ConfigError(paths.configFile, "at providers.linear.team")))).rejects.toThrow(`${paths.configFile}: at providers.linear.team`);
+  await expect(at(setup(parseConfig({}).providers))).rejects.toThrow(`${paths.configFile}: Linear tickets need providers.tracker "linear" and providers.linear with workspace, prefix, team`);
+  await expect(at(setup(good))).rejects.toThrow(`Put the Linear API key in ${join(paths.configDir, "linear.key")}`);
   await expect(createCodeHosts({ graphql: async () => ({ viewer: { login: "o" }, rateLimit: {} }) } as unknown as GitHubClient, setup(good)).github.changesClosing(ticket)).rejects.toThrow("Put the Linear API key in");
   // A caller that passed no settings is at fault, not the owner.
-  expect(at()).toThrow("not in your settings");
+  await expect(at()).rejects.toThrow("not in your settings");
   await mkdir(paths.configDir, { recursive: true });
+  // Settings put right are read again: the same tracker gets as far as the ticket.
+  const { linear: again } = createTrackers(client, setup(good));
+  const elsewhere = linearRef({ ...mapping, workspace: "another" }, "APP-42");
+  await expect(again.readTicket(elsewhere)).rejects.toThrow("Put the Linear API key in");
   await writeFile(join(paths.configDir, "linear.key"), "fixture", { mode: 0o600 });
-  expect(at(setup(good))().provider).toBe("linear");
+  await expect(again.readTicket(elsewhere)).rejects.toThrow(TicketNotFoundError);
 });
 
 it("refuses shared or symlinked API keys", async () => {

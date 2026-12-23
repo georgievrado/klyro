@@ -92,7 +92,7 @@ async function world() {
     }
   };
   return {
-    tracker: new LinearTracker(mapping, dir, "fixture", request), owner, seed, issues, dir,
+    tracker: new LinearTracker({ mapping: () => mapping, key: () => "fixture", cacheDir: dir }, request), owner, seed, issues, dir,
     commentAs(ref: TicketRef, login: string, body: string) {
       return { id: commentId(addComment(ticketShortId(ref), login, body).id) };
     },

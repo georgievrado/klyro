@@ -1,6 +1,5 @@
 import { z } from "zod";
-import { linearClosings } from "../linear/closing.js";
-import { type ChangeRef, formatChangeRef, formatTicketRef, type TicketRef, ticketRepo, ticketShortId } from "../refs.js";
+import { type ChangeRef, formatChangeRef, formatTicketRef, type TicketRef, ticketRepo } from "../refs.js";
 import { readIssues } from "./batch.js";
 import type { GitHubClient } from "./client.js";
 import { type GqlRollup, ROLLUP_CONTEXTS_FIELDS, newestCheckTime, newestEpoch, rollupChecks } from "./rollup.js";
@@ -29,7 +28,7 @@ const PULLS_PER_TICKET = 10;
  * PULLS_PER_TICKET pull requests of a ticket cost 12 points, even for a
  * ticket with none; for one pull request they cost one.
  */
-const PULL_DETAILS_QUERY = `
+export const PULL_DETAILS_QUERY = `
 query KlyroPullDetails($owner: String!, $repo: String!, $number: Int!, $withChecks: Boolean!, $checksApp: Int) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
@@ -230,8 +229,8 @@ const associatedListed = z.object({
 const associatedPull = associatedListed.extend({
   title: z.string(), body: z.string(), isCrossRepository: z.boolean(), closingIssuesReferences: z.object({ totalCount: z.number() }),
 });
-/** An open pull request as PULL_DETAILS_QUERY gives it. zod drops a key not named here, so a field added to that query is added here too. */
-const associatedDetails = associatedListed.extend({
+/** An open pull request as PULL_DETAILS_QUERY gives it. zod drops a key not named here, so test/pull-details.test.ts compares the two. */
+export const associatedDetails = associatedListed.extend({
   mergeable: z.string(), mergeStateStatus: z.string(), reviewDecision: z.string().nullable(),
   closingIssuesReferences: z.object({ totalCount: z.literal(0) }),
   commits: z.object({ nodes: z.array(z.object({ commit: z.object({
@@ -264,12 +263,21 @@ query KlyroAssociatedPull($owner: String!, $repo: String!, $number: Int!) {
   }
 }`;
 
-/** The pull requests Linear links to its tickets (src/linear/attachments.ts). */
-export interface LinearLinks {
-  /** Every pull request of the mapped repo attached to the ticket, closing it or not. */
-  attached(ticket: TicketRef): Promise<ReadonlyArray<{ readonly number: number; readonly url: string }>>;
-  /** Whether the pull request at `url` is attached to this ticket and no other. */
-  onlyTicket(ticket: TicketRef, url: string): Promise<boolean>;
+/** A pull request attached to a ticket of another tracker, by its number and the link the tracker holds. */
+export interface PullLink {
+  readonly number: number;
+  readonly url: string;
+}
+
+/** What says which pull requests belong to a ticket GitHub does not hold: its own tracker. */
+export interface TicketLinks {
+  /** Every pull request of the ticket's repo attached to it, closing it or not. */
+  attached(ticket: TicketRef): Promise<readonly PullLink[]>;
+  /**
+   * Whether the owner's pull request, read through `link`, closes the ticket.
+   * Throws a ChangeRefusedError for an open one that may close more than it.
+   */
+  closes(ticket: TicketRef, link: PullLink, pull: ListedChange & { title: string; body: string; closesGitHubIssue: boolean }): Promise<boolean>;
 }
 
 /** Whether GitHub says only that the pull request does not exist: it was deleted, or its author's account is gone. */
@@ -279,18 +287,15 @@ function pullIsMissing(error: unknown): boolean {
 }
 
 /**
- * The owner's pull requests that close a Linear ticket, open ones first,
- * without their checks and reviews. Linear says which pull requests are
- * attached; the title and body say whether one closes the ticket. One by
- * another author, from a fork, or that only mentions the ticket is left out.
- * An open one that may close more than this ticket throws a ChangeRefusedError.
- * A closed or merged one is not checked further, so an old one never blocks.
+ * The owner's pull requests that close a ticket GitHub does not hold, open
+ * ones first, without their checks and reviews. `links` names the candidates
+ * and judges each one. One by another author or from a fork is left out.
  */
-export async function fetchAssociatedChanges(client: GitHubClient, ticket: TicketRef, owner: string, links: LinearLinks): Promise<ListedChange[]> {
+export async function fetchAssociatedChanges(client: GitHubClient, ticket: TicketRef, owner: string, links: TicketLinks): Promise<ListedChange[]> {
   const at = parseRepo(ticketRepo(ticket));
-  const id = ticketShortId(ticket);
   const changes: ListedChange[] = [];
-  for (const { number, url } of await links.attached(ticket)) {
+  for (const link of await links.attached(ticket)) {
+    const { number } = link;
     const data = await client.graphql<unknown>(ASSOCIATED_PULL_QUERY, { ...at, number }).catch((error: unknown) => {
       if (pullIsMissing(error)) return { repository: { pullRequest: null } };
       throw error;
@@ -299,23 +304,9 @@ export async function fetchAssociatedChanges(client: GitHubClient, ticket: Ticke
     if (!read.success) throw new Error(`GitHub did not give pull request ${ticketRepo(ticket)}#${number} in full; it is read again next time`);
     const pull = read.data.repository.pullRequest;
     if (pull === null || pull.isCrossRepository || pull.author?.login.toLowerCase() !== owner.toLowerCase()) continue;
-    const closes = new Set([...linearClosings(pull.title, ticket), ...linearClosings(pull.body, ticket)]);
-    if (!closes.has(id)) continue;
     const change = toListed(pull);
-    const mapped = pull.number === number && pull.repository.nameWithOwner.toLowerCase() === ticketRepo(ticket).toLowerCase();
-    if (change.state !== "open") {
-      if (!mapped) continue;
-    } else {
-      const refuse = (reason: string) => new ChangeRefusedError(change.ref, change.headSha, reason);
-      if (!mapped) throw refuse(`is not in ${ticketRepo(ticket)}, the repo mapped for ${id}; check providers.linear.repo`);
-      if (pull.closingIssuesReferences.totalCount > 0) throw refuse(`closes ${id} and also a GitHub issue; a PR closes only its own ticket, so take the GitHub closing line out of its body`);
-      const other = [...closes].find((c) => c !== id);
-      if (other !== undefined) throw refuse(`closes ${id} and also ${other}; a PR closes only its own ticket, so reword its title and body to close one`);
-      if (!(await links.onlyTicket(ticket, url))) {
-        throw refuse(`closes ${id} but Linear does not link it to ${id} alone; unlink it from every other Linear issue, and keep other issue ids out of its branch name, title and body`);
-      }
-    }
-    changes.push(change);
+    const { title, body, closingIssuesReferences } = pull;
+    if (await links.closes(ticket, link, { ...change, title, body, closesGitHubIssue: closingIssuesReferences.totalCount > 0 })) changes.push(change);
   }
   return changes.sort(openFirst);
 }
@@ -325,7 +316,7 @@ export async function fetchAssociatedPulls(
   client: GitHubClient,
   ticket: TicketRef,
   owner: string,
-  links: LinearLinks,
+  links: TicketLinks,
   options: { checksApp?: number | null } = {},
 ): Promise<LinkedPull[]> {
   const pulls: LinkedPull[] = [];

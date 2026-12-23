@@ -18,7 +18,7 @@ GitHub's implementations are `src/github/tracker.ts`, `src/github/codehost.ts`, 
 - Add the code host to `createCodeHosts` in `src/codehost/registry.ts`.
 - Add the repo access to `repoAccess` in `src/codehost/access.ts`.
 
-Config's `providers.tracker` also accepts `linear` with a `providers.linear` mapping. Both registries get the mapping and the owner-only key as a `LinearSetup` (`src/linear/config.ts`), read at the first Linear ticket. The code host settings `providers.codeHost` and `providers.repoCodeHosts` still accept only GitHub. See `src/linear/tracker.ts` for issue operations and `src/linear/attachments.ts` and `src/linear/closing.ts` for matching Linear issues to GitHub pull requests.
+Config's `providers.tracker` also accepts `linear` with a `providers.linear` mapping. Both registries get the mapping and the owner-only key as a `LinearSetup` (`src/linear/config.ts`), read when a method is first called for a Linear ticket. The code host settings `providers.codeHost` and `providers.repoCodeHosts` still accept only GitHub. See `src/linear/tracker.ts` for issue operations. The GitHub code host reads pull requests by number and imports nothing from `src/linear`: `src/linear/attachments.ts` names the candidates and says which of them close an issue, by the words `src/linear/closing.ts` finds.
 
 ## Pass the contract suites
 

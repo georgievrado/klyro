@@ -2,30 +2,20 @@ import type { Clock } from "../clock.js";
 import { type GitHubClient, GitHubTracker, githubReadCache } from "../github/tracker.js";
 import { type LinearSetup, NO_SETUP } from "../linear/config.js";
 import { LinearTracker } from "../linear/tracker.js";
-import type { TicketRef } from "../refs.js";
+import type { TicketRef, TrackerId } from "../refs.js";
 import type { ReadCache, Tracker } from "./tracker.js";
 
 /** One tracker per provider id; every ref names the provider that holds it. */
-export type Trackers = Readonly<{ github: Tracker; linear?: Tracker }>;
+export type Trackers = Readonly<Record<TrackerId, Tracker>>;
 
-/** `linear` is read at the first Linear ticket. */
-export function createTrackers(client: GitHubClient, linear?: LinearSetup): Trackers {
-  const github = new GitHubTracker(client);
-  if (linear === undefined) return { github };
-  let made: Tracker | undefined;
-  return {
-    github,
-    get linear() {
-      return (made ??= new LinearTracker(linear.mapping(), linear.cacheDir, linear.key()));
-    },
-  };
+/** The Linear tracker reads `linear` when one of its methods is called, so bad Linear settings stop no GitHub ticket. */
+export function createTrackers(client: GitHubClient, linear: LinearSetup = NO_SETUP): Trackers {
+  return { github: new GitHubTracker(client), linear: new LinearTracker(linear) };
 }
 
 /** The tracker that holds `ref`: the one way callers reach a tracker. */
 export function trackerFor(trackers: Trackers, ref: TicketRef): Tracker {
-  const tracker = trackers[ref.provider];
-  if (!tracker) throw new Error(NO_SETUP);
-  return tracker;
+  return trackers[ref.provider];
 }
 
 /** The cache of tracker reads in cacheDir. GitHub's is the only read cache until a second tracker (#161). */
