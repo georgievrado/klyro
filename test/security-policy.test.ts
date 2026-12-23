@@ -52,8 +52,13 @@ const deps = (raw: unknown, sandbox: ReturnType<typeof host> | undefined) =>
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 const expected = (name: string) => readFileSync(join(import.meta.dirname, "fixtures", "claude-settings", `${name}.json`), "utf8");
 
-/** The fixture with ADDED_EXCLUDED put in, each after an entry the fixture must hold once; settings with no sandbox block hold none of them. */
-function withAdded(fixture: string): string {
+/** The one deny rule added since that commit: a Linear brief review receipt, after the repo memory's rules, by each name of the state folder. */
+const MEMORY_RULES = /(?: {6}"Edit\(\/\/[^"]*\/memory\/\*\*\)",\n)+/;
+const withReceipts = (fixture: string): string => fixture.replace(MEMORY_RULES, (rules) => rules + rules.replaceAll("/memory/**", "/cache/linear-reviews/**"));
+
+/** The fixture with the added deny rule and ADDED_EXCLUDED put in, each after an entry the fixture must hold once; settings with no sandbox block hold none of ADDED_EXCLUDED. */
+function withAdded(base: string): string {
+  const fixture = withReceipts(base);
   if (!fixture.includes('"excludedCommands"')) return fixture;
   return ADDED_EXCLUDED.reduce((text, [after, added]) => {
     const line = `      "${after}",\n`;
@@ -63,7 +68,7 @@ function withAdded(fixture: string): string {
   }, fixture);
 }
 
-/** Fails when the fixture is not the base commit's own, then with the JSON diff when the bytes differ from it plus ADDED_EXCLUDED. */
+/** Fails when the fixture is not the base commit's own, then with the JSON diff when the bytes differ from it plus what was added since. */
 function matchesBaseCommit(name: string, settings: Record<string, unknown>): void {
   // The fixture is the base commit's own output: its hash is the literal.
   expect(sha256(expected(name)), `${name} fixture`).toBe(BASE_COMMIT_SHA256[name]);

@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { buildProgram } from "../src/cli.js";
 import { closingReferences, hasClosingLine } from "../src/github/closing.js";
 import { CHECK_KINDS, QUALITY_END, QUALITY_START } from "../src/quality/report.js";
-import { formatTicketRef, parseTicketRef } from "../src/refs.js";
+import { formatTicketRef, parseChangeRef, parseTicketRef } from "../src/refs.js";
 import { openOwnChange, type OwnChangeHost } from "../src/sessions/own-change.js";
 import { SessionRegistry, type SessionRecord } from "../src/sessions/registry.js";
 import { FakeGitHub, type FakePull } from "./fake-github.js";
@@ -532,5 +532,43 @@ describe("closingReferences", () => {
       return performance.now() - start;
     });
     expect(Math.min(...times)).toBeLessThan(1_000);
+  });
+});
+
+describe("klyro change open for a Linear ticket", () => {
+  const LINEAR = "linear:example:o/r:APP-42";
+  async function open(title: string, body: string) {
+    const w = await world({ record: { ref: LINEAR }, env: { KLYRO_REF: LINEAR } });
+    const drafts: unknown[] = [];
+    const host: OwnChangeHost = {
+      owner: async () => "owner",
+      openChangesFrom: async () => [],
+      changesClosingEach: async () => [{ status: "fulfilled", value: [] }],
+      openDraftChange: async (_, draft) => {
+        drafts.push(draft);
+        return parseChangeRef("o/r#3");
+      },
+    };
+    await w.write(body);
+    const run = openOwnChange({ env: w.env, stateDir: w.paths.stateDir, cwd: w.worktree, host: async () => host }, { title, bodyFile: "b.md" });
+    return { run, drafts };
+  }
+
+  it("opens one whose body holds the line Linear closes the ticket by", async () => {
+    const { run, drafts } = await open(TITLE, "Adds y.\n\nFixes APP-42\n");
+    expect(await run).toContain("Opened o/r#3 as a draft");
+    expect(drafts).toHaveLength(1);
+  });
+
+  it.each([
+    ["no closing line", TITLE, "Part of APP-42\n", 'no line that holds only "Fixes APP-42"'],
+    ["the line of a longer id", TITLE, "Fixes APP-421\n", "also closes APP-421"],
+    ["another issue closed too", TITLE, "Fixes APP-42\n\nCloses APP-7\n", "also closes APP-7"],
+    ["a GitHub issue closed too", TITLE, "Fixes APP-42\n\nCloses #7\n", "also closes o/r#7"],
+    ["a title that closes an issue", "Fix APP-42", "Fixes APP-42\n", "the title closes APP-42"],
+  ])("refuses %s", async (_, title, body, message) => {
+    const { run, drafts } = await open(title, body);
+    expect(await failure(run)).toContain(message);
+    expect(drafts).toEqual([]);
   });
 });

@@ -51,6 +51,8 @@ export interface RefCodec {
   pathSegments(key: string): string[];
   /** The key `pathSegments` made, or undefined for folder names the parser would refuse. */
   fromPathSegments(segments: readonly string[]): string | undefined;
+  /** The line of a change's body that closes the ticket when the change merges. */
+  closingLine(key: string): string;
   ticketUrl(key: string): string;
   changeUrl(key: string): string;
   /** The URL as given when it is a CI run page of the ref's own repository (names ignore case); undefined otherwise. */
@@ -143,6 +145,20 @@ export function ticketPathSegments(ref: TicketRef): string[] {
 export function ticketFromPathSegments(provider: TrackerId, segments: readonly string[]): TicketRef | undefined {
   const key = CODECS[provider].fromPathSegments(segments);
   return key === undefined ? undefined : { kind: "ticket", provider, key };
+}
+
+/**
+ * The ticket whose working folder is at, or holds, the path of these folder
+ * names, whichever tracker it is in: `<owner>/<repo>/<n>` for GitHub,
+ * `<owner>/<repo>/<workspace>/<ID>` for Linear.
+ */
+export function ticketAtPath(segments: readonly string[]): TicketRef | undefined {
+  return ticketFromPathSegments("github", segments.slice(0, 3)) ?? ticketFromPathSegments("linear", segments.slice(0, 4));
+}
+
+/** The line a change's body holds on its own to close the ticket when the change merges. */
+export function ticketClosingLine(ref: TicketRef): string {
+  return codec(ref).closingLine(ref.key);
 }
 
 export function ticketUrl(ref: TicketRef): string {

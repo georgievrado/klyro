@@ -282,6 +282,16 @@ describe("the docker sweep's session for a worktree path", () => {
   });
 });
 
+describe("a Linear ticket's worktree path", () => {
+  it("names its worker's session to the docker sweep, and any other folder none", () => {
+    const docker = new DockerJanitor(noRun, ["/wt"]);
+    const session = SessionService.nameFor("worker", parseTicketRef("linear:acme:o/r:APP-42"));
+    expect(docker.sessionForPath("/wt/o/r/acme/APP-42")).toBe(session);
+    expect(docker.sessionForPath("/wt/o/r/acme/APP-42/packages/web")).toBe(session);
+    for (const path of ["/wt/o/r/acme", "/wt/o/r/acme/notes", "/wt/o/r/acme/app-42", "/elsewhere/o/r/acme/APP-42"]) expect(docker.sessionForPath(path), path).toBeUndefined();
+  });
+});
+
 describe("a worker's KLYRO_REF", () => {
   /** A worker record for o/r#2, as test/worker-report.test.ts builds it. */
   async function workerWorld() {

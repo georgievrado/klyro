@@ -2,60 +2,174 @@ import { chmod, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tempDir } from "./helpers.js";
 import { linearKey, loadLinear } from "../src/linear/config.js";
-import { expect, it } from "vitest";
-import { associatedPulls } from "../src/linear/attachments.js";
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
+import { ChangeRefusedError } from "../src/codehost/codehost.js";
+import { RateLimitedError } from "../src/tracker/tracker.js";
+import { LinearAttachments, linearQuery } from "../src/linear/attachments.js";
 import { linearRef } from "../src/linear/refs.js";
 import { GitHubCodeHost, type GitHubClient } from "../src/github/codehost.js";
 
 const mapping = { workspace: "example", prefix: "APP", team: "11111111-1111-4111-8111-111111111111", repo: "owner/app" };
 const ticket = linearRef(mapping, "APP-42");
 const identity = { identifier: "APP-42", team: { id: mapping.team } };
-const url = "https://github.com/owner/app/pull/81";
+const pull = (number: number) => `https://github.com/owner/app/pull/${number}`;
 const pageInfo = { hasNextPage: false, endCursor: null };
-const link = { url, sourceType: "github" };
-function mock(links = [identity], workspace = mapping.workspace) {
-  return (async (_url, init) => {
+
+/** Linear's API: the ticket's attached pull requests over two pages, and the issues each one is attached to. */
+function linear(options: { attached?: number[]; issues?: Record<number, unknown[]>; workspace?: string; answer?: () => Response } = {}) {
+  const queries: string[] = [];
+  const request = (async (_url, init) => {
     const { query, variables } = JSON.parse(String(init?.body));
+    queries.push(query);
+    if (options.answer !== undefined) return options.answer();
     if (query.includes("attachmentsForURL")) {
-      expect(variables.url).toBe(url);
-      return Response.json({ data: { attachmentsForURL: { nodes: links.map(issue => ({ issue })), pageInfo } } });
+      const issues = options.issues?.[Number(variables.url.split("/").at(-1))] ?? [identity];
+      return Response.json({ data: { attachmentsForURL: { nodes: issues.map(issue => ({ issue })), pageInfo } } });
     }
     expect(variables.id).toBe(identity.identifier);
+    const links = (options.attached ?? [81]).map(number => ({ url: pull(number), sourceType: "github" }));
     const attachments = variables.after === "next"
-      ? { nodes: [link, link], pageInfo }
-      : { nodes: [{ ...link, url: url.replace("owner", "other") }, { ...link, sourceType: "custom" },
-          { ...link, url: url + "/files" }], pageInfo: { hasNextPage: true, endCursor: "next" } };
-    return Response.json({ data: { viewer: { organization: { urlKey: workspace } }, issue: { ...identity, attachments } } });
+      ? { nodes: [...links, ...links], pageInfo }
+      : { nodes: [{ url: "https://github.com/other/app/pull/81", sourceType: "github" }, { url: pull(81), sourceType: "custom" },
+          { url: pull(81) + "/files", sourceType: "github" }], pageInfo: { hasNextPage: true, endCursor: "next" } };
+    return Response.json({ data: { viewer: { organization: { urlKey: options.workspace ?? mapping.workspace } }, issue: { ...identity, attachments } } });
   }) as typeof fetch;
+  return { request, queries };
 }
-function host(overrides = {}) {
+
+const listed = {
+  isDraft: false, mergedAt: null, baseRefName: "main", state: "OPEN", headRefName: "custom/feature", headRefOid: "abc", author: { login: "owner" },
+  repository: { nameWithOwner: "owner/app", defaultBranchRef: { name: "main" } }, closingIssuesReferences: { totalCount: 0 },
+};
+const details = {
+  reviewDecision: null, mergeStateStatus: "CLEAN", mergeable: "MERGEABLE", commits: { nodes: [] },
+  reviewThreads: { pageInfo, nodes: [] }, latestOpinionatedReviews: { pageInfo, nodes: [] }, timelineItems: { nodes: [] },
+};
+
+/** A code host over a fake GitHub that holds `pulls` by number, each over an open pull request of the owner's that closes the ticket. */
+function world(pulls: Record<number, Record<string, unknown>> = { 81: {} }, options: Omit<NonNullable<Parameters<typeof linear>[0]>, "attached"> = {}) {
+  const github: string[] = [];
   const graphql = async (query: string, variables: Record<string, unknown>) => {
-    expect(query).toContain("pullRequest(number:");
-    expect(variables).toMatchObject({ number: 81, owner: "owner", repo: "app", withChecks: true, checksApp: 7 });
-    return { repository: { pullRequest: {
-      number: 81, url, isDraft: false, mergedAt: null, baseRefName: "main", reviewDecision: null,
-      reviewThreads: { pageInfo, nodes: [] }, latestOpinionatedReviews: { pageInfo, nodes: [] }, state: "OPEN", mergeStateStatus: "CLEAN", mergeable: "MERGEABLE", headRefName: "custom/feature", headRefOid: "abc", author: { login: "owner" },
-      repository: { nameWithOwner: "owner/app", defaultBranchRef: { name: "main" } },
-      commits: { nodes: [] }, isCrossRepository: false, closingIssuesReferences: { totalCount: 0 }, ...overrides,
-    } } };
+    github.push(/query (\w+)/.exec(query)?.[1] ?? query);
+    if (query.includes("rateLimit")) return { viewer: { login: "Owner" }, rateLimit: { remaining: 5000, limit: 5000, resetAt: "" } };
+    expect(variables).toMatchObject({ owner: "owner", repo: "app" });
+    const number = Number(variables.number);
+    const own = { number, url: pull(number), title: "Add y", body: "Adds y.\n\nFixes APP-42\n", isCrossRepository: false, ...listed, ...details, ...pulls[number] };
+    return { repository: { pullRequest: own } };
   };
-  return new GitHubCodeHost({ graphql } as unknown as GitHubClient, ref => associatedPulls(ref, mapping, "fixture", mock()));
+  const api = linear({ ...options, attached: Object.keys(pulls).map(Number) });
+  const host = new GitHubCodeHost({ graphql } as unknown as GitHubClient, new LinearAttachments(mapping, "fixture", api.request));
+  return { host, github, linear: api.queries, closing: () => host.changesClosing(ticket, { checksApp: 7 }) };
 }
-it("matches native GitHub attachments across pages regardless of branch and reads checks from GitHub", async () => {
-  expect(await host().changesClosing(ticket, { checksApp: 7 })).toMatchObject([{ url, state: "open", closesCount: 1 }]);
+const numbers = (changes: ReadonlyArray<{ ref: { key: string } }>) => changes.map(c => c.ref.key);
+
+describe("a Linear ticket's pull requests", () => {
+  it("finds the owner's one across attachment pages regardless of branch, and reads its checks from GitHub", async () => {
+    const w = world();
+    expect(await w.closing()).toMatchObject([{ url: pull(81), state: "open", closesCount: 1 }]);
+    expect(numbers(await w.closing())).toEqual(["owner/app#81"]);
+  });
+
+  it("takes only a pull request whose title or body closes this ticket", async () => {
+    for (const body of ["Part of APP-42", "Related to APP-42", "Refs APP-42", "", "Fixes APP-421", "Fixes APP-4", "Fixes ENG-42", "Fixes APP-7"]) {
+      const w = world({ 81: { body } });
+      expect(await w.closing(), body).toEqual([]);
+      // A mention is not checked any further, so nothing about it can block.
+      expect(w.linear.some(q => q.includes("attachmentsForURL")), body).toBe(false);
+    }
+    expect(numbers(await world({ 81: { body: "Fixes ENG-1, APP-42" } }).closing())).toEqual(["owner/app#81"]);
+    expect(numbers(await world({ 81: { title: "Fix APP-42: add y", body: "" } }).closing())).toEqual(["owner/app#81"]);
+  });
+
+  it("leaves out another author's, a fork's and a closed one before the strict checks, so none blocks the current one", async () => {
+    const broken = { closingIssuesReferences: { totalCount: 1 }, body: "Fixes APP-42, APP-7" };
+    const w = world(
+      { 78: { ...broken, author: { login: "someone" } }, 79: { ...broken, isCrossRepository: true }, 80: { ...broken, state: "CLOSED" }, 81: {}, 82: { ...broken, author: null } },
+      { issues: { 78: [], 79: [], 80: [], 82: [] } },
+    );
+    const found = await w.closing();
+    expect(found.map(p => [p.ref.key, p.state])).toEqual([["owner/app#81", "open"], ["owner/app#80", "closed"]]);
+  });
+
+  it("refuses an ambiguous open or merged one of the owner's, with the pull request, the reason and what to do", async () => {
+    const other = { ...identity, identifier: "APP-43" };
+    const cases: Array<[Record<string, unknown>, unknown[] | undefined, string]> = [
+      [{ closingIssuesReferences: { totalCount: 1 } }, undefined, "also a GitHub issue"],
+      [{ body: "Fixes APP-42 and APP-43" }, undefined, "closes APP-42 and also APP-43"],
+      [{}, [], "Linear does not link it to APP-42 alone"],
+      [{}, [identity, other], "Linear does not link it to APP-42 alone"],
+      [{}, [other], "Linear does not link it to APP-42 alone"],
+      [{ repository: { nameWithOwner: "owner/other", defaultBranchRef: null } }, undefined, "check providers.linear.repo"],
+    ];
+    for (const state of ["OPEN", "MERGED"]) {
+      for (const [overrides, issues, reason] of cases) {
+        const error = await world({ 81: { ...overrides, state } }, issues === undefined ? {} : { issues: { 81: issues } }).closing().then(() => undefined, (e: unknown) => e);
+        expect(error, reason).toBeInstanceOf(ChangeRefusedError);
+        expect((error as Error).message).toContain(reason);
+        expect((error as Error).message).toMatch(/^owner\/\w+#81 /);
+      }
+    }
+  });
+
+  it("does not take a partial answer for a whole one", async () => {
+    for (const overrides of [
+      { title: undefined }, { latestOpinionatedReviews: { nodes: [{ state: "APPROVED" }] } }, { reviewThreads: { nodes: [{ isResolved: true }] } },
+      { commits: { nodes: [{ commit: { oid: "abc", statusCheckRollup: null, status: null } }] } }]) {
+      await expect(world({ 81: overrides }).closing()).rejects.toThrow("in full");
+    }
+    const cut = { nodes: [], pageInfo: { hasNextPage: true } };
+    for (const overrides of [{ reviewThreads: cut }, { latestOpinionatedReviews: cut }]) await expect(world({ 81: overrides }).closing()).rejects.toThrow("more than 100");
+    await expect(world({ 81: {} }, { workspace: "another" }).closing()).rejects.toThrow("identity changed");
+    await expect(world({ 81: {} }, { answer: () => Response.json({ errors: [{}], data: {} }) }).closing()).rejects.toThrow("partial data");
+  });
+
+  it("does not fail the checks for a cancelled run another run took over, and keeps who reviewed", async () => {
+    const run = (conclusion: string, at: string) => ({
+      __typename: "CheckRun", name: "AI review", status: "COMPLETED", conclusion, startedAt: at, completedAt: at,
+      checkSuite: { app: { databaseId: 15368 }, workflowRun: { event: "pull_request_target", workflow: { databaseId: 1 } } },
+    });
+    const commits = (nodes: unknown[]) => ({ nodes: [{ commit: {
+      oid: "abc", status: null, checkSuites: { totalCount: 0, nodes: [] }, statusCheckRollup: { state: "FAILURE", contexts: { pageInfo: { hasNextPage: false }, nodes } },
+    } }] });
+    const cancelled = run("CANCELLED", "2026-12-13T10:00:00Z");
+    const [taken] = await world({ 81: { commits: commits([cancelled, run("SUCCESS", "2026-12-13T10:01:00Z")]) } }).closing();
+    expect(taken?.checks).toBe("success");
+    const [alone] = await world({ 81: { commits: commits([cancelled]) } }).closing();
+    expect(alone?.checks).toBe("failure");
+    // A cancelled run a bot's review came after does not count either: that needs the reviewer's __typename.
+    const review = (kind: string) => ({ pageInfo, nodes: [{ id: "R", submittedAt: "2026-12-13T10:05:00Z", state: "APPROVED", author: { __typename: kind, login: "reviewer" }, commit: { oid: "abc" } }] });
+    const [bot] = await world({ 81: { commits: commits([cancelled]), latestOpinionatedReviews: review("Bot") } }).closing();
+    expect(bot?.checks).toBe("success");
+    const [user] = await world({ 81: { commits: commits([cancelled]), latestOpinionatedReviews: review("User") } }).closing();
+    expect(user?.checks).toBe("failure");
+  });
+
+  it("lists them without reading checks, each ticket on its own", async () => {
+    const w = world({ 81: {}, 80: { state: "MERGED", mergedAt: "2026-12-13T10:00:00Z" } });
+    const [one, bad] = await w.host.changesClosingEach([ticket, linearRef({ ...mapping, workspace: "another" }, "APP-42")]);
+    expect(one).toMatchObject({ status: "fulfilled", value: [{ url: pull(81), state: "open" }, { url: pull(80), state: "merged" }] });
+    expect(bad?.status).toBe("rejected");
+    expect(w.github).not.toContain("KlyroPullDetails");
+    expect(w.github.filter(q => q !== "KlyroAssociatedPull")).toHaveLength(1);
+  });
 });
-it("refuses ambiguous, missing or mismatched reverse links, wrong workspaces and partial responses", async () => {
-  for (const request of [mock([]), mock([identity, identity]), mock([{ ...identity, identifier: "APP-43" }]),
-    mock([identity], "another"), (async () => Response.json({ errors: [{}], data: {} })) as typeof fetch])
-    await expect(associatedPulls(ticket, mapping, "fixture", request)).rejects.toThrow();
-});
-it("rejects foreign repositories, forks, different numbers and mixed GitHub closures", async () => {
-  for (const overrides of [
-    { reviewThreads: { nodes: [], pageInfo: { hasNextPage: true } } }, { latestOpinionatedReviews: { nodes: [], pageInfo: { hasNextPage: true } } },
-    { repository: { nameWithOwner: "owner/other" } }, { number: 42 }, { isCrossRepository: true },
-    { latestOpinionatedReviews: { nodes: [{ state: "APPROVED" }] } }, { reviewThreads: { nodes: [{ isResolved: true }] } },
-    { commits: { nodes: [{ commit: { oid: "abc", checkSuites: {} } }] } }, { closingIssuesReferences: { totalCount: 1 } }])
-    await expect(host(overrides).changesClosing(ticket, { checksApp: 7 })).rejects.toThrow("exclusive");
+
+describe("linearQuery", () => {
+  const ask = (answer: () => Response) => linearQuery("fixture", "query {}", {}, z.object({}), linear({ answer }).request);
+
+  it("says Linear is rate limited on HTTP 429, or on its RATELIMITED code whatever the status", async () => {
+    const limited = { errors: [{ message: "Rate limit exceeded", extensions: { code: "RATELIMITED" } }] };
+    for (const answer of [() => new Response("slow down", { status: 429 }), () => Response.json(limited, { status: 400 }), () => Response.json(limited)]) {
+      const error = await ask(answer).then(() => undefined, (e: unknown) => e);
+      expect(error).toBeInstanceOf(RateLimitedError);
+    }
+    await expect(ask(() => new Response("", { status: 429, headers: { "Retry-After": "30" } }))).rejects.toThrow("try again in 30 seconds");
+  });
+
+  it("keeps the status of any other failure", async () => {
+    await expect(ask(() => new Response("no", { status: 401 }))).rejects.toThrow(/^Linear HTTP 401$/);
+  });
 });
 
 it("reads provider settings and refuses shared or symlinked API keys", async () => {

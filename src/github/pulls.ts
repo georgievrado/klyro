@@ -1,11 +1,12 @@
 import { z } from "zod";
-import { type ChangeRef, formatChangeRef, formatTicketRef, type TicketRef, ticketRepo } from "../refs.js";
+import { linearClosings } from "../linear/closing.js";
+import { type ChangeRef, formatChangeRef, formatTicketRef, type TicketRef, ticketRepo, ticketShortId } from "../refs.js";
 import { readIssues } from "./batch.js";
 import type { GitHubClient } from "./client.js";
 import { type GqlRollup, ROLLUP_CONTEXTS_FIELDS, newestCheckTime, newestEpoch, rollupChecks } from "./rollup.js";
-import { changeFromParts, githubParts, refFromNameWithOwner } from "./refs.js";
+import { changeFromParts, githubParts, parseRepo, refFromNameWithOwner } from "./refs.js";
 import type { PullFile } from "../pipeline/dependencies.js";
-import { BranchNotFoundError, ChangeMaybeMadeError } from "../codehost/codehost.js";
+import { BranchNotFoundError, ChangeMaybeMadeError, ChangeRefusedError } from "../codehost/codehost.js";
 import type { ChangeCheck, ChangeChecks, ChangeRead, CheckRunSummary, CommitStatus, DraftChange, FindingThread, FindingThreadsRead, LinkedPull, ListedChange, MergeState, OpenChange, ReviewDecision, ReviewSnapshot, ReviewThread, HeadChecks } from "../codehost/codehost.js";
 
 export type { CheckRunSummary, ChecksState, CommitStatus, LinkedPull, MergeState, ReviewDecision, ReviewThread } from "../codehost/codehost.js";
@@ -42,7 +43,6 @@ query KlyroPullDetails($owner: String!, $repo: String!, $number: Int!, $withChec
         } } } }
       closingIssuesReferences(first: 1) { totalCount }
       latestOpinionatedReviews(first: 100, writersOnly: true) { pageInfo { hasNextPage } nodes { id submittedAt state author { __typename login } commit { oid } } }
-      isCrossRepository
       reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved comments(first: 1) { nodes { author { __typename login } } } } }
       timelineItems(last: 1, itemTypes: [READY_FOR_REVIEW_EVENT, REVIEW_DISMISSED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT, REOPENED_EVENT]) { nodes {
         ... on ReadyForReviewEvent { createdAt } ... on ReviewDismissedEvent { createdAt } ... on HeadRefForcePushedEvent { createdAt }
@@ -201,7 +201,18 @@ function toListed(node: GqlListed): ListedChange {
   };
 }
 
-const actor = z.object({ login: z.string() }).nullable();
+const finding = z.object({ __typename: z.string(), login: z.string() }).nullable();
+const time = z.string().nullable();
+const rollupContext = z.discriminatedUnion("__typename", [
+  z.object({
+    __typename: z.literal("CheckRun"), name: z.string(), status: z.string(), conclusion: z.string().nullable(), startedAt: time, completedAt: time,
+    checkSuite: z.object({
+      app: z.object({ databaseId: z.number().nullable() }).nullable(),
+      workflowRun: z.object({ event: z.string(), workflow: z.object({ databaseId: z.number().nullable() }) }).nullable(),
+    }).nullable(),
+  }),
+  z.object({ __typename: z.literal("StatusContext"), state: z.string(), createdAt: time }),
+]);
 const suites = z.object({
   totalCount: z.number(), nodes: z.array(z.object({
     app: z.object({ databaseId: z.number().nullable() }).nullable(),
@@ -210,43 +221,121 @@ const suites = z.object({
     })) }),
   })),
 });
-const associatedPull = z.object({
+const associatedListed = z.object({
   number: z.number().int().positive(), url: z.url(), state: z.enum(["OPEN", "CLOSED", "MERGED"]),
-  isDraft: z.boolean(), mergedAt: z.string().nullable(), headRefName: z.string(), headRefOid: z.string().min(1),
-  baseRefName: z.string(), mergeable: z.string(), mergeStateStatus: z.string(), reviewDecision: z.string().nullable(),
+  isDraft: z.boolean(), mergedAt: z.string().nullable(), headRefName: z.string(), headRefOid: z.string().min(1), baseRefName: z.string(),
   repository: z.object({ nameWithOwner: z.string(), defaultBranchRef: z.object({ name: z.string() }).nullable() }),
-  author: actor, isCrossRepository: z.literal(false), closingIssuesReferences: z.object({ totalCount: z.literal(0) }),
+  author: z.object({ login: z.string() }).nullable(),
+});
+const associatedPull = associatedListed.extend({
+  title: z.string(), body: z.string(), isCrossRepository: z.boolean(), closingIssuesReferences: z.object({ totalCount: z.number() }),
+});
+/** An open pull request as PULL_DETAILS_QUERY gives it. zod drops a key not named here, so a field added to that query is added here too. */
+const associatedDetails = associatedListed.extend({
+  mergeable: z.string(), mergeStateStatus: z.string(), reviewDecision: z.string().nullable(),
+  closingIssuesReferences: z.object({ totalCount: z.literal(0) }),
   commits: z.object({ nodes: z.array(z.object({ commit: z.object({
-    oid: z.string(), statusCheckRollup: z.object({ state: z.string() }).nullable(),
+    oid: z.string(),
+    statusCheckRollup: z.object({
+      state: z.string(), contexts: z.object({ pageInfo: z.object({ hasNextPage: z.boolean() }), nodes: z.array(rollupContext.nullable()) }),
+    }).nullable(),
     status: z.object({ contexts: z.array(z.object({
-      context: z.string(), state: z.string(), description: z.string().nullable(), creator: actor,
+      context: z.string(), state: z.string(), description: z.string().nullable(), creator: z.object({ login: z.string() }).nullable(),
     })) }).nullable(), checkSuites: suites.optional(),
   }) })) }),
-  latestOpinionatedReviews: z.object({ pageInfo: z.object({ hasNextPage: z.literal(false) }), nodes: z.array(z.object({
-    id: z.string(), submittedAt: z.string().nullable(), state: z.string(), author: actor, commit: z.object({ oid: z.string() }).nullable(),
+  latestOpinionatedReviews: z.object({ pageInfo: z.object({ hasNextPage: z.boolean() }), nodes: z.array(z.object({
+    id: z.string(), submittedAt: z.string().nullable(), state: z.string(), author: finding, commit: z.object({ oid: z.string() }).nullable(),
   })) }),
-  reviewThreads: z.object({ pageInfo: z.object({ hasNextPage: z.literal(false) }), nodes: z.array(z.object({
-    id: z.string(), isResolved: z.boolean(), comments: z.object({ nodes: z.array(z.object({
-      author: z.object({ __typename: z.string(), login: z.string() }).nullable(),
-    })) }),
+  reviewThreads: z.object({ pageInfo: z.object({ hasNextPage: z.boolean() }), nodes: z.array(z.object({
+    id: z.string(), isResolved: z.boolean(), comments: z.object({ nodes: z.array(z.object({ author: finding })) }),
   })) }),
+  timelineItems: z.object({ nodes: z.array(z.object({ createdAt: z.string().nullable().default(null) }).nullable()) }),
 });
 
-export async function fetchAssociatedPulls(client: GitHubClient, ticket: TicketRef, numbers: number[], options?: { checksApp?: number | null }): Promise<LinkedPull[]> {
-  const [owner, repo] = ticketRepo(ticket).split("/");
-  const checksApp = options?.checksApp ?? null;
-  const pulls: LinkedPull[] = [];
-  for (const number of numbers) {
-    const data = await client.graphql<unknown>(PULL_DETAILS_QUERY, { owner, repo, number, withChecks: checksApp !== null, checksApp });
-    const result = z.object({ repository: z.object({ pullRequest: associatedPull }) }).safeParse(data);
-    const p = result.data?.repository.pullRequest;
-    if (!p || p.number !== number || p.repository.nameWithOwner.toLowerCase() !== ticketRepo(ticket).toLowerCase() ||
-        (checksApp !== null && p.commits.nodes.some(n => !n.commit.checkSuites)))
-      throw new Error("Cannot verify exclusive GitHub PR for Linear ticket");
-    pulls.push({ ...toPull(p), closesCount: 1 });
+const ASSOCIATED_PULL_QUERY = `
+query KlyroAssociatedPull($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      number url state isDraft mergedAt headRefName headRefOid baseRefName title body isCrossRepository
+      author { login }
+      repository { nameWithOwner defaultBranchRef { name } }
+      closingIssuesReferences(first: 1) { totalCount }
+    }
   }
-  const order = { open: 0, merged: 1, closed: 2 } as const;
-  return pulls.sort((a, b) => order[a.state] - order[b.state] || githubParts(b.ref).number - githubParts(a.ref).number);
+}`;
+
+/** The pull requests Linear links to its tickets (src/linear/attachments.ts). */
+export interface LinearLinks {
+  /** Every pull request of the mapped repo attached to the ticket, closing it or not. */
+  attached(ticket: TicketRef): Promise<ReadonlyArray<{ readonly number: number; readonly url: string }>>;
+  /** Whether the pull request at `url` is attached to this ticket and no other. */
+  onlyTicket(ticket: TicketRef, url: string): Promise<boolean>;
+}
+
+/**
+ * The owner's pull requests that close a Linear ticket, open ones first,
+ * without their checks and reviews. Linear says which pull requests are
+ * attached; the title and body say whether one closes the ticket. One by
+ * another author, from a fork, or that only mentions the ticket is left out.
+ * One closed without merging is listed but not checked further, so it never
+ * blocks. An open or merged one that may close more than this ticket throws a
+ * ChangeRefusedError.
+ */
+export async function fetchAssociatedChanges(client: GitHubClient, ticket: TicketRef, owner: string, links: LinearLinks): Promise<ListedChange[]> {
+  const at = parseRepo(ticketRepo(ticket));
+  const id = ticketShortId(ticket);
+  const changes: ListedChange[] = [];
+  for (const { number, url } of await links.attached(ticket)) {
+    const data = await client.graphql<unknown>(ASSOCIATED_PULL_QUERY, { ...at, number });
+    const read = z.object({ repository: z.object({ pullRequest: associatedPull }) }).safeParse(data);
+    if (!read.success) throw new Error(`GitHub did not give pull request ${ticketRepo(ticket)}#${number} in full; it is read again next time`);
+    const pull = read.data.repository.pullRequest;
+    if (pull.isCrossRepository || pull.author?.login.toLowerCase() !== owner.toLowerCase()) continue;
+    const closes = new Set([...linearClosings(pull.title, ticket), ...linearClosings(pull.body, ticket)]);
+    if (!closes.has(id)) continue;
+    const change = toListed(pull);
+    if (change.state !== "closed") {
+      const refuse = (reason: string) => new ChangeRefusedError(change.ref, change.headSha, reason);
+      if (pull.number !== number || pull.repository.nameWithOwner.toLowerCase() !== ticketRepo(ticket).toLowerCase()) {
+        throw refuse(`is not in ${ticketRepo(ticket)}, the repo mapped for ${id}; check providers.linear.repo`);
+      }
+      if (pull.closingIssuesReferences.totalCount > 0) throw refuse(`closes ${id} and also a GitHub issue; a PR closes only its own ticket, so take the GitHub closing line out of its body`);
+      const other = [...closes].find((c) => c !== id);
+      if (other !== undefined) throw refuse(`closes ${id} and also ${other}; a PR closes only its own ticket, so reword its title and body to close one`);
+      if (!(await links.onlyTicket(ticket, url))) {
+        throw refuse(`closes ${id} but Linear does not link it to ${id} alone; unlink it from every other Linear issue, and keep other issue ids out of its branch name, title and body`);
+      }
+    }
+    changes.push(change);
+  }
+  return changes.sort(openFirst);
+}
+
+/** `fetchAssociatedChanges`, each open one with its checks, reviews and threads. */
+export async function fetchAssociatedPulls(
+  client: GitHubClient,
+  ticket: TicketRef,
+  owner: string,
+  links: LinearLinks,
+  options: { checksApp?: number | null } = {},
+): Promise<LinkedPull[]> {
+  const pulls: LinkedPull[] = [];
+  for (const change of await fetchAssociatedChanges(client, ticket, owner, links)) {
+    if (change.state !== "open") {
+      pulls.push(finishedPull(change));
+      continue;
+    }
+    const read = associatedDetails.safeParse(await fetchPullDetails(client, change.ref, options.checksApp));
+    if (!read.success || (typeof options.checksApp === "number" && read.data.commits.nodes.some((n) => n.commit.checkSuites === undefined))) {
+      throw new Error(`GitHub did not give the checks and reviews of ${formatChangeRef(change.ref)} in full; they are read again next time`);
+    }
+    const pull = read.data;
+    if (pull.latestOpinionatedReviews.pageInfo.hasNextPage || pull.reviewThreads.pageInfo.hasNextPage) {
+      throw new ChangeRefusedError(change.ref, change.headSha, "has more than 100 reviews or review threads, so Klyro cannot read them all; merge it yourself or open a new PR");
+    }
+    pulls.push({ ...toPull(pull), closesCount: 1 });
+  }
+  return pulls.sort(openFirst);
 }
 
 function toPull(node: GqlPull): LinkedPull {
@@ -418,7 +507,7 @@ export async function squashMerge(client: GitHubClient, pull: ChangeRef, headSha
  * same name, or a head whose repo is gone, never does.
  */
 export async function listOpenPullsFrom(client: GitHubClient, at: TicketRef, branch: string): Promise<OpenChange[]> {
-  const { owner, repo } = githubParts(at);
+  const { owner, repo } = parseRepo(ticketRepo(at));
   const pulls = await client.paginate(client.rest.pulls.list, { owner, repo, state: "open", head: `${owner}:${branch}`, per_page: 100 });
   return pulls
     .filter((p) => {
@@ -435,7 +524,7 @@ export async function listOpenPullsFrom(client: GitHubClient, at: TicketRef, bra
  * second one after a lost answer could not tell whose pull request it found.
  */
 export async function openDraftPull(client: GitHubClient, at: TicketRef, draft: DraftChange): Promise<ChangeRef> {
-  const { owner, repo } = githubParts(at);
+  const { owner, repo } = parseRepo(ticketRepo(at));
   const { data: info } = await client.rest.repos.get({ owner, repo });
   if (!(await hasBranch(client, owner, repo, draft.branch))) throw new BranchNotFoundError(draft.branch);
   let number: unknown;

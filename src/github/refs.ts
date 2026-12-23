@@ -141,6 +141,7 @@ export const githubRefs: RefCodec = {
     if (!Number.isSafeInteger(number)) return undefined;
     return formatGitHubRef({ owner, repo, number });
   },
+  closingLine: (key) => `Closes ${key}`,
   ticketUrl: (key) => `${repoBase(key)}/issues/${parts(key).number}`,
   changeUrl: (key) => `${repoBase(key)}/pull/${parts(key).number}`,
   runUrl: (key, url) => {

@@ -1,7 +1,8 @@
 import { BranchNotFoundError, ChangeMaybeMadeError, type CodeHost, type OpenChange } from "../codehost/codehost.js";
 import { closingReferences, hasClosingLine } from "../github/closing.js";
+import { linearClosings } from "../linear/closing.js";
 import { qualityMarkerIn } from "../quality/report.js";
-import { type ChangeRef, changeUrl, formatChangeRef, formatTicketRef, sameTicket, type TicketRef } from "../refs.js";
+import { type ChangeRef, changeUrl, formatChangeRef, formatTicketRef, sameTicket, ticketClosingLine, type TicketRef, ticketShortId } from "../refs.js";
 import { Refusal } from "../refusal.js";
 import { SECRET_PATTERNS } from "../secrets.js";
 import { hasUnsafeChar } from "../text.js";
@@ -26,6 +27,9 @@ export interface OwnChangeDeps extends WorkerSelfDeps {
 
 const holdsSecret = (text: string): boolean => SECRET_PATTERNS.some((pattern) => text.includes(pattern));
 
+/** The Linear issues `text` closes, as `APP-42`; none on a GitHub ticket, where such words close nothing. */
+const linearClosingsFor = (text: string, ticket: TicketRef): string[] => (ticket.provider === "linear" ? linearClosings(text, ticket) : []);
+
 /** The title as it is sent. A title can become a commit message, where a closing reference counts too. */
 export function checkTitle(text: string, ticket: TicketRef): string {
   const title = text.trim();
@@ -35,22 +39,23 @@ export function checkTitle(text: string, ticket: TicketRef): string {
   if (hasUnsafeChar(title)) throw new Refusal("the title holds a line break or an invisible character; write it as one plain line");
   if (holdsSecret(title)) throw new Refusal("the title looks like it holds a token or key; take it out");
   const [closing] = closingReferences(title, ticket);
-  if (closing !== undefined) throw new Refusal(`the title closes ${formatTicketRef(closing)}; reword it, and keep the closing line in the body file`);
+  const closes = closing === undefined ? linearClosingsFor(title, ticket)[0] : formatTicketRef(closing);
+  if (closes !== undefined) throw new Refusal(`the title closes ${closes}; reword it, and keep the closing line in the body file`);
   return title;
 }
 
 /** Refuses a body GitHub would not link to the ticket alone, or that holds what only Klyro may write. Never quotes its text. */
 export function checkBody(body: string, file: string, ticket: TicketRef): void {
-  const name = formatTicketRef(ticket);
   if (body.trim() === "") throw new Refusal(`${file} is empty; write the PR body in it`);
   if (holdsSecret(body)) throw new Refusal(`${file} looks like it holds a token or key; take it out`);
   const marker = qualityMarkerIn(body);
   if (marker !== undefined) throw new Refusal(`${file} holds ${marker}, which only klyro check report writes; take it out`);
-  const other = closingReferences(body, ticket).find((ref) => !sameTicket(ref, ticket));
-  if (other !== undefined) throw new Refusal(`${file} also closes ${formatTicketRef(other)}, and a PR closes only its own ticket; reword that text`);
+  const ref = closingReferences(body, ticket).find((found) => !sameTicket(found, ticket));
+  const other = ref === undefined ? linearClosingsFor(body, ticket).find((id) => id !== ticketShortId(ticket)) : formatTicketRef(ref);
+  if (other !== undefined) throw new Refusal(`${file} also closes ${other}, and a PR closes only its own ticket; reword that text`);
   if (!hasClosingLine(body, ticket)) {
     throw new Refusal(
-      `${file} has no line that holds only "Closes ${name}" outside code and with no open <!-- before it (one in inline code counts too); put that line at the top of the file`,
+      `${file} has no line that holds only "${ticketClosingLine(ticket)}" outside code and with no open <!-- before it (one in inline code counts too); put that line at the top of the file`,
     );
   }
 }

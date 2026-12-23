@@ -106,7 +106,7 @@ For one team, put a mapping like the following in `config.json` in the Klyro con
 
 Try `klyro track show linear:example:owner/app:APP-123` to read a parent without enrolling it. Use Backlog, Todo, In Progress, In Review and Done workflow states. Holds and merge approval use Klyro labels. Review receipts cover the last body written through this adapter and its document revision. An unknown editor requires review.
 
-Connect the mapped repository through Linear’s GitHub integration and run `klyro doctor`. Register the parent with `klyro track add linear:example:owner/app:APP-123`. Include `Fixes APP-124` for its child in the GitHub PR description and verify that the PR appears on the Linear issue. Klyro reads the native integration attachment, checks its reverse link and obtains reviews, CI and merge status from GitHub. It refuses forks, ambiguous links and PRs that also close GitHub issues.
+Connect the mapped repository through Linear’s GitHub integration and run `klyro doctor`. Register the parent with `klyro track add linear:example:owner/app:APP-123`. Include `Fixes APP-124` for its child in the GitHub PR description and verify that the PR appears on the Linear issue. Klyro takes the PRs Linear attached to the issue and reads their reviews, CI and merge status from GitHub. Only your own PR whose title or body closes the issue counts: a closing word and the id, such as `Fixes APP-124`. "Part of APP-124" does not. Klyro ignores PRs by others and from forks. It refuses an open or merged PR that is linked to another Linear issue or also closes a GitHub issue, and tells the track's manager why.
 
 ## Features
 

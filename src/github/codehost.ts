@@ -1,4 +1,5 @@
 import type { BranchProtection, ChangeChecks, ChangeRead, CiRun, CodeHost, DefaultBranchCiRun, DraftChange, FindingThreadsRead, LinkedPull, ListedChange, OpenChange, ReviewSnapshot, StatusWrite } from "../codehost/codehost.js";
+import { readByProvider } from "../batch.js";
 import type { Runner } from "../exec.js";
 import type { Env } from "../paths.js";
 import type { PullFile } from "../pipeline/dependencies.js";
@@ -8,10 +9,12 @@ import { createGitHubClient, fetchTokenAccess, fetchViewer, type GitHubClient, t
 import { readBranchProtection } from "./protection.js";
 import {
   fetchFindingThreads,
+  fetchAssociatedChanges,
   fetchAssociatedPulls,
   fetchLinkedChanges,
   fetchLinkedPulls,
   fetchPullFiles,
+  type LinearLinks,
   listOpenPullsFrom,
   openDraftPull,
   postPullComment,
@@ -25,6 +28,7 @@ import {
 import { resolveToken, type TokenSource } from "./token.js";
 
 export type { GitHubClient, TokenAccess, ViewerInfo } from "./client.js";
+export type { LinearLinks } from "./pulls.js";
 export type { TokenSource } from "./token.js";
 
 /** How the client reaches GitHub; tests pass a fake fetch. */
@@ -54,22 +58,38 @@ export async function obtainCredentials(env: Env, run: Runner, connection: GitHu
 export class GitHubCodeHost implements CodeHost {
   readonly provider = "github" as const;
 
-  constructor(private readonly client: GitHubClient, private readonly associated?: (ticket: TicketRef) => Promise<number[]>) {}
+  constructor(private readonly client: GitHubClient, private readonly linear?: LinearLinks) {}
+
+  /** The owner's login for Linear tickets, read once: only the owner's changes are followed there. */
+  private login: Promise<string> | undefined;
 
   async owner(): Promise<string> {
     return (await fetchViewer(this.client)).login;
   }
 
   changesClosing(ticket: TicketRef, options?: { checksApp?: number | null }): Promise<LinkedPull[]> {
-    if (ticket.provider === "linear") {
-      if (!this.associated) throw new Error("Linear association unavailable");
-      return this.associated(ticket).then(numbers => fetchAssociatedPulls(this.client, ticket, numbers, options));
-    }
+    if (ticket.provider === "linear") return this.ofLinear((owner, links) => fetchAssociatedPulls(this.client, ticket, owner, links, options));
     return fetchLinkedPulls(this.client, ticket, options);
   }
 
   changesClosingEach(tickets: readonly TicketRef[]): Promise<Array<PromiseSettledResult<ListedChange[]>>> {
+    if (tickets.some((ticket) => ticket.provider === "linear")) {
+      return readByProvider(tickets, (refs, first) =>
+        first.provider === "linear"
+          ? Promise.allSettled(refs.map((ref) => this.ofLinear((owner, links) => fetchAssociatedChanges(this.client, ref, owner, links))))
+          : fetchLinkedChanges(this.client, refs),
+      );
+    }
     return fetchLinkedChanges(this.client, tickets);
+  }
+
+  private async ofLinear<T>(read: (owner: string, links: LinearLinks) => Promise<T>): Promise<T> {
+    if (this.linear === undefined) throw new Error("Linear tickets need the config folder to find their pull requests");
+    this.login ??= this.owner().catch((error: unknown) => {
+      this.login = undefined;
+      throw error;
+    });
+    return read(await this.login, this.linear);
   }
 
   openChangesFrom(at: TicketRef, branch: string): Promise<OpenChange[]> {

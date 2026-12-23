@@ -1,5 +1,6 @@
 import { loadLinear, linearKey } from "./linear/config.js";
 import { linearQuery } from "./linear/attachments.js";
+import { RateLimitedError } from "./tracker/tracker.js";
 import { randomBytes } from "node:crypto";
 import { lstat, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -529,6 +530,7 @@ const PROVIDER_CHECKS: Readonly<Record<ProviderId | "linear", (deps: DoctorDeps)
       return { status: "ok", detail: "Signed in to the configured Linear workspace and team with an owner-only key" };
     } catch (error) {
       if (error instanceof z.ZodError) return { status: "fail", detail: "Check the configured Linear workspace, team UUID and prefix" };
+      if (error instanceof RateLimitedError) return { status: "warn", detail: `not checked: ${error.message}` };
       if (error instanceof Error && /^Linear HTTP (401|403)$/.test(error.message))
         return { status: "fail", detail: "Linear denied access. Check the API key and team permissions" };
       return { status: "fail", detail: "Could not read the Linear team. Check connectivity and team access" };

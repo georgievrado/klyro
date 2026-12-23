@@ -7,7 +7,7 @@ Klyro reaches trackers and code hosts only through interfaces, and adding a prov
 - `Tracker` in `src/tracker/tracker.ts`: where tracks and tickets live, and the one way Klyro reads and writes them.
 - `CodeHost` in `src/codehost/codehost.ts`: where a ticket's changes live, are reviewed, checked and merged.
 - `RepoAccess` in `src/codehost/access.ts`: how Klyro reaches a code host's repos outside its API: the host's CLI, git credentials and URLs for clones and fetches, the push-access check and the CLI's sign-in.
-- `RefCodec` in `src/refs.ts`: what a provider knows about its keys: parsing ticket and change text, identity, repository and links.
+- `RefCodec` in `src/refs.ts`: what a provider knows about its keys: parsing ticket and change text, identity, repository, links and the line that closes a ticket.
 
 GitHub's implementations are `src/github/tracker.ts`, `src/github/codehost.ts`, `src/github/repo-access.ts` and `src/github/refs.ts`.
 
@@ -18,7 +18,7 @@ GitHub's implementations are `src/github/tracker.ts`, `src/github/codehost.ts`, 
 - Add the code host to `createCodeHosts` in `src/codehost/registry.ts`.
 - Add the repo access to `repoAccess` in `src/codehost/access.ts`.
 
-Config's `providers.tracker` also accepts `linear` with a `providers.linear` mapping. Both registries use the config directory to find the mapping and owner-only key. The code host settings `providers.codeHost` and `providers.repoCodeHosts` still accept only GitHub. See `src/linear/tracker.ts` for issue operations and `src/linear/attachments.ts` for matching Linear issues to GitHub pull requests.
+Config's `providers.tracker` also accepts `linear` with a `providers.linear` mapping. Both registries use the config directory to find the mapping and owner-only key. The code host settings `providers.codeHost` and `providers.repoCodeHosts` still accept only GitHub. See `src/linear/tracker.ts` for issue operations and `src/linear/attachments.ts` and `src/linear/closing.ts` for matching Linear issues to GitHub pull requests.
 
 ## Pass the contract suites
 
