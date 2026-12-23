@@ -16,6 +16,7 @@ import {
   type SettingsView,
   type ShippedDetails,
   type ShippedView,
+  type TrackNamesView,
   SWITCHES,
   TICKET_STATUSES,
   type UpdatesView,
@@ -146,6 +147,10 @@ export const shippedDetailsSchema = z
     limited: z.literal(true).optional().describe("GitHub is rate limited, and fields are missing for that reason"),
   })
   .meta({ id: "ShippedDetails" });
+
+export const trackNamesSchema = z
+  .strictObject({ names: z.array(z.strictObject({ ref: z.string(), name: z.string(), set: z.boolean().describe("Whether the owner set the name") })) })
+  .meta({ id: "TrackNamesView" });
 
 const switches = z
   .strictObject({
@@ -483,6 +488,7 @@ export const settingsHelpSchema = z.record(z.string(), settingHelpSchema).meta({
 export type SchemaChecks = [
   Assert<Matches<z.infer<typeof nowSchema>, NowView>>,
   Assert<Matches<z.infer<typeof shippedSchema>, ShippedView>>,
+  Assert<Matches<z.infer<typeof trackNamesSchema>, TrackNamesView>>,
   Assert<Matches<z.infer<typeof shippedDetailsSchema>, ShippedDetails>>,
   Assert<Matches<z.infer<typeof settingsSchema>, SettingsView>>,
   Assert<Matches<z.infer<typeof updatesSchema>, UpdatesView>>,
