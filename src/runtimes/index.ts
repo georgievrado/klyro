@@ -1,6 +1,6 @@
-import { type KlyroConfig, runtimeEntries } from "../config.js";
-import { CLAUDE_CODE_INHERITED_ENV_PREFIXES, type ClaudeCodeRuntime, type ClaudeCodeSettings, claudeCodeRuntime } from "./claude-code/index.js";
-import { CODEX_INHERITED_ENV_PREFIXES, type CodexRuntime, codexRuntime, type CodexSettings } from "./codex/index.js";
+import { type KlyroConfig, type RuntimeEntry, runtimeEntries } from "../config.js";
+import { CLAUDE_CODE_INHERITED_ENV_PREFIXES, type ClaudeCodeRuntime, claudeCodeRuntime } from "./claude-code/index.js";
+import { CODEX_INHERITED_ENV_PREFIXES, type CodexRuntime, codexRuntime } from "./codex/index.js";
 import { inboxBlindPickRuntime, sessionRoleRuntime } from "./catalog.js";
 import type { Env } from "../paths.js";
 import type { AgentRuntime, RuntimeKind, RuntimeScreen, ScreenReader, TranscriptSource } from "./types.js";
@@ -39,8 +39,7 @@ export type KnownRuntime = ClaudeCodeRuntime | CodexRuntime;
 
 /** Each runtime kind's constructor, keyed by kind, as `CODECS` keys ref codecs by provider (src/refs.ts). */
 export const RUNTIMES: {
-  readonly "claude-code": (id: string, settings: ClaudeCodeSettings) => ClaudeCodeRuntime;
-  readonly codex: (id: string, settings: CodexSettings) => CodexRuntime;
+  readonly [K in RuntimeKind]: (id: string, settings: Omit<Extract<RuntimeEntry, { kind: K }>, "kind">) => Extract<KnownRuntime, { kind: K }>;
 } = {
   "claude-code": claudeCodeRuntime,
   codex: codexRuntime,
@@ -64,7 +63,12 @@ export const INHERITED_ENV_PREFIXES: readonly string[] = [
 export function resolveRuntime(config: KlyroConfig, id: string): KnownRuntime {
   const entry = runtimeEntries(config)[id];
   if (entry === undefined) throw new Error(`unknown runtime "${id}"`);
-  return entry.kind === "codex" ? RUNTIMES.codex(id, entry) : RUNTIMES["claude-code"](id, entry);
+  switch (entry.kind) {
+    case "claude-code":
+      return RUNTIMES[entry.kind](id, entry);
+    case "codex":
+      return RUNTIMES[entry.kind](id, entry);
+  }
 }
 
 /**

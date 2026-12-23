@@ -41,11 +41,11 @@ A session role does not start on a runtime that lacks a capability the role need
 
 ## What a first version needs
 
-SPEC.md's hard requirements are that a runtime can probe, launch a session, run a one-shot ask, read a session's state from its screen, deliver the role's rules and list its models. Without all six it cannot be configured at all.
+SPEC.md's hard requirements are that a runtime can probe, launch a session, run a one-shot ask, read a session's state from its screen, deliver the role's rules and list its models. Without all six it cannot run a session. A one-shot-only kind needs the probe, the one-shot ask and the models.
 
 Beyond those, a kind declares only the capabilities it has. It still implements every member that is not optional, and it passes the whole contract suite: a case about a capability the kind does not declare checks nothing, or checks that the member is absent.
 
-A kind without `pre-tool-hook` can be bound to the decision inbox's blind pick, which is a one-shot ask, but to no session role. That is a sound first version.
+A kind without `pre-tool-hook` can be bound to the decision inbox's blind pick, which is a one-shot ask, but to no session role. That is a sound first version. `src/runtimes/codex/` is one: it declares no capability, and its session members throw.
 
 ## Register it
 
@@ -89,7 +89,7 @@ Two more files are Claude-only without such an import, or inside `src/runtimes/`
 - `src/runtimes/default-screen.ts`: the screen reader used when a caller passes none is Claude Code's.
 - `src/pipeline/trust.ts`: its texts quote Claude Code's trust option.
 
-`klyro hook` reads a call with Claude Code's adapter, except `guard-codex` and the start, prompt and stop hooks Codex's launch command marks with `KLYRO_HOOK_RUNTIME`. `guard-bash` and `guard-file` allow a call they cannot read. A runtime with another hook format and no adapter of its own would therefore look guarded while its guard refuses nothing.
+`klyro hook` reads every call with Claude Code's adapter, whichever runtime sent it, and `guard-bash` and `guard-file` allow a call they cannot read. A runtime with another hook format would therefore look guarded while its guard refuses nothing.
 
 **The rule:** a new kind may declare `pre-tool-hook` only once its own hook calls reach the guard through its own adapter, and a test shows a refused command and a refused file path in that runtime's own format.
 
@@ -103,7 +103,7 @@ Copy one of the existing runs:
 
 - `test/runtime-contract.test.ts`: Claude Code. It also shows that broken runtimes fail.
 - `test/fake-runtime.test.ts`: a made-up runtime with its own formats, in `test/fake-runtime.ts`, also run with only its guard and deny rules.
-- `test/codex-contract.test.ts`: Codex, a kind that declares two capabilities.
+- `test/codex-contract.test.ts`: Codex, a kind that answers one-shot asks only. It runs `ONE_SHOT_CASES` and the `ask` case.
 
 Keep recorded screens in a folder of the kind's own beside `test/fixtures/claude-code/`, with the CLI's version in the file name. A fixture holds no real account name, email, token or home folder: replace them before you commit.
 

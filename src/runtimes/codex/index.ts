@@ -1,20 +1,22 @@
-import { resolvePaths } from "../../paths.js";
-import { CODEX_CREDENTIAL_PATHS } from "./credentials.js";
-import { nativeProfile, probeSandbox, profileArgs, sessionProfile } from "./sandbox.js";
-import { codexHooksAdapter } from "./hooks.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import type { Runner } from "../../exec.js";
-import type { AgentRuntime, AskInput, AskResult, RuntimeCapability, RuntimeSecurity } from "../types.js";
-import { codexScreen as screen } from "./screen.js";
-import { codexProbe, launch } from "./cli.js";
-import { codexTranscripts, UUID } from "./transcripts.js";
+import { resolvePaths } from "../../paths.js";
+import { DEFAULT_SCREEN_READER } from "../default-screen.js";
+import type { AgentRuntime, AskInput, AskResult, RuntimeCapability } from "../types.js";
+import { codexProbe } from "./cli.js";
+import { CODEX_CREDENTIAL_PATHS } from "./credentials.js";
+import { askProfile, probeSandbox, profileArgs } from "./sandbox.js";
 
-export const CODEX_CATALOG = { models: [], acceptsOtherModels: true, effortLevels: ["low", "medium", "high", "xhigh"] };
-export const CODEX_CAPABILITIES: ReadonlySet<RuntimeCapability> = new Set(["resume", "transcripts-with-usage"]);
-export interface CodexRuntime extends AgentRuntime { readonly kind: "codex" }
+export const CODEX_CATALOG = { models: [], acceptsOtherModels: true, effortLevels: [] };
+/** None: Codex answers one-shot prompts only, so no session role runs on it. */
+export const CODEX_CAPABILITIES: ReadonlySet<RuntimeCapability> = new Set();
+
+export interface CodexRuntime extends AgentRuntime {
+  readonly kind: "codex";
+}
 
 /** A `codex` runtime's settings, resolved from its config entry (src/config.ts `runtimeEntries`). */
 export interface CodexSettings {
@@ -27,76 +29,76 @@ export const CODEX_DEFAULT_COMMAND = "codex";
 /** Variable-name prefixes a session must not inherit: Codex's own settings and session markers. */
 export const CODEX_INHERITED_ENV_PREFIXES: readonly string[] = ["CODEX_"];
 
-const metadata = z.strictObject({
-  name: z.string().min(1), settingsFile: z.string().min(1), pluginDir: z.null(),
-  model: z.string().nullable(), effort: z.string().nullable(), appendSystemPrompt: z.string().nullable(),
-});
+function unsupported(): never {
+  throw new Error("Codex answers one-shot prompts only");
+}
 
+/** The `codex` runtime under `id`: a one-shot ask and its probe. Every session member refuses. */
 export function codexRuntime(id: string, { command }: CodexSettings): CodexRuntime {
   return {
-    id, kind: "codex", command, displayName: "Codex CLI", catalog: CODEX_CATALOG, capabilities: CODEX_CAPABILITIES,
-    installHint: "Install Codex CLI from https://developers.openai.com/codex/cli/",
-    signInArgs: ["login"],
-    probe: run => codexProbe(command, run),
+    id,
+    kind: "codex",
+    displayName: "Codex CLI",
+    command,
+    catalog: CODEX_CATALOG,
+    capabilities: CODEX_CAPABILITIES,
+    screen: DEFAULT_SCREEN_READER,
+    hooks: { event: unsupported, reply: unsupported },
+    delivery: { rulesAppendix: null, plan: unsupported, prepare: unsupported },
+    launchArgs: unsupported,
+    launchOptions: unsupported,
+    promptArgs: unsupported,
+    parseLaunchArgs: () => undefined,
     security: {
       credentialPaths: CODEX_CREDENTIAL_PATHS,
+      render: unsupported,
       sandboxReadiness: (_platform, run, paths) => probeSandbox(command, run, paths),
-      render,
     },
-    screen, transcripts: codexTranscripts,
-    hooks: codexHooksAdapter,
-    delivery: {
-      rulesAppendix: null,
-      // Codex loads no Claude Code plugin; its hooks are in the launch argv.
-      async plan() { return { pluginDir: null, generated: false }; },
-      async prepare() { return { pluginDir: null }; },
-    },
-    launchOptions: () => ({}),
-    launchArgs: input => launch(command, input),
-    promptArgs: prompt => ["--", prompt],
-    parseLaunchArgs(argv) {
-      try {
-        const prefix = "klyro_launch=";
-        const field = argv.find(arg => arg.startsWith(prefix));
-        if (!field) return;
-        const input = metadata.parse(JSON.parse(JSON.parse(field.slice(prefix.length))));
-        if (JSON.stringify(launch(command, input)) !== JSON.stringify(argv)) return;
-        return { ...input, program: command, options: {} };
-      } catch { return undefined; }
-    },
-    resumeArgs(argv, conversationId) {
-      if (!UUID.test(conversationId) || !this.parseLaunchArgs(argv)) throw new Error("Invalid Codex resume");
-      return [...argv, "resume", conversationId];
-    },
+    installHint: "Install Codex CLI from https://developers.openai.com/codex/cli/",
+    signInArgs: ["login"],
+    probe: (run) => codexProbe(command, run),
     ask: (run, input) => codexAsk(command, run, input),
   };
 }
 
 /**
- * The policy as Codex's native profile. Codex has no form for some rules
- * (command rules, paths with `*`), so it declares neither `file-deny-rules`
- * nor `os-sandbox`, and such a policy gives the reason instead of a profile
- * that leaves the rule out without a word.
+ * The features that give Codex a tool which reads files, runs commands,
+ * reaches the network or starts agents, or that adds the owner's own hooks,
+ * memories and plugins. Each is on, or may be, unless it is turned off here.
  */
-const render: RuntimeSecurity["render"] = (policy) => {
-  if (policy.sandbox !== null && policy.rules === null) throw new Error("Codex requires file protection rules for a sandbox");
-  try {
-    return { argv: profileArgs(nativeProfile(policy)) };
-  } catch (error) {
-    return { unsupported: error instanceof Error ? error.message : String(error) };
-  }
-};
+const OFF_FEATURES = [
+  "shell_tool", "unified_exec", "view_image", "image_generation", "apps", "plugins", "tool_suggest", "hooks", "goals", "memories", "multi_agent", "multi_agent_v2",
+];
 
-/** One fresh Codex run with no tools and no saved session, in an empty folder, answering one prompt. */
+/** Everything else that is off for an ask. `agents.enabled` is needed too: some models get agent tools whatever the features say. */
+const OFF_SETTINGS = [
+  'web_search="disabled"',
+  "agents.enabled=false",
+  "tools.experimental_request_user_input.enabled=false",
+  "skills.include_instructions=false",
+  "project_doc_max_bytes=0",
+];
+
+/**
+ * Codex offers `apply_patch` to a model whatever its settings say. With no
+ * execution environment every tool that touches a file or starts a program
+ * fails, that one included, so this holds even if a later Codex adds one.
+ */
+const NO_ENVIRONMENT = { CODEX_EXEC_SERVER_URL: "none" };
+
+/** One fresh Codex run with nothing to read or run and no saved session, in an empty folder, answering one prompt. */
 async function codexAsk(command: string, run: Runner, input: AskInput): Promise<AskResult> {
   const cwd = await mkdtemp(join(tmpdir(), "klyro-codex-"));
   try {
-    const args = ["exec", "--ephemeral", "--ignore-user-config", ...profileArgs(sessionProfile(undefined, true, resolvePaths(input.env))),
-      "--skip-git-repo-check", "--json", "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "apps",
-      "--disable", "memories", "--disable", "multi_agent", "--disable", "multi_agent_v2",
-      "-c", 'web_search="disabled"', "-c", "project_doc_max_bytes=0",
-      ...(input.model ? ["--model", input.model] : []), "-"];
-    const result = await run(command, args, { cwd, env: { ...input.env }, timeoutMs: input.timeoutMs, input: input.prompt });
+    const args = [
+      "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check", "--json",
+      ...profileArgs(askProfile(resolvePaths(input.env))),
+      ...OFF_FEATURES.flatMap((feature) => ["--disable", feature]),
+      ...OFF_SETTINGS.flatMap((setting) => ["-c", setting]),
+      ...(input.model ? ["--model", input.model] : []),
+      "-",
+    ];
+    const result = await run(command, args, { cwd, env: { ...input.env, ...NO_ENVIRONMENT }, timeoutMs: input.timeoutMs, input: input.prompt });
     if (result.code !== 0) return { ok: false, error: `${command} exited ${result.code}: ${result.stderr.trim().split("\n").at(-1) ?? ""}`.slice(0, 500) };
     const reply = finalReply(result.stdout);
     return reply === undefined ? { ok: false, error: "Incomplete Codex reply or unexpected tool activity" } : { ok: true, reply };

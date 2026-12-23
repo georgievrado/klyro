@@ -63,13 +63,12 @@ const SCREEN_STRINGS = [
 ];
 
 /**
- * Codex shares the busy indicator. The action and decision texts in src/pipeline/trust.ts name
+ * The only exemption: src/pipeline/trust.ts's action and decision texts name
  * Claude Code's trust option until klyro-sh/klyro#265, so its lines may
  * contain "I trust this folder" and no other entry.
  */
 const SCREEN_EXEMPT: Readonly<Record<string, readonly string[]>> = {
   "src/pipeline/trust.ts": ["I trust this folder"],
-  "src/runtimes/codex/screen.ts": ["esc to interrupt"],
 };
 
 /** The non-comment lines of `text` that hold Claude Code's screen text, as `<path>:<line> <entry>`, unless the file may. */
@@ -212,13 +211,11 @@ const HOOK_FIELDS =
 /** The non-comment lines of `text` that name a Claude Code hook field, as `<path>:<line>`, unless the file is the runtime's own. No allowlist. */
 function hookFieldHits(path: string, text: string): string[] {
   if (path.startsWith(OWN_FOLDER)) return [];
-  // The Codex hook protocol shares these fields. Only its adapter consumes them.
-  if (path === "src/runtimes/codex/hooks.ts") return [];
   return text.split("\n").flatMap((line, i) => (!isComment(line) && HOOK_FIELDS.test(line) ? [`${path}:${i + 1}`] : []));
 }
 
 describe("Claude Code's hook fields stay behind the runtime seam", () => {
-  it("are named only inside the two runtime adapters", async () => {
+  it("are named in src/ only under src/runtimes/claude-code/", async () => {
     const hits: string[] = [];
     for (const file of await sources(join(ROOT, "src"))) {
       hits.push(...hookFieldHits(relative(ROOT, file).split(sep).join("/"), await readFile(file, "utf8")));
@@ -370,22 +367,21 @@ describe("Claude Code's settings keys and rule syntax stay behind the runtime se
   });
 });
 
-// Codex (docs/runtimes/codex.md): its command, flags and screen text stay in src/runtimes/codex/. A bare "codex" is also the kind's name, so it may be named elsewhere.
+// Codex (docs/runtimes/codex.md): its command and flags stay in src/runtimes/codex/. A bare "codex" is also the kind's name, so it may be named elsewhere.
 
 const CODEX_FOLDER = "src/runtimes/codex/";
 const CODEX_NAMES = [
   /(["'`])codex +-{0,2}[a-z]/,
-  /(["'])--(ephemeral|ignore-user-config|skip-git-repo-check|ask-for-approval)\1/,
-  /Ask Codex to do anything|for agents · \? for shortcuts|\^\\s\*›|(["'`])›/,
+  /(["'])--(ephemeral|ignore-user-config|skip-git-repo-check)\1/,
 ];
 
-/** The non-comment lines of `text` that hold Codex's command line, flags or screen text, as `<path>:<line>`, outside its own folder. */
+/** The non-comment lines of `text` that hold Codex's command line or flags, as `<path>:<line>`, outside its own folder. */
 function codexHits(path: string, text: string): string[] {
   if (path.startsWith(CODEX_FOLDER)) return [];
   return text.split("\n").flatMap((line, i) => (!isComment(line) && CODEX_NAMES.some((name) => name.test(line)) ? [`${path}:${i + 1}`] : []));
 }
 
-describe("Codex's command, flags and screen text stay behind the runtime seam", () => {
+describe("Codex's command and flags stay behind the runtime seam", () => {
   it("are named in src/ only under src/runtimes/codex/", async () => {
     const hits: string[] = [];
     for (const file of await sources(join(ROOT, "src"))) {
@@ -395,7 +391,7 @@ describe("Codex's command, flags and screen text stay behind the runtime seam", 
   });
 
   it("fails on each outside the folder", () => {
-    for (const line of ['run("codex exec --json")', "const f = '--ignore-user-config';", 'const box = "Ask Codex to do anything";', 'const mark = "›";']) {
+    for (const line of ['run("codex exec --json")', "const f = '--ignore-user-config';"]) {
       expect(codexHits("src/elsewhere.ts", `a\n${line}`), line).toEqual(["src/elsewhere.ts:2"]);
     }
   });

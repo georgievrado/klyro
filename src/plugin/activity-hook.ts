@@ -1,6 +1,5 @@
 import type { Env } from "../paths.js";
 import { CLAUDE_CODE_HOOKS } from "../runtimes/claude-code/hooks.js";
-import { codexHooksAdapter } from "../runtimes/codex/hooks.js";
 import type { HookEvent } from "../runtimes/types.js";
 import { type ActivityInput, recordActivity } from "../sessions/activity.js";
 import { clearFailures } from "../sessions/failures.js";
@@ -12,11 +11,6 @@ import { onStop, updateWait, waitLock } from "../sessions/wait.js";
  * and notification, so `bin.ts` runs them without loading the whole CLI.
  */
 export const ACTIVITY_HOOKS: ReadonlySet<string> = new Set(["notification", "stop", "session-end"]);
-
-/** The adapter of the runtime that runs the hook. Codex's launch command names itself in `KLYRO_HOOK_RUNTIME`; Claude Code's plugin sets nothing. */
-export function lifecycleHooks(env: Env) {
-  return env.KLYRO_HOOK_RUNTIME === "codex" ? codexHooksAdapter : CLAUDE_CODE_HOOKS;
-}
 
 /** A hook event as an activity record; undefined for an event that records nothing here. */
 export function hookActivity(event: HookEvent): ActivityInput | undefined {
@@ -42,7 +36,7 @@ export async function runActivityHook(hook: string, env: Env, stdin: string, sta
   const session = env.KLYRO_SESSION;
   if (session === undefined || session === "") return;
   // Unreadable input still records the event.
-  const event = ACTIVITY_HOOKS.has(hook) ? lifecycleHooks(env).event(hook, stdin) : undefined;
+  const event = ACTIVITY_HOOKS.has(hook) ? CLAUDE_CODE_HOOKS.event(hook, stdin) : undefined;
   const activity = event !== undefined ? hookActivity(event) : undefined;
   if (activity === undefined) return;
   try {

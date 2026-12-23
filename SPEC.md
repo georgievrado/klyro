@@ -119,7 +119,7 @@ The AI runtime runs every model step Klyro takes: each manager, worker and triag
 | Deliver the role's rules, skills, additions and helper agents | Gives the session Klyro's rules, its role's skills, the owner's additions and the helper agents (see "Roles", Delivery). Today: `AgentRuntime.delivery` (`src/runtimes/claude-code/plugin.ts`): the Klyro plugin, the shared rules followed by the `plugin/rules/claude-code.md` appendix, and `--append-system-prompt`. |
 | List its models and effort levels | Names the models and effort levels a role on it may use. Today: `CLAUDE_CODE_CATALOG` in `src/runtimes/claude-code/index.ts`: the models `haiku`, `sonnet`, `opus` and `fable` (any other model id also passes) and the effort levels `low` to `max`. |
 
-**Hard requirements.** A runtime that cannot probe, launch a session, run a one-shot ask, read a session's state from its screen, deliver the role's rules, or list its models cannot be configured at all. Every other operation is tied to a capability below.
+**Hard requirements.** Every runtime must support readiness checks, tool-free one-shot asks and a model catalog. A session runtime must also launch sessions, read their state from the screen and deliver the role's rules. Every other operation is tied to a capability below.
 
 **Binding.** Every role is bound to a runtime and a model, as two separate values, `runtime` and `model`, so the per-role `model` settings keep their meaning and an existing install needs no change. The roles are each session role (manager, worker, triage), each helper agent (`plugin/agents/*.md`) and each one-shot model call (today only the decision inbox's blind pick). An install-wide default runtime fills every role that names none, and is `claude-code`. One runtime kind may be configured more than once under different ids, such as two local model servers.
 
@@ -167,10 +167,10 @@ Before it starts a session, Klyro checks the role's needs against its runtime's 
 
 Guarantees Klyro relies on:
 
-- The hard requirements: probe, launch a session, one-shot ask, read a session's state from its screen, deliver the role's rules, and list its models.
+- The hard requirements above apply according to whether the runtime can host sessions or only answer one-shot requests.
 - A declared capability is enforced as "Session sandbox" describes for it. `pre-tool-hook` may fail open, as "Not covered" there says, so the sandbox and the deny rules stay the boundary.
 - A session's state is readable from its screen without a model call.
-- A one-shot ask has no tools.
+- A one-shot ask has no tool that can read a file, run a command, reach the network or start an agent.
 - The runtime never sends Klyro's state or config folders anywhere Klyro did not ask.
 - The runtime's credentials are covered by the "Session sandbox" deny rules, and never reach a session's prompt, a log or the web page.
 
@@ -178,11 +178,12 @@ Guarantees Klyro relies on:
 
 The kind `codex` (`src/runtimes/codex/`) runs OpenAI's Codex CLI. It answers the decision inbox's blind pick, and nothing else.
 
-- **Roles.** It declares `resume` and `transcripts-with-usage` only. It lacks `pre-tool-hook`, so the capability gate above refuses every session role on it, at start and on restore, with the sandbox on or off, and `klyro doctor` fails for a role bound to it. `klyro helper` refuses it too.
-- **One-shot ask.** `codex exec` runs once, without a saved session, in an empty temporary folder, with the owner's `config.toml` ignored and with a read-only permission profile that denies the "Session sandbox" credential and Klyro paths and turns command network access off. Shell tools, apps, memories, subagents and web search are off. The answer is the one message Codex marks as final or, where it marks none, the one message without a phase, as every version before 0.176.0 prints it. Warnings and retried requests are skipped. A tool call of any kind, a failed or unfinished turn, or no single answer is an error, and the blind pick then has no pick.
+- **Roles.** It declares no capability. Without `pre-tool-hook`, the capability gate above refuses every session role on it, at start and on restore, with the sandbox on or off, and `klyro doctor` fails for a role bound to it. `klyro helper` refuses it too.
+- **One-shot ask.** `codex exec` runs once, without a saved session, in an empty temporary folder, with the owner's `config.toml` ignored and with a read-only permission profile that denies the "Session sandbox" credential and Klyro paths and turns command network access off. These features are off: shell tools, `view_image`, image generation, apps, plugins, hooks, goals, memories, subagents, web search, skill instructions and questions to the user. `CODEX_EXEC_SERVER_URL=none` leaves Codex without an execution environment, so no tool can open a file or start a program. The answer is the one message Codex marks as final or, where it marks none, the one message without a phase, as every version before 0.176.0 prints it. Warnings and retried requests are skipped. Any tool call Codex reports, a failed or unfinished turn, or no single answer is an error, and the blind pick then has no pick.
+- **Tools that stay.** Codex has no setting for some tools. As of 0.180.0-alpha.5 a model may still be offered `apply_patch`, which fails without an execution environment; `exec` and `wait`, a JavaScript isolate with no files, programs or network; the MCP resource tools, which have no server because the owner's config is ignored; and the current time, `sleep` and a message to the user.
 - **What still reaches it.** Codex always adds the owner's own `AGENTS.override.md` or `AGENTS.md` in its home folder (`$CODEX_HOME`, else `~/.codex`) to the prompt, and had no setting that stops it as of 0.180.0. Another home folder would lose the sign-in, so Klyro leaves it as it is.
-- **Probe.** `codex --version` must be 0.137.0 or newer, the oldest version whose source was checked for every flag, feature name and permission-profile key above; `codex login status` says whether it is signed in. For a runtime in use, `klyro doctor` also runs `codex sandbox` on disposable files: both profiles must read an ordinary file and refuse a protected read and a protected write, and only the workspace profile may write in its folder. A failed check fails the runtime.
-- **Session members.** The adapter also has launch and resume arguments, a screen reader, transcripts and hooks, because the interface requires them; no session uses them yet. The guard hook `guard-codex` checks a shell command and every path a patch names, and refuses a tool or a payload it does not know. The folder-trust prompt is always the owner's to answer. Roles on Codex need its hooks to carry the whole guard and its profile to hold every deny rule first (klyro-sh/klyro#264, klyro-sh/klyro#265).
+- **Probe.** `codex --version` must be 0.147.0 or newer, the oldest version whose source has every flag, feature name, config key and variable above; a prerelease counts by its number, except one of 0.147.0 itself, which is too old. `codex login status` says whether it is signed in. For a runtime in use, `klyro doctor` also runs `codex sandbox` on disposable files: under the read-only profile it must read an ordinary file and refuse a protected read and every write. A failed check fails the runtime.
+- **Session members.** Launch, resume, hooks, rules delivery and the session policy refuse with "Codex answers one-shot prompts only". Roles on Codex need its own hooks to carry the whole guard and its profile to hold every deny rule first (klyro-sh/klyro#264, klyro-sh/klyro#265).
 
 ## GitHub model
 

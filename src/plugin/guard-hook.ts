@@ -3,7 +3,6 @@ import { appendBudget } from "../github/budget.js";
 import { configFileIn, type Env } from "../paths.js";
 import { insideRoot, proveInWorktree, type ProveInWorktree } from "../quality/journal.js";
 import { CLAUDE_CODE_HOOKS } from "../runtimes/claude-code/hooks.js";
-import type { ToolCall } from "../runtimes/types.js";
 import type { Realpath } from "./helper-guard.js";
 import { type GuardContext, ghCallCounts, ghReadCount, guardBash, guardFile } from "./hooks.js";
 
@@ -30,7 +29,7 @@ const loadBudgetGuard: BudgetLoader = async () => {
  * `bin.ts` runs them without loading the whole CLI; `klyro hook guard-*`
  * runs the same code.
  */
-export const GUARD_HOOKS: ReadonlySet<string> = new Set(["guard-bash", "guard-file", "guard-helper", "guard-codex"]);
+export const GUARD_HOOKS: ReadonlySet<string> = new Set(["guard-bash", "guard-file", "guard-helper"]);
 
 /**
  * The hook's stdout: a deny decision as JSON, or "" when the call may run. Unreadable input counts as empty.
@@ -38,7 +37,7 @@ export const GUARD_HOOKS: ReadonlySet<string> = new Set(["guard-bash", "guard-fi
  * A Klyro session's gh read is refused while the owner's budget is below the
  * budget guard's share (src/github/budget-guard.ts); that step runs only after
  * guardBash allowed the call, and any error in it allows the call.
- * `guard-helper` and `guard-codex` refuse a call they cannot read (helperReply, codexReply); the others allow it.
+ * `guard-helper` is the one guard that fails closed (helperReply).
  */
 export async function runGuardHook(
   hook: string,
@@ -51,15 +50,8 @@ export async function runGuardHook(
   realpath?: Realpath,
 ): Promise<string> {
   if (hook === "guard-helper") return helperReply(env, stdin, stateDir, configDir, realpath);
-  const refusal = (call: ToolCall) => callReason(call, env, stateDir, configDir, now, loadBudget);
-  if (hook === "guard-codex") return codexReply(env, stdin, refusal);
   const event = CLAUDE_CODE_HOOKS.event(hook, stdin);
-  const reason = event?.kind === "tool-call" ? await refusal(event) : undefined;
-  return CLAUDE_CODE_HOOKS.reply(hook, reason === undefined ? { kind: "none" } : { kind: "deny", reason });
-}
-
-/** Why the guard refuses one tool call, or undefined when it may run; an allowed command's gh calls are counted. */
-async function callReason(event: ToolCall, env: Env, stateDir: string, configDir: string, now: () => number, loadBudget: BudgetLoader): Promise<string | undefined> {
+  if (event?.kind !== "tool-call") return "";
   const context = guardContext(env, event.cwd, stateDir, configDir);
   let reason: string | undefined;
   if (event.tool === "shell") {
@@ -79,24 +71,7 @@ async function callReason(event: ToolCall, env: Env, stateDir: string, configDir
       reason = proveLockReason(env, context, (root) => insideRoot(root, resolve(context.cwd ?? root, path)));
     }
   }
-  return reason;
-}
-
-/**
- * `guard-codex`'s answer for one Codex tool call. One patch can change
- * several files, and each is checked. A call that cannot be read, or a tool
- * Klyro does not know, is refused.
- */
-async function codexReply(env: Env, stdin: string, refusal: (call: ToolCall) => Promise<string | undefined>): Promise<string> {
-  const hook = "guard-codex";
-  const { codexCalls, codexHooksAdapter } = await import("../runtimes/codex/hooks.js");
-  const calls = codexCalls(stdin, env.KLYRO_ROOT);
-  if (calls.length === 0) return codexHooksAdapter.reply(hook, { kind: "deny", reason: "Unsupported or incomplete Codex tool call" });
-  for (const call of calls) {
-    const reason = await refusal(call);
-    if (reason !== undefined) return codexHooksAdapter.reply(hook, { kind: "deny", reason });
-  }
-  return codexHooksAdapter.reply(hook, { kind: "none" });
+  return CLAUDE_CODE_HOOKS.reply(hook, reason === undefined ? { kind: "none" } : { kind: "deny", reason });
 }
 
 /**
