@@ -3,7 +3,7 @@ import { type ChangeRef, formatChangeRef, formatTicketRef, type TicketRef, ticke
 import { readIssues } from "./batch.js";
 import type { GitHubClient } from "./client.js";
 import { type GqlRollup, newestCheckTime, newestEpoch, rollupChecks } from "./rollup.js";
-import { associatedDetailsSchema, associatedPullSchema, type GqlCheckSuite, type GqlCheckSuites, type GqlListed, type GqlPull, type GqlReview, PULL_DETAILS_QUERY } from "./pull-details.js";
+import { ASSOCIATED_PULL_QUERY, associatedDetailsSchema, associatedPullSchema, type GqlCheckSuite, type GqlCheckSuites, type GqlListed, type GqlPull, type GqlReview, PULL_DETAILS_QUERY } from "./pull-details.js";
 import { changeFromParts, githubParts, parseRepo, refFromNameWithOwner } from "./refs.js";
 import type { PullFile } from "../pipeline/dependencies.js";
 import { BranchNotFoundError, ChangeRefusedError, ChangeWriteUnconfirmedError } from "../codehost/codehost.js";
@@ -111,18 +111,6 @@ function toListed(node: GqlListed): ListedChange {
     defaultBranch: node.repository.defaultBranchRef?.name ?? "",
   };
 }
-
-const ASSOCIATED_PULL_QUERY = `
-query KlyroAssociatedPull($owner: String!, $repo: String!, $number: Int!) {
-  repository(owner: $owner, name: $repo) {
-    pullRequest(number: $number) {
-      number url state isDraft mergedAt headRefName headRefOid baseRefName title body isCrossRepository
-      author { login }
-      repository { nameWithOwner defaultBranchRef { name } }
-      closingIssuesReferences(first: 1) { totalCount }
-    }
-  }
-}`;
 
 /** A pull request attached to a ticket of another tracker, by its number and the link the tracker holds. */
 export interface PullLink {

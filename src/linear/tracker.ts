@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { ensurePrivateDir, isNotFound, writeFileAtomic } from "../fsutil.js";
+import { retryingOnce } from "../once.js";
 import { type TicketRef, ticketShortId, ticketUrl } from "../refs.js";
 import { RESULT_MARKER } from "../tickets/brief.js";
 import type { Blocker, Ticket, Track } from "../tickets/model.js";
@@ -44,7 +45,7 @@ export function commentId(uuid: string): number {
 export class LinearTracker implements Tracker {
   readonly provider = "linear" as const;
   private settings: LinearSettings | undefined;
-  private viewer: Promise<string> | undefined;
+  private readonly viewer = retryingOnce(async () => (await this.api(operations.viewer, {})).viewer.id);
 
   constructor(
     private readonly setup: LinearSetup,
@@ -155,15 +156,9 @@ export class LinearTracker implements Tracker {
     return { title, closed, body: issue.description ?? "", status: { status, ...(statusProblem ? { problem: statusProblem } : {}) } };
   }
 
-  /** The id of the key's user, asked for once. A failure is not kept, so the next use asks again. */
+  /** The id of the key's user. */
   owner(): Promise<string> {
-    return (this.viewer ??= this.api(operations.viewer, {}).then(
-      ({ viewer }) => viewer.id,
-      (error: unknown) => {
-        this.viewer = undefined;
-        throw error;
-      },
-    ));
+    return this.viewer();
   }
 
   /** Changes the issue and returns it as Linear then has it; throws unless Linear confirms it changed that issue. */

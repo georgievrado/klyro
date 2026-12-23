@@ -9,6 +9,7 @@ import { autoUpdateView } from "./autoupdate.js";
 import { runBlindPick } from "./decisions/blind.js";
 import { Inbox } from "./decisions/inbox.js";
 import { EnrollmentStore, RemoteKeyStore } from "./decisions/remote-keys.js";
+import { retryingOnce } from "./once.js";
 import { IdentityStore } from "./identity/store.js";
 import type { ProveQueue } from "./quality/prove-queue.js";
 import { ServeRecordStore } from "./remote/serve.js";
@@ -248,40 +249,22 @@ export function feedWatch(deps: ContextDeps): Array<{ readonly what: FeedChange;
 
 /** What the web app's Now, Shipped and Settings views read. GitHub is signed in to on first use. */
 export function createWebViews(deps: ContextDeps, inbox: Inbox): WebViews {
-  let tracks: Promise<TrackService> | undefined;
-  let sessions: Promise<SessionService> | undefined;
-  let github: Promise<GitHubClient> | undefined;
-  const client = () => {
-    github ??= signIn(deps);
-    // A failed sign-in is tried again on the next view.
-    return github.catch((error: unknown) => {
-      github = undefined;
-      throw error;
-    });
-  };
+  // A failed sign-in is tried again on the next view.
+  const client = retryingOnce(() => signIn(deps));
+  const tracks = retryingOnce(
+    async () => {
+      const [signedIn, providers] = await Promise.all([signIn(deps), readProviders(deps)]);
+      return { service: trackServiceFor(deps, signedIn, linearSetup(deps.paths, providers)), providers };
+    },
+    // The next view reads a broken config again.
+    ({ providers }) => !(providers instanceof Error),
+  );
   const clock = deps.clock ?? systemClock;
   const shipped = new ShippedReader({ client, cache: createReadCache(deps.paths.cacheDir, clock), clock, issueTtlMs: TRACK_TTL_MS });
   return new WebViews({
     registry: trackRegistry(deps.paths),
-    tracks: () => {
-      tracks ??= Promise.all([signIn(deps), readProviders(deps)]).then(([client, providers]) => {
-        // The next view reads a broken config again.
-        if (providers instanceof Error) tracks = undefined;
-        return trackServiceFor(deps, client, linearSetup(deps.paths, providers));
-      });
-      // A failed sign-in is tried again on the next view.
-      return tracks.catch((error: unknown) => {
-        tracks = undefined;
-        throw error;
-      });
-    },
-    sessions: () => {
-      sessions ??= createSessionService(deps);
-      return sessions.catch((error: unknown) => {
-        sessions = undefined;
-        throw error;
-      });
-    },
+    tracks: async () => (await tracks()).service,
+    sessions: retryingOnce(() => createSessionService(deps)),
     store: inbox.store,
     settled: async (decision) => (await inbox.viewOf(decision)).settled,
     events: eventBus(deps),
@@ -314,24 +297,10 @@ export function createWebViews(deps: ContextDeps, inbox: Inbox): WebViews {
  * Starting the server signs in to nothing, and `tracks_list` never does.
  */
 export function mcpServices(deps: ContextDeps): McpReadServices {
-  let tracks: Promise<TrackService> | undefined;
-  let inbox: Promise<Inbox> | undefined;
   return {
     registry: trackRegistry(deps.paths),
-    tracks: () => {
-      tracks ??= createTrackService(deps);
-      return tracks.catch((error: unknown) => {
-        tracks = undefined;
-        throw error;
-      });
-    },
-    inbox: () => {
-      inbox ??= createInbox(deps).then((made) => made.inbox);
-      return inbox.catch((error: unknown) => {
-        inbox = undefined;
-        throw error;
-      });
-    },
+    tracks: retryingOnce(() => createTrackService(deps)),
+    inbox: retryingOnce(async () => (await createInbox(deps)).inbox),
   };
 }
 

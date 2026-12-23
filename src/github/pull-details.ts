@@ -1,7 +1,7 @@
 /**
  * What Klyro asks GitHub about a pull request, and the shape of the answer.
  * The schemas are the only description of it: the types are derived from them,
- * and test/pull-details.test.ts compares them with the query.
+ * and test/pull-details.test.ts compares them with the queries.
  */
 import { z } from "zod";
 import { ROLLUP_CONTEXTS_FIELDS } from "./rollup.js";
@@ -57,6 +57,19 @@ const listedSchema = z.object({
   author: z.object({ login: z.string() }).nullable(),
   repository: z.object({ nameWithOwner: z.string(), defaultBranchRef: z.object({ name: z.string() }).nullable() }),
 });
+
+/** One pull request attached to a ticket GitHub does not hold, without its checks and reviews. */
+export const ASSOCIATED_PULL_QUERY = `
+query KlyroAssociatedPull($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      number url state isDraft mergedAt headRefName headRefOid baseRefName title body isCrossRepository
+      author { login }
+      repository { nameWithOwner defaultBranchRef { name } }
+      closingIssuesReferences(first: 1) { totalCount }
+    }
+  }
+}`;
 
 /** A pull request attached to a ticket GitHub does not hold, with what says whether it closes the ticket. */
 export const associatedPullSchema = listedSchema.extend({

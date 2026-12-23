@@ -1,4 +1,4 @@
-/** Every GraphQL operation the Linear tracker sends, each with the variables it takes and the shape of its answer. */
+/** Every GraphQL operation Klyro sends to Linear, each with the variables it takes and the shape of its answer. */
 import { z } from "zod";
 import { type LinearOperation, pageOf } from "./client.js";
 
@@ -31,6 +31,11 @@ const commentSchema = withId.extend({
   editedAt: z.iso.datetime().nullable(),
   user: withId.nullable(),
 });
+
+const viewerSchema = z.object({ organization: z.object({ urlKey: z.string() }) });
+/** An issue as the reads of its attachments name it. */
+const issueNameSchema = z.object({ identifier: z.string(), team: z.object({ id: z.string() }) });
+const attachmentSchema = z.object({ url: z.string(), sourceType: z.string().nullable() });
 
 /** An issue with the fields every answer about one holds. */
 export type LinearIssue = z.infer<typeof issueSchema>;
@@ -113,6 +118,23 @@ export const operations = {
   states: operation<ById>()(
     z.object({ team: z.object({ states: z.object({ nodes: z.array(withName) }) }) }),
     "query States($id: String!) { team(id: $id) { states(first: 50) { nodes { id name } } } }",
+  ),
+  attachments: operation<PageById>()(
+    z.object({ viewer: viewerSchema, issue: issueNameSchema.extend({ attachments: pageOf(attachmentSchema) }) }),
+    `query KlyroAttachments($id: String!, $after: String) {
+      viewer { organization { urlKey } }
+      issue(id: $id) { identifier team { id } attachments(first: 50, after: $after) { nodes { url sourceType } ${PAGE_INFO} } }
+    }`,
+  ),
+  attachmentIssues: operation<{ url: string }>()(
+    z.object({ attachmentsForURL: pageOf(z.object({ issue: issueNameSchema })) }),
+    `query KlyroAttachmentIssues($url: String!) {
+      attachmentsForURL(url: $url, first: 2) { nodes { issue { identifier team { id } } } ${PAGE_INFO} }
+    }`,
+  ),
+  workspaceTeam: operation<ById>()(
+    z.object({ viewer: viewerSchema, team: z.object({ id: z.string(), key: z.string() }) }),
+    "query KlyroLinearDoctor($id: String!) { viewer { organization { urlKey } } team(id: $id) { id key } }",
   ),
   updateIssue: operation<ById & Input<IssueChange>>()(
     z.object({ issueUpdate: z.object({ success: z.literal(true), issue: issueDetailSchema }) }),

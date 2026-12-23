@@ -1,6 +1,7 @@
 import type { BranchProtection, ChangeChecks, ChangeEdit, ChangeRead, CiRun, CodeHost, DefaultBranchCiRun, DraftChange, FindingThreadsRead, LinkedPull, ListedChange, OpenChange, ReviewSnapshot, StatusWrite } from "../codehost/codehost.js";
 import { readByProvider } from "../batch.js";
 import type { Runner } from "../exec.js";
+import { retryingOnce } from "../once.js";
 import type { Env } from "../paths.js";
 import type { PullFile } from "../pipeline/dependencies.js";
 import type { ChangeRef, TicketRef } from "../refs.js";
@@ -63,7 +64,7 @@ export class GitHubCodeHost implements CodeHost {
   constructor(private readonly client: GitHubClient, private readonly links?: TicketLinks) {}
 
   /** The owner's login for tickets GitHub does not hold, read once: only the owner's changes are followed there. */
-  private login: Promise<string> | undefined;
+  private readonly login = retryingOnce(() => this.owner());
 
   async owner(): Promise<string> {
     return (await fetchViewer(this.client)).login;
@@ -87,11 +88,7 @@ export class GitHubCodeHost implements CodeHost {
 
   private async ofLinks<T>(read: (owner: string, links: TicketLinks) => Promise<T>): Promise<T> {
     if (this.links === undefined) throw new Error("This GitHub code host was made for GitHub tickets only");
-    this.login ??= this.owner().catch((error: unknown) => {
-      this.login = undefined;
-      throw error;
-    });
-    return read(await this.login, this.links);
+    return read(await this.login(), this.links);
   }
 
   openChangesFrom(at: TicketRef, branch: string): Promise<OpenChange[]> {

@@ -1,14 +1,15 @@
 import { expect, it } from "vitest";
 import { z } from "zod";
-import { PULL_DETAILS_QUERY, pullDetailsSchema } from "../src/github/pull-details.js";
+import { ASSOCIATED_PULL_QUERY, associatedPullSchema, PULL_DETAILS_QUERY, pullDetailsSchema } from "../src/github/pull-details.js";
+import { operations } from "../src/linear/operations.js";
 
-/** Each field the pull request of a query selects, as a dotted path; a fragment's fields count for the object it is on. */
+/** Each field a query selects, as a dotted path, below its pull request when it reads one; a fragment's fields count for the object it is on. */
 function selected(query: string): string[] {
   const text = query.replace(/\([^()]*\)|@\w+/g, "").replace(/\.\.\. on \w+/g, "...");
   const paths = new Set<string>();
   const open: string[] = [];
   let next = "";
-  for (const [token] of text.slice(text.indexOf("pullRequest") + "pullRequest".length).matchAll(/\.\.\.|\w+|[{}]/g)) {
+  for (const [token] of text.slice(text.indexOf("{", text.indexOf("pullRequest"))).matchAll(/\.\.\.|\w+|[{}]/g)) {
     if (token === "...") next = open.at(-1) ?? "";
     else if (token === "{") open.push(next);
     else if (token === "}") {
@@ -29,8 +30,15 @@ function keys(schema: z.core.JSONSchema.BaseSchema, at = ""): string[] {
   return [...new Set([...own, ...nested])].sort();
 }
 
-it("reads every field the details query selects, so none is dropped for a Linear ticket", () => {
-  const asked = selected(PULL_DETAILS_QUERY);
-  expect(asked).toContain("commits.nodes.commit.checkSuites.nodes.checkRuns.nodes.conclusion");
-  expect(keys(z.toJSONSchema(pullDetailsSchema))).toEqual(asked);
+it("finds nested fields and those of a fragment", () => {
+  expect(selected(PULL_DETAILS_QUERY)).toEqual(expect.arrayContaining(["commits.nodes.commit.checkSuites.nodes.checkRuns.nodes.conclusion", "timelineItems.nodes.createdAt"]));
+});
+
+// zod drops a field the schema does not name, and refuses an answer without one the query does not ask for.
+it.each<[string, string, z.ZodType]>([
+  ["PULL_DETAILS_QUERY", PULL_DETAILS_QUERY, pullDetailsSchema],
+  ["ASSOCIATED_PULL_QUERY", ASSOCIATED_PULL_QUERY, associatedPullSchema],
+  ...Object.entries(operations).map(([name, { query, schema }]) => [`Linear's ${name}`, query, schema] satisfies [string, string, z.ZodType]),
+])("%s asks for the fields its schema names, and no other", (_, query, schema) => {
+  expect(keys(z.toJSONSchema(schema))).toEqual(selected(query));
 });

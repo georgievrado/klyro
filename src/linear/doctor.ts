@@ -1,20 +1,15 @@
-import { z } from "zod";
 import type { CheckResult } from "../doctor.js";
 import { RateLimitedError } from "../tracker/tracker.js";
 import { LinearHttpError, linearQuery } from "./client.js";
 import type { LinearSetup } from "./config.js";
-
-const team = {
-  query: "query KlyroLinearDoctor($id:String!) { viewer { organization { urlKey } } team(id:$id) { id key } }",
-  schema: z.object({ viewer: z.object({ organization: z.object({ urlKey: z.string() }) }), team: z.object({ id: z.string(), key: z.string() }) }),
-};
+import { operations } from "./operations.js";
 
 /** Doctor's Linear check: the key signs in, and to the configured workspace and team. Throws what to fix for a setting or key Klyro cannot use. */
 export async function checkLinear(setup: LinearSetup, request?: typeof fetch): Promise<Omit<CheckResult, "name">> {
   const { workspace, team: teamId, prefix } = setup.mapping();
   const key = setup.key();
   try {
-    const answer = await linearQuery(key, team, { id: teamId }, request);
+    const answer = await linearQuery(key, operations.workspaceTeam, { id: teamId }, request);
     const urlKey = answer.viewer.organization.urlKey;
     if (urlKey === workspace && answer.team.id === teamId && answer.team.key === prefix) {
       return { status: "ok", detail: "Signed in to the configured Linear workspace and team with an owner-only key" };
