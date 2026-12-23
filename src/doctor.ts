@@ -629,7 +629,8 @@ async function checkGates(deps: DoctorDeps, config: KlyroConfig | undefined): Pr
   const onOff = (name: GateName, value: boolean) => `${name} is ${value ? "on" : "off"}`;
   const gates = config?.gates;
   const looser = gates === undefined ? [] : GATE_NAMES.filter((name) => gateLooser(name, gates[name])).map((name) => `gates.${onOff(name, gates[name])}`);
-  if (gates !== undefined) looser.push(...GLOBAL_GATE_NAMES.filter((name) => gateLooser(name, gates[name])).map((name) => `gates.${name} is ${gates[name]}`));
+  const is = (value: string | readonly string[]) => (typeof value === "string" ? `is ${value}` : `has ${value.length} ${value.length === 1 ? "entry" : "entries"}`);
+  if (gates !== undefined) looser.push(...GLOBAL_GATE_NAMES.filter((name) => gateLooser(name, gates[name])).map((name) => `gates.${name} ${is(gates[name])}`));
   for (const entry of await trackRegistry(deps.paths).list()) {
     // A gate the track only inherits is already named as gates.<name>.
     const own = looserGates(entry).filter((gate) => gate.from === "track");
