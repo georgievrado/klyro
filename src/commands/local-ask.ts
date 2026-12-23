@@ -12,7 +12,7 @@ export interface LocalAskIo {
   readonly stdin: () => Promise<string>;
 }
 
-/** `klyro local-ask <runtime>`: one prompt from standard input to a `local-pi` runtime, answered as JSON (SPEC "Local Pi one-shot runtime"). */
+/** `klyro local-ask <runtime>`: one prompt from standard input to a `local-pi` runtime, answered as JSON (SPEC "AI runtime", Local Pi). */
 export function registerLocalAskCommand(program: Command, deps: ContextDeps, io: LocalAskIo): void {
   program
     .command("local-ask <runtime>")
