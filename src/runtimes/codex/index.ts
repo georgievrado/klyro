@@ -3,12 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import type { Runner } from "../../exec.js";
-import { resolvePaths } from "../../paths.js";
+import { type Env, type KlyroPaths, resolvePaths } from "../../paths.js";
 import { DEFAULT_SCREEN_READER } from "../default-screen.js";
-import type { AgentRuntime, AskInput, AskResult, RuntimeCapability } from "../types.js";
+import type { AgentRuntime, AskInput, AskIsolation, AskResult, RuntimeCapability } from "../types.js";
 import { codexProbe } from "./cli.js";
 import { CODEX_CREDENTIAL_PATHS } from "./credentials.js";
-import { askProfile, probeSandbox, profileArgs } from "./sandbox.js";
+import { askProfile, codexHomeElsewhere, probeSandbox, profileArgs } from "./sandbox.js";
 
 export const CODEX_CATALOG = { models: [], acceptsOtherModels: true, effortLevels: [] };
 /** None: Codex answers one-shot prompts only, so no session role runs on it. */
@@ -29,8 +29,10 @@ export const CODEX_DEFAULT_COMMAND = "codex";
 /** Variable-name prefixes a session must not inherit: Codex's own settings and session markers. */
 export const CODEX_INHERITED_ENV_PREFIXES: readonly string[] = ["CODEX_"];
 
+const ONE_SHOT_ONLY = "Codex answers one-shot prompts only";
+
 function unsupported(): never {
-  throw new Error("Codex answers one-shot prompts only");
+  throw new Error(ONE_SHOT_ONLY);
 }
 
 /** The `codex` runtime under `id`: a one-shot ask and its probe. Every session member refuses. */
@@ -52,12 +54,24 @@ export function codexRuntime(id: string, { command }: CodexSettings): CodexRunti
     security: {
       credentialPaths: CODEX_CREDENTIAL_PATHS,
       render: unsupported,
-      sandboxReadiness: (_platform, run, paths) => probeSandbox(command, run, paths),
+      sandboxReadiness: async () => ({ ok: false, detail: ONE_SHOT_ONLY }),
     },
     installHint: "Install Codex CLI from https://developers.openai.com/codex/cli/",
     signInArgs: ["login"],
     probe: (run) => codexProbe(command, run),
+    askIsolation: (run, env, paths) => codexIsolation(command, run, env, paths),
     ask: (run, input) => codexAsk(command, run, input),
+  };
+}
+
+/** The isolation check, and a warning when Codex's sign-in is where no deny rule covers it. */
+async function codexIsolation(command: string, run: Runner, env: Env, paths: KlyroPaths): Promise<AskIsolation> {
+  const { ok, detail } = await probeSandbox(command, run, paths);
+  if (!ok) return { status: "fail", detail };
+  if (!(await codexHomeElsewhere(env))) return { status: "ok", detail };
+  return {
+    status: "warn",
+    detail: `${detail}, but CODEX_HOME names another folder than ~/.codex: Klyro denies its sessions the Codex sign-in file only in ~/.codex, and its scheduled jobs look for it there. Unset CODEX_HOME and sign in again`,
   };
 }
 

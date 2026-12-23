@@ -172,7 +172,7 @@ export interface RuntimeSecurity {
   /** The settings the runtime is started with. */
   render(policy: SecurityPolicy): Record<string, unknown>;
   /** Whether this runtime can get the OS sandbox here. */
-  sandboxReadiness(platform: NodeJS.Platform, run: Runner, paths?: KlyroPaths): Promise<SandboxSupport>;
+  sandboxReadiness(platform: NodeJS.Platform, run: Runner): Promise<SandboxSupport>;
 }
 
 // Hook events (klyro-sh/klyro#258): what a runtime's hooks tell Klyro, and what Klyro answers, in Klyro's own words.
@@ -430,6 +430,12 @@ export interface RuntimeProbe {
   readonly signedIn: boolean | null;
 }
 
+/** What `klyro doctor` shows for a runtime's one-shot isolation: `warn` when it holds but the setup leaves something open. */
+export interface AskIsolation {
+  readonly status: "ok" | "warn" | "fail";
+  readonly detail: string;
+}
+
 /** The probe members every runtime has (klyro-sh/klyro#263). */
 export interface RuntimeReadiness {
   /** Where to get it, for a runtime that is not installed. */
@@ -438,6 +444,12 @@ export interface RuntimeReadiness {
   readonly signInArgs: readonly string[];
   /** Reads whether the CLI is installed, new enough and signed in. Never throws on what the CLI prints. */
   probe(run: ProbeRun): Promise<RuntimeProbe>;
+  /**
+   * Only on a runtime whose one-shot asks rely on an isolation of its own:
+   * whether it holds here, for `klyro doctor` while the runtime is in use.
+   * `env` is the environment doctor runs in. Never throws.
+   */
+  askIsolation?(run: Runner, env: Env, paths: KlyroPaths): Promise<AskIsolation>;
   /** Only on a runtime that is an MCP client: the argv that connects it to the MCP server `server` starts. */
   mcpAddArgv?(server: readonly string[]): readonly string[];
 }

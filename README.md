@@ -93,6 +93,8 @@ Klyro works through three providers. Claude Code, GitHub Issues and GitHub are t
 
 A role can run on its own runtime: set `sessions.<role>.runtime`. Today every role needs Claude Code. Gemini CLI and local models are planned in [klyro-sh/klyro#272](https://github.com/klyro-sh/klyro/issues/272) and not supported yet.
 
+[SPEC.md "Providers"](SPEC.md#providers) describes what each provider does and where it is chosen.
+
 ### Codex CLI preview
 
 Codex CLI can give the second opinion on a decision, the blind pick. Sign in to it, add these keys to `~/.config/klyro/config.json`, and run `klyro doctor`:
@@ -105,8 +107,6 @@ Codex CLI can give the second opinion on a decision, the blind pick. Sign in to 
 ```
 
 Managers, workers, the triage and helpers do not run on Codex: Klyro refuses to start them. [The Codex page](docs/runtimes/codex.md) says what Codex receives and how to go back.
-
-[SPEC.md "Providers"](SPEC.md#providers) describes what each provider does and where it is chosen.
 
 ## Features
 

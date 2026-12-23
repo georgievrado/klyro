@@ -43,16 +43,16 @@ async function deps(overrides: Partial<DoctorDeps> = {}): Promise<DoctorDeps> {
 }
 
 describe("runDoctor", () => {
-  it.each(["ready", "signed-out", "not isolated"])("probes only the active blind-pick Codex alias: %s", async mode => {
+  it.each(["ready", "other home", "signed-out", "not isolated"])("probes only the active blind-pick Codex alias: %s", async mode => {
     const calls: string[] = [];
     const fallback = fakeRunner(allToolsWork).run;
-    const d = await deps({ run: async (program, args, options) => {
+    const d = await deps({ env: { GITHUB_TOKEN: "test-token", ...(mode === "other home" ? { CODEX_HOME: "/klyro-test/codex" } : {}) }, run: async (program, args, options) => {
       if (program !== "cx-cli" && program !== "unused-cli") return fallback(program, args, options);
       calls.push(program + " " + args[0]);
       const ok = (stdout: string) => ({ code: 0, stdout, stderr: "" });
       if (args[0] === "--version") return ok("codex-cli 0.177.4");
       if (args[0] === "login") return ok(mode === "signed-out" ? "Not logged in" : "Logged in using ChatGPT");
-      return mode === "ready" ? ok("KLYRO_READ_ONLY_OK") : { code: 1, stdout: "", stderr: "" };
+      return mode === "not isolated" ? { code: 1, stdout: "", stderr: "" } : ok("KLYRO_READ_ONLY_OK");
     } });
     await mkdir(dirname(d.paths.configFile), { recursive: true });
     await writeFile(d.paths.configFile, JSON.stringify({
@@ -60,7 +60,9 @@ describe("runDoctor", () => {
       inbox: { blindPickRuntime: "cx" },
     }));
     const checks = await runDoctor(d);
-    expect(checks.find(row => row.name === "runtime cx")?.status).toBe(mode === "ready" ? "ok" : "fail");
+    const check = checks.find(row => row.name === "runtime cx");
+    expect(check?.status).toBe(mode === "ready" ? "ok" : mode === "other home" ? "warn" : "fail");
+    expect(check?.detail.includes("CODEX_HOME")).toBe(mode === "other home");
     expect(calls).toEqual(["cx-cli --version", "cx-cli login", ...(mode === "signed-out" ? [] : ["cx-cli sandbox"])]);
   });
   it("passes every check on a healthy setup", async () => {

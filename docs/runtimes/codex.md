@@ -46,12 +46,13 @@ Klyro drops a pick when Codex reports that it used any tool.
 
 `permissionMode` and `plugin` are Claude Code's, and the config does not load with them on a Codex runtime. With `blindPickModel` at `null`, Codex uses its own default model.
 
-**Keep Codex's home folder at `~/.codex`.** Klyro denies its sessions the sign-in file only at `~/.codex/auth.json`. With `CODEX_HOME` set to another folder, sessions could read the file there.
+**Keep Codex's home folder at `~/.codex`.** Klyro denies its sessions the sign-in file only at `~/.codex/auth.json`. With `CODEX_HOME` set to another folder, sessions could read the file there, and Klyro's scheduled jobs, which start without that variable, still look in `~/.codex`. While Codex is in use, `klyro doctor` warns about it when you run it in a shell where `CODEX_HOME` is set. The Health page cannot: it is one of those jobs.
 
 ## When it does not work
 
 - **Not installed or signed out:** check `command` and the sign-in under the account that runs Klyro.
 - **Too old:** update Codex CLI. Version `0.147.0` is the oldest whose source has every option Klyro passes. An older one cannot turn off `view_image`, a tool that can send any picture on your disk to the provider.
+- **`CODEX_HOME` names another folder:** run `codex logout` while it is still set, then unset it and run `codex login`.
 - **Isolation failed:** go back to the earlier runtime until the check passes.
 - **No pick on a decision:** Klyro drops an unfinished answer, one that used a tool, and one that names no offered option. Check that your account can use the model.
 

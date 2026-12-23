@@ -15,7 +15,7 @@ Klyro runs every session, helper agent and one-shot model call through one inter
 | Security | `security`: names the credential files, renders the security policy and says whether the sandbox can run | `src/runtimes/claude-code/settings.ts`, `src/runtimes/claude-code/sandbox.ts` and `src/runtimes/claude-code/credentials.ts` | No |
 | Delivery | `delivery`: gives a session the rules, skills, owner's additions and helper agents | `src/runtimes/claude-code/plugin.ts` and `src/runtimes/claude-code/rules.ts` | No |
 | Catalog | `catalog`: the models and effort levels | `src/runtimes/claude-code/index.ts` | No |
-| Probe | `probe`, `installHint`, `signInArgs`, `mcpAddArgv`: whether the CLI is installed, new enough and signed in, and how to connect it to an MCP server | `src/runtimes/claude-code/probe.ts`; `mcpAddArgv` is in `src/runtimes/claude-code/index.ts` | Only `mcpAddArgv` |
+| Probe | `probe`, `installHint`, `signInArgs`, `mcpAddArgv`, `askIsolation`: whether the CLI is installed, new enough and signed in, how to connect it to an MCP server, and whether its one-shot isolation holds | `src/runtimes/claude-code/probe.ts`; `mcpAddArgv` is in `src/runtimes/claude-code/index.ts`; it has no `askIsolation` | Only `mcpAddArgv` and `askIsolation` |
 
 ## Capabilities
 
@@ -123,6 +123,7 @@ Keep recorded screens in a folder of the kind's own beside `test/fixtures/claude
 | `security policy` | The settings hold each deny rule and the sandbox exactly, the same every time; a sandbox without deny rules throws. |
 | `credential files` | Every session's deny list holds each file in `credentialPaths`. |
 | `probe` | Ready, signed out, not installed and unreadable output are told apart, and none of the CLI's own text comes back. |
+| `ask isolation` | `askIsolation`, where the runtime has it, fails when its CLI fails or does not start. |
 | `delivery` | `plan` writes nothing and names the folder `prepare` builds, the owner's additions are in it, and the rules appendix exists. |
 | `transcripts` | A session's transcript is found, its token use read, and its conversation resumed only from its own folder. |
 

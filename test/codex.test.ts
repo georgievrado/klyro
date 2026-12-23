@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseConfig } from "../src/config.js";
 import { codexProbe, MIN_CODEX_VERSION } from "../src/runtimes/codex/cli.js";
+import { resolvePaths } from "../src/paths.js";
 import { probeSandbox, profileArgs, readOnlyProfile } from "../src/runtimes/codex/sandbox.js";
 import { resolveRuntime } from "../src/runtimes/index.js";
 import { tempDir } from "./helpers.js";
@@ -139,7 +140,7 @@ it("never marks the native probe ready for a fake success marker without file ev
     await writeFile(join(options!.cwd!, "output"), "written");
     return { code: 0, stdout: "KLYRO_READ_ONLY_OK", stderr: "" };
   };
-  expect((await probeSandbox("codex", claims)).ok).toBe(false);
+  expect((await probeSandbox("codex", claims, resolvePaths())).ok).toBe(false);
 });
 
 it("reports parsed readiness without returning account details or inferring sign-in from exit alone", async () => {

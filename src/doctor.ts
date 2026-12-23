@@ -740,9 +740,9 @@ function runtimeChecks(deps: DoctorDeps, config: KlyroConfig): Array<Promise<Che
       if (probe === undefined) throw new Error("the probe did not run");
       if (probe.status === "rejected") throw probe.reason;
       const result = runtimeResult(runtime, probe.value);
-      if (runtime.kind !== "codex" || result.status !== "ok") return result;
-      const isolation = await runtime.security.sandboxReadiness(deps.platform, deps.run, deps.paths);
-      return { status: isolation.ok ? "ok" : "fail", detail: result.detail + ". " + isolation.detail };
+      if (runtime.askIsolation === undefined || result.status !== "ok") return result;
+      const isolation = await runtime.askIsolation(deps.run, deps.env, deps.paths);
+      return { status: isolation.status, detail: `${result.detail}. ${isolation.detail}` };
     }),
   );
 }
