@@ -183,6 +183,17 @@ export interface ShippedView {
   readonly unread?: readonly string[];
 }
 
+/** The registered tracks' names, as `klyro track list` shows them. */
+export interface TrackNamesView {
+  readonly names: ReadonlyArray<{
+    readonly ref: string;
+    /** The name to show: the one the owner set, else the one derived from the issue title, else the ref. */
+    readonly name: string;
+    /** Whether the owner set it. */
+    readonly set: boolean;
+  }>;
+}
+
 /** One merge's details, asked for when the owner opens it. Every field but the first three is left out when it cannot be read. */
 export interface ShippedDetails {
   readonly pr: string;
