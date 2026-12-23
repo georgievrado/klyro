@@ -1,6 +1,6 @@
 # Adding a provider
 
-Klyro reaches trackers and code hosts only through interfaces, and adding a provider means implementing them and passing their contract suites. GitHub Issues is the default tracker. [Linear](../README.md#linear-tracker-adapter) is an optional tracker for one mapped team. GitHub hosts the code and pull requests for both.
+Klyro reaches trackers and code hosts only through interfaces, and adding a provider means implementing them and passing their contract suites. GitHub Issues is the default tracker. [Linear](../README.md#linear-tracker-adapter) is an optional tracker for one mapped team. GitHub hosts the code and pull requests for both. AI runtimes have their own guide, [docs/runtimes.md](runtimes.md).
 
 ## The interfaces
 

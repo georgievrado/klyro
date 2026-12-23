@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { loadConfig, parseConfig } from "../src/config.js";
+import { loadConfig, parseConfig, PERMISSION_MODES, type RawConfig } from "../src/config.js";
 import { Inbox } from "../src/decisions/inbox.js";
 import { ownerKeyFile, PasskeyStore } from "../src/decisions/passkey.js";
 import { EnrollmentStore, RemoteKeyStore } from "../src/decisions/remote-keys.js";
@@ -13,6 +13,7 @@ import { FrictionLog } from "../src/friction.js";
 import { MemoryStore, memoryFile } from "../src/memory.js";
 import { DIGEST_COST, digestFile, memoryDigest } from "../src/memory-digest.js";
 import { clerkStateStore } from "../src/context.js";
+import { IdentityStore } from "../src/identity/store.js";
 import { ClerkStateStore, emptyState } from "../src/pipeline/state.js";
 import { reportsDir } from "../src/scorecard.js";
 import { ServeRecordStore } from "../src/remote/serve.js";
@@ -30,6 +31,9 @@ import { FakeClock, tempDir } from "./helpers.js";
 import { SoftAuthenticator } from "./soft-authenticator.js";
 
 const HOST = "mac.tail1234.ts.net";
+/** Assertions with no client data to read, and what each route answers to them. */
+const MALFORMED = [{}, { response: {} }];
+const UNREADABLE = "the passkey response cannot be read";
 const servers: RunningInboxServer[] = [];
 afterEach(async () => {
   for (const s of servers.splice(0)) await s.close();
@@ -132,7 +136,14 @@ async function serve(options: { stateName?: string; rulings?: boolean } = {}) {
     passkeys,
     memory: new MemoryStore({ stateDir, clock }),
   });
-  const server = await startInboxServer({ inbox, passkeys, clock, port: 0, views, settings, admin, uiDir: join(dir, "ui"), log: (line) => logged.push(line) });
+  const serverDeps = {
+    inbox, passkeys, clock, port: 0, views, settings, admin, uiDir: join(dir, "ui"), log: (line: string) => void logged.push(line),
+    identity: new IdentityStore(stateDir, clock),
+    identityCodes: new EnrollmentStore(join(stateDir, "identity", "enroll.json"), clock),
+    // Off whatever the config holds: some tests here break the file on purpose, which turns the real reader on.
+    signInConfig: { signInOn: async () => false, remoteOn: async () => false },
+  };
+  const server = await startInboxServer(serverDeps);
   servers.push(server);
   const origin = `http://localhost:${server.port}`;
   const api = async (path: string, body?: unknown, headers: Record<string, string> = {}) => {
@@ -156,7 +167,7 @@ async function serve(options: { stateName?: string; rulings?: boolean } = {}) {
     expect(options.status).toBe(200);
     return key.sign(options.body as { challenge: string });
   };
-  return { api, origin, register, sign, dir, stateDir, configFile, passkeys, records, remoteKeys, ran, launched, launch, clock, serveCalls, registry, logged, startAgain: () => startInboxServer({ inbox, passkeys, clock, port: 0, views, settings, admin, uiDir: join(dir, "ui"), log: (line) => logged.push(line) }).then((again) => (servers.push(again), again)) };
+  return { api, origin, register, sign, dir, stateDir, configFile, passkeys, records, remoteKeys, ran, launched, launch, clock, serveCalls, registry, logged, startAgain: () => startInboxServer(serverDeps).then((again) => (servers.push(again), again)) };
 }
 
 describe("admin routes", () => {
@@ -422,7 +433,9 @@ describe("All settings", () => {
       typeof value === "object" && value !== null && !Array.isArray(value) && path.join(".") !== "sessions.agents" && path.join(".") !== "providers.repoCodeHosts" && path.join(".") !== "runtimes" && path.join(".") !== "awayHours"
         ? Object.entries(value).flatMap(([k, v]) => leaves(v, [...path, k]))
         : [path.join(".")];
-    expect(keys.sort()).toEqual(leaves(parseConfig({}), []).filter((k) => k !== "version").sort());
+    // The claude-code runtime's settings lie under the `runtimes` record, so the config's own leaves do not name them.
+    const claudeCode = ["runtimes.claude-code.command", "runtimes.claude-code.permissionMode", "runtimes.claude-code.plugin"];
+    expect(keys.sort()).toEqual([...leaves(parseConfig({}), []).filter((k) => k !== "version"), ...claudeCode].sort());
     const byKey = new Map(fields.map((f) => [f.key, f]));
     expect(byKey.get("maxWorkingSessions")).toMatchObject({ type: "integer", min: 1, max: 20, group: "general", set: false, value: "3" });
     expect(byKey.get("timeZone")).toMatchObject({ type: "string", set: true, value: '"UTC"' });
@@ -464,6 +477,140 @@ describe("All settings", () => {
     expect(defaults.get("providers.repoCodeHosts")).toMatchObject({ type: "object", default: "{}", signed: true });
   });
 
+  it("marks a gate looser than its default, and no other field", () => {
+    const looser = (raw: RawConfig) => configFields(parseConfig(raw), raw).filter((f) => "looser" in f).map((f) => [f.key, f.looser]);
+    expect(looser({ gates: { autoMerge: true, requireSignature: false } }).sort()).toEqual([["gates.autoMerge", true], ["gates.requireSignature", true]]);
+    expect(looser({ gates: { acceptResults: "auto" } })).toEqual([["gates.acceptResults", true]]);
+    expect(looser({ gates: { acceptResults: "ask" } })).toEqual([]);
+    expect(looser({ gates: { sensitiveExcept: ["build.ts"] } })).toEqual([["gates.sensitiveExcept", true]]);
+    expect(looser({ gates: { sensitiveExcept: [] } })).toEqual([]);
+    for (const name of ["messagePeople", "breakingChanges"]) {
+      expect(looser({ gates: { [name]: "decide" } })).toEqual([[`gates.${name}`, true]]);
+      expect(looser({ gates: { [name]: "ask" } })).toEqual([]);
+    }
+    expect(looser({})).toEqual([]);
+    expect(looser({ gates: { autoMerge: false, requireSignature: true } })).toEqual([]);
+  });
+
+  describe("the claude-code runtime's settings", () => {
+    const COMMAND = "runtimes.claude-code.command";
+    const MODE = "runtimes.claude-code.permissionMode";
+    const PLUGIN = "runtimes.claude-code.plugin";
+    const fieldsOf = (raw: RawConfig) => configFields(parseConfig(raw), raw);
+    const shown = (raw: RawConfig) =>
+      Object.fromEntries(
+        fieldsOf(raw)
+          .filter((f) => f.key.startsWith("runtimes."))
+          .map((f) => [f.key, [f.value, f.default, f.set]]),
+      );
+
+    it("are listed straight after runtimes, at their defaults", () => {
+      const fields = fieldsOf({});
+      const at = fields.findIndex((f) => f.key === "runtimes");
+      const common = { group: "runtimes", set: false, signed: true };
+      expect(fields.slice(at + 1, at + 4)).toEqual([
+        { ...common, key: COMMAND, type: "string", nullable: false, value: '"claude"', default: '"claude"' },
+        { ...common, key: MODE, type: "enum", nullable: true, choices: [...PERMISSION_MODES], value: "null", default: "null" },
+        { ...common, key: PLUGIN, type: "boolean", nullable: false, value: "true", default: "true" },
+      ]);
+      expect(PERMISSION_MODES).toHaveLength(6);
+      expect(fields.filter((f) => f.key.startsWith("runtimes."))).toHaveLength(3);
+    });
+
+    it("show the value in use, whichever key sets it, and only for the id claude-code", () => {
+      const wanted = {
+        [COMMAND]: ['"/opt/claude"', '"claude"', true],
+        [MODE]: ['"plan"', "null", true],
+        [PLUGIN]: ["false", "true", true],
+      };
+      const settings = { command: "/opt/claude", permissionMode: "plan", plugin: false };
+      const old = { sessions: { claude: "/opt/claude", permissionMode: "plan", plugin: false } };
+      expect(shown(old)).toEqual(wanted);
+      expect(fieldsOf(old).find((f) => f.key === "runtimes")).toMatchObject({ value: "{}", set: false });
+      for (const key of ["sessions.claude", "sessions.permissionMode", "sessions.plugin"]) expect(fieldsOf(old).some((f) => f.key === key), key).toBe(false);
+      expect(shown({ runtimes: { "claude-code": { kind: "claude-code", ...settings } } })).toEqual(wanted);
+      // Another runtime's settings are neither listed nor taken for claude-code's.
+      expect(shown({ runtimes: { second: { kind: "claude-code", ...settings } } })).toEqual(shown({}));
+    });
+
+    it("show a null permission mode as set, from the new key and from the old one", () => {
+      for (const raw of [{ runtimes: { "claude-code": { kind: "claude-code", permissionMode: null } } }, { sessions: { permissionMode: null } }]) {
+        expect(shown(raw)[MODE], JSON.stringify(raw)).toEqual(["null", "null", true]);
+      }
+    });
+
+    it("are read from old keys without changing the file, and a signed write replaces only its own old key", async () => {
+      const s = await serve();
+      const before = JSON.stringify({ timeZone: "UTC", maxWorkingSessions: 4, sessions: { claude: "/opt/claude", plugin: false, worker: { model: "opus" } } });
+      await writeFile(s.configFile, before);
+      const valueOf = (body: unknown, key: string) => configViewSchema.parse(body).fields.find((f) => f.key === key)?.value;
+      expect(valueOf((await s.api("/api/admin/config")).body, PLUGIN)).toBe("false");
+      expect(await readFile(s.configFile, "utf8")).toBe(before);
+      const key = await s.register();
+      const change = { key: PLUGIN, value: "true" };
+      const answer = await s.api("/api/admin/config", { ...change, assertion: await s.sign(key, { kind: "config", ...change }) });
+      expect(answer.status).toBe(200);
+      expect(valueOf(answer.body.config, PLUGIN)).toBe("true");
+      expect(JSON.parse(await readFile(s.configFile, "utf8"))).toEqual({
+        timeZone: "UTC",
+        maxWorkingSessions: 4,
+        sessions: { claude: "/opt/claude", worker: { model: "opus" } },
+        runtimes: { "claude-code": { kind: "claude-code", plugin: true } },
+      });
+    });
+
+    it.each([
+      [COMMAND, "/opt/claude", "claude-next", "/opt/claude", MODE],
+      [MODE, "plan", "bypassPermissions", "plan", PLUGIN],
+      [PLUGIN, "false", "true", false, COMMAND],
+    ] as const)("change %s only with a passkey and a single-use signature over exactly it", async (name, value, otherValue, stored, otherKey) => {
+      const s = await serve();
+      const before = await readFile(s.configFile, "utf8");
+      const change = { key: name, value };
+      const post = (assertion?: unknown) => s.api("/api/admin/config", { ...change, ...(assertion === undefined ? {} : { assertion }) });
+      expect((await post()).status).toBe(409);
+      const key = await s.register();
+      expect((await post()).status).toBe(403);
+      for (const signed of [
+        { key: name, value: otherValue },
+        { key: otherKey, value },
+        { key: "runtimes", value },
+      ]) {
+        expect((await post(await s.sign(key, { kind: "config", ...signed }))).status, JSON.stringify(signed)).toBe(403);
+      }
+      expect(await readFile(s.configFile, "utf8")).toBe(before);
+      const assertion = await s.sign(key, { kind: "config", ...change });
+      expect((await post(assertion)).status).toBe(200);
+      const after = await readFile(s.configFile, "utf8");
+      expect(JSON.parse(after).runtimes).toEqual({ "claude-code": { kind: "claude-code", [name.slice("runtimes.claude-code.".length)]: stored } });
+      expect((await post(assertion)).status).toBe(403);
+      expect(await readFile(s.configFile, "utf8")).toBe(after);
+    });
+
+    it("open no neighbour key, parent or bad value, signed or not", async () => {
+      const s = await serve();
+      await writeFile(s.configFile, JSON.stringify({ timeZone: "UTC", runtimes: { second: { kind: "claude-code" } } }));
+      const before = await readFile(s.configFile, "utf8");
+      const key = await s.register();
+      const signed = async (change: { key: string; value: string }) => s.api("/api/admin/config", { ...change, assertion: await s.sign(key, { kind: "config", ...change }) });
+      const unlisted: Record<string, string> = {
+        "runtimes.claude-code": '{"kind":"claude-code","plugin":false}',
+        "runtimes.claude-code.kind": "claude-code",
+        "runtimes.second.plugin": "false",
+        "sessions.plugin": "false",
+        "sessions.permissionMode": "plan",
+        "sessions.claude": "/opt/claude",
+      };
+      for (const [name, value] of Object.entries(unlisted)) {
+        expect((await s.api("/api/admin/config", { key: name, value })).status, name).toBe(400);
+        expect((await signed({ key: name, value })).status, name).toBe(400);
+      }
+      expect((await signed({ key: MODE, value: "yolo" })).status).toBe(400);
+      expect((await signed({ key: COMMAND, value: '""' })).status).toBe(400);
+      expect(await readFile(s.configFile, "utf8")).toBe(before);
+    });
+  });
+
   it("marks the keys that weaken a safety check", () => {
     for (const key of [
       "remote.enabled",
@@ -494,6 +641,14 @@ describe("All settings", () => {
       "providers.codeHost",
       "providers.repoCodeHosts",
       "sensitivePaths",
+      "gates",
+      "gates.autoMerge",
+      "gates.holdNewDependencies",
+      "gates.requireSignature",
+      "gates.acceptResults",
+      "gates.sensitiveExcept",
+      "gates.messagePeople",
+      "gates.breakingChanges",
       // A parent holds signed keys: setting it whole would replace them.
       "sessions",
       "sessions.sandbox",
@@ -507,10 +662,24 @@ describe("All settings", () => {
     ]) {
       expect(configChangeSigned(key), key).toBe(true);
     }
-    for (const key of ["maxWorkingSessions", "janitor.enabled", "sessions.manager.model", "sessions.pluginX", "sessions.sandboxX", "remoteX", "github.searchSpacingMs", "sensitivePathsX"]) expect(configChangeSigned(key), key).toBe(false);
+    for (const key of ["identity.signIn", "identity"]) expect(configChangeSigned(key), key).toBe(true);
+    for (const key of ["maxWorkingSessions", "janitor.enabled", "sessions.manager.model", "sessions.pluginX", "sessions.sandboxX", "remoteX", "github.searchSpacingMs", "sensitivePathsX", "gatesX"]) expect(configChangeSigned(key), key).toBe(false);
     // Every signed key is a key the page lists.
     const keys = new Set(configFields(parseConfig({}), {}).map((f) => f.key));
     for (const key of ["janitor.disposableIgnored", "selfImprovement.repo", "selfImprovement.track", "github.acceptedBypass", "github.checksApp.id", "runtimes", "defaultRuntime", "sessions.worker.runtime", "inbox.blindPickRuntime"]) expect(keys.has(key), key).toBe(true);
+  });
+
+  it("refuses identity.signIn while no passkey exists, and the identity group whole, and changes nothing", async () => {
+    const s = await serve();
+    const before = await readFile(s.configFile, "utf8");
+    expect((await s.api("/api/admin/config", { key: "identity.signIn", value: "true" })).status).toBe(409);
+    expect((await s.api("/api/admin/config", { key: "identity", value: '{"signIn":true}' })).status).toBe(400);
+    const key = await s.register();
+    expect((await s.api("/api/admin/config", { key: "identity.signIn", value: "true" })).status).toBe(403);
+    expect(await readFile(s.configFile, "utf8")).toBe(before);
+    const change = { kind: "config", key: "identity.signIn", value: "true" };
+    expect((await s.api("/api/admin/config", { key: change.key, value: change.value, assertion: await s.sign(key, change) })).status).toBe(200);
+    expect(JSON.parse(await readFile(s.configFile, "utf8")).identity).toEqual({ signIn: true });
   });
 
   it("changes any key through the settings service, and shows where config and state live", async () => {
@@ -653,6 +822,26 @@ describe("All settings", () => {
     expect((await s.api("/api/admin/config", { key: "maxWorkingSessions", value: "5" })).status).toBe(403);
   });
 
+  it.each([
+    ["gates.autoMerge", "true", { autoMerge: true }],
+    ["gates.acceptResults", "auto", { acceptResults: "auto" }],
+    ["gates.messagePeople", "decide", { messagePeople: "decide" }],
+    ["gates.breakingChanges", "decide", { breakingChanges: "decide" }],
+  ])("changes %s only with a registered passkey's signature over that exact change", async (name, value, saved) => {
+    const s = await serve();
+    const change = { key: name, value };
+    const before = await readFile(s.configFile, "utf8");
+    expect((await s.api("/api/admin/config", change)).status).toBe(409);
+    const key = await s.register();
+    expect((await s.api("/api/admin/config", change)).status).toBe(403);
+    const other = await s.sign(key, { kind: "config", key: "gates.requireSignature", value: "true" });
+    expect((await s.api("/api/admin/config", { ...change, assertion: other })).status).toBe(403);
+    expect(await readFile(s.configFile, "utf8")).toBe(before);
+    const assertion = await s.sign(key, { kind: "config", ...change });
+    expect((await s.api("/api/admin/config", { ...change, assertion })).status).toBe(200);
+    expect(JSON.parse(await readFile(s.configFile, "utf8")).gates).toEqual(saved);
+  });
+
   it("never sets a signed or parent config key through the older settings route", async () => {
     const s = await serve();
     await s.register();
@@ -714,6 +903,30 @@ describe("passkey", () => {
     // The old key no longer signs.
     const options = await s.api("/api/admin/sign", { action: { kind: "admin", action: { id: "remote-off" } } });
     expect((await s.api("/api/admin/action", { action: { id: "remote-off" }, assertion: old.sign(options.body as { challenge: string }) })).status).toBe(403);
+  });
+});
+
+describe("an assertion that cannot be read", () => {
+  it("is refused as a wrong signature is on every signed route, and changes and runs nothing", async () => {
+    const s = await serve();
+    await s.register();
+    const state = async () => ({ config: await readFile(s.configFile, "utf8"), tracks: await readFile(join(s.dir, "tracks.json"), "utf8"), passkey: await s.passkeys.read() });
+    const before = await state();
+    for (const [path, body] of [
+      ["/api/v1/health/run", { action: "uninstall" }],
+      ["/api/v1/admin/config", { key: "maxWorkingSessions", value: "5" }],
+      ["/api/v1/settings", { kind: "switch", track: "o/r#1", name: "requireSignature", value: "false" }],
+      ["/api/v1/admin/action", { action: { id: "remote-setup", httpsPort: 8443 } }],
+      ["/api/v1/admin/passkey/replace", {}],
+      ["/api/v1/admin/remote/enroll", {}],
+    ] as const) {
+      for (const assertion of MALFORMED) {
+        expect(await s.api(path, { ...body, assertion }), `${path} ${JSON.stringify(assertion)}`).toEqual({ status: 403, body: { error: UNREADABLE } });
+      }
+    }
+    expect(await state()).toEqual(before);
+    expect([s.ran, s.launched, s.serveCalls]).toEqual([[], [], []]);
+    await expect(readFile(join(s.stateDir, "remote-enroll.json"), "utf8")).rejects.toThrow("ENOENT");
   });
 });
 
@@ -1107,6 +1320,22 @@ describe("owner ruling routes", () => {
     expect((await s.api("/api/memory/ruling", { ...c.ruling, text: "Another ruling", assertion: s.key.sign(c.options) })).status).toBe(409);
     expect((await s.api("/api/memory/ruling", { ...c.ruling })).status).toBe(400);
     await expect(readFile(s.file, "utf8")).rejects.toThrow("ENOENT");
+  });
+
+  it("refuses an assertion that cannot be read with a 409 and one text, and leaves the memory file as it was", async () => {
+    const s = await ruled();
+    const c = await s.challenge("A ruling");
+    expect((await s.api("/api/v1/memory/ruling", { ...c.ruling, assertion: s.key.sign(c.options) })).status).toBe(200);
+    const before = await readFile(s.file, "utf8");
+    const next = await s.challenge("Another ruling");
+    const retire = await s.api("/api/v1/memory/forget/challenge", { repo: "o/r", id: c.ruling.id, reason: "stale" });
+    expect(retire.status).toBe(200);
+    for (const assertion of MALFORMED) {
+      const refused = { status: 409, body: { error: UNREADABLE } };
+      expect(await s.api("/api/v1/memory/ruling", { ...next.ruling, assertion }), JSON.stringify(assertion)).toEqual(refused);
+      expect(await s.api("/api/v1/memory/forget", { ...(retire.body.retire as object), assertion }), JSON.stringify(assertion)).toEqual(refused);
+    }
+    expect(await readFile(s.file, "utf8")).toBe(before);
   });
 
   it("retires a verified ruling only with a signed retire challenge, and an ordinary fact without one", async () => {

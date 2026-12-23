@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { GATE_NAMES } from "../config.js";
 import { ASK_FIRST, BATCH_MAX } from "../decisions/model.js";
 import {
   AUTO_OUTCOMES,
@@ -21,6 +22,7 @@ import {
 } from "./shared.js";
 import { awayAction, ownerActionSchema } from "./schemas-actions.js";
 import type { Assert, Matches, Mutable } from "./schema-checks.js";
+import type { IdentityView } from "./shared-admin.js";
 import type { SettingHelp } from "./shared-settings-help.js";
 
 /**
@@ -175,7 +177,7 @@ export const settingsSchema = z
       triage: role,
       runtimes: z.strictObject({ ids: z.array(z.string()).readonly(), default: z.string(), blindPick: z.string().nullable() }).meta({ id: "RuntimeValues" }),
     }),
-    tracks: z.array(z.strictObject({ ref: z.string(), switches })),
+    tracks: z.array(z.strictObject({ ref: z.string(), switches, looser: z.array(z.strictObject({ name: z.enum(GATE_NAMES), from: z.enum(["track", "gates"]) })) })),
     log: z.array(z.strictObject({ at: iso, by: z.enum(["page", "cli", "remote"]), command: z.string(), note: z.string().optional() })),
     defaults: z.strictObject({
       config: z.strictObject(Object.fromEntries(WEB_CONFIG_KEYS.map((key) => [key, z.string()])) as Record<(typeof WEB_CONFIG_KEYS)[number], z.ZodString>),
@@ -301,7 +303,12 @@ export const decisionViewSchema = z
       .meta({ description: "What this decision links to. GET /decisions always sets it; the answer routes leave it out." }),
   })
   .meta({ id: "DecisionView" });
-export const answeredSchema = decisionViewSchema.extend({ told: z.boolean() }).meta({ id: "AnsweredDecision" });
+export const answeredSchema = decisionViewSchema
+  .extend({
+    told: z.boolean(),
+    gateSkipped: z.boolean().meta({ description: "The answer counts without a passkey signature only because requireSignature is off, on the track or in the config's gates." }),
+  })
+  .meta({ id: "AnsweredDecision" });
 export const batchAnsweredSchema = z.strictObject({ decisions: z.array(decisionViewSchema), told: z.boolean() }).meta({ id: "BatchAnsweredDecisions" });
 export const decisionsSchema = z
   .strictObject({
@@ -345,11 +352,9 @@ export const batchAnswerBody = z
   })
   .meta({ id: "BatchAnswerRequest" });
 
+const switchChange = z.strictObject({ kind: z.literal("switch"), track: z.string().max(300), name: z.enum(SWITCHES), value: z.string().max(20) });
 export const settingsChange = z
-  .discriminatedUnion("kind", [
-    z.strictObject({ kind: z.literal("config"), key: z.enum(WEB_CONFIG_KEYS), value: z.string().max(200) }),
-    z.strictObject({ kind: z.literal("switch"), track: z.string().max(300), name: z.enum(SWITCHES), value: z.string().max(20) }),
-  ])
+  .discriminatedUnion("kind", [z.strictObject({ kind: z.literal("config"), key: z.enum(WEB_CONFIG_KEYS), value: z.string().max(200) }), switchChange])
   .meta({ id: "SettingsChange" });
 /** A settings change; over Tailscale it carries an assertion signing exactly this change. */
 export const settingsBody = z
@@ -362,10 +367,29 @@ export const settingsResult = z.strictObject({ command: z.string(), settings: se
 export const emptyBody = z.strictObject({}).meta({ id: "Empty" });
 /** Starting an update; over Tailscale it carries an assertion signing `{ "kind": "update" }`. */
 export const updateRunBody = z.strictObject({ assertion: webauthnResponse.optional() }).meta({ id: "UpdateRunRequest" });
-/** What a remote device asks to sign before a signed settings change or update. */
+/** A role's prompt additions to sign ("" clears them). */
+const promptFields = { role: z.string().max(80), text: z.string().max(16_000) };
+/** The admin actions a phone may sign; `POST /admin/action` takes the first two, `POST /health/run` the third. */
+export const remoteOffAction = z.strictObject({ id: z.literal("remote-off") });
+export const remoteKeyRemoveAction = z.strictObject({ id: z.literal("remote-key-remove"), key: z.string().min(6).max(200) });
+export const uninstallAction = z.strictObject({ id: z.literal("uninstall") });
+/** A settings change to sign: any one config key, as `POST /admin/config` takes it, or a track switch. */
+const signableChange = z
+  .discriminatedUnion("kind", [z.strictObject({ kind: z.literal("config"), key: z.string().min(1).max(100), value: z.string().max(4000) }), switchChange])
+  .meta({ id: "SignableChange" });
+/**
+ * What a remote device asks to sign before a signed change. With `remote.full`
+ * off the server takes only a SettingsChange, an update or away mode.
+ */
 export const signChallengeBody = z
   .strictObject({
-    action: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("settings"), change: settingsChange }), z.strictObject({ kind: z.literal("update") }), awayAction]),
+    action: z.discriminatedUnion("kind", [
+      z.strictObject({ kind: z.literal("settings"), change: signableChange }),
+      z.strictObject({ kind: z.literal("update") }),
+      awayAction,
+      z.strictObject({ kind: z.literal("admin"), action: z.discriminatedUnion("id", [remoteOffAction, remoteKeyRemoveAction, uninstallAction]) }),
+      z.strictObject({ kind: z.literal("prompt"), ...promptFields }),
+    ]),
   })
   .meta({ id: "SignChallengeRequest" });
 /** Registering a passkey; over Tailscale, `code` is the one-time code from the local Settings page. */
@@ -378,8 +402,7 @@ export const roleSetBody = z
   .strictObject({ kind: z.literal("set"), role: z.string().max(80), key: z.enum(ROLE_KEYS), value: z.string().max(200) })
   .meta({ id: "RoleSetRequest" });
 export const roleSetResult = z.strictObject({ command: z.string(), roles: rolesSchema }).meta({ id: "RoleSetResult" });
-/** A role's prompt additions to sign ("" clears them). */
-export const promptChallengeBody = z.strictObject({ role: z.string().max(80), text: z.string().max(16_000) }).meta({ id: "PromptChallengeRequest" });
+export const promptChallengeBody = z.strictObject(promptFields).meta({ id: "PromptChallengeRequest" });
 /** A role's prompt additions; once a passkey is registered it carries an assertion signing this role and text. */
 export const promptBody = z
   .strictObject({ role: z.string().max(80), text: z.string().max(16_000), assertion: webauthnResponse.optional() })
@@ -387,7 +410,31 @@ export const promptBody = z
 export const promptResult = z
   .strictObject({ command: z.string(), added: z.number().int(), removed: z.number().int(), roles: rolesSchema })
   .meta({ id: "PromptResult" });
-export const registeredSchema = z.strictObject({ registered: z.literal(true) }).meta({ id: "PasskeyRegistered" });
+/** While sign-in is on, a first passkey on the localhost page is signed in at once: `token` and `expiresAt`. */
+export const registeredSchema = z
+  .strictObject({ registered: z.literal(true), token: z.string().optional(), expiresAt: iso.optional() })
+  .meta({ id: "PasskeyRegistered" });
+
+// ---- sign-in on the localhost page (SPEC "Identity") ----
+
+export const identitySchema = z
+  .strictObject({
+    /** Whether the localhost page needs sign-in (`identity.signIn`). */
+    signIn: z.boolean(),
+    /** Whether a local passkey is registered; false too when its file cannot be read. */
+    passkey: z.boolean(),
+    /** Whether this request's bearer token is a live session. */
+    signedIn: z.boolean(),
+    recovery: z.string().describe("How to get back in without a passkey this page knows"),
+    warning: z.string().optional().describe("Set while remote access leaves a way around sign-in"),
+  })
+  .meta({ id: "Identity" });
+/** `code` is the one-time code from `klyro identity code`, for a passkey with no device record. */
+export const signInBody = z.strictObject({ assertion: webauthnResponse, code: z.string().max(40).optional() }).meta({ id: "SignInRequest" });
+export const signedInSchema = z
+  .strictObject({ token: z.string().describe("Sent as `Authorization: Bearer <token>`; shown once"), expiresAt: iso })
+  .meta({ id: "SignedIn" });
+export const signedOutSchema = z.strictObject({ signedOut: z.literal(true) }).meta({ id: "SignedOut" });
 
 /** One setting's help (src/web/shared-settings-help.ts). */
 const settingHelpSchema = z
@@ -420,6 +467,7 @@ export type SchemaChecks = [
   Assert<Matches<z.infer<typeof sessionsSchema>, SessionsResponse>>,
   Assert<Matches<z.infer<typeof rolesSchema>, RolesView>>,
   Assert<Matches<z.infer<typeof settingHelpSchema>, SettingHelp>>,
+  Assert<Matches<z.infer<typeof identitySchema>, IdentityView>>,
   // Decisions are open objects: only the schema's side must fit the type.
   Assert<[Mutable<z.infer<typeof decisionsSchema>>] extends [Mutable<DecisionsResponse>] ? true : false>,
   Assert<[Mutable<z.infer<typeof decisionViewSchema>>] extends [Mutable<DecisionViewJson>] ? true : false>,

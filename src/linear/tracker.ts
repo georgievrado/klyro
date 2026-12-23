@@ -256,6 +256,11 @@ export class LinearTracker implements Tracker {
     return { body: d.description ?? "", closed, status: { status }, viewer, ...(editor ? { editor } : {}) };
   }
 
+  /** One request per ticket: an install has one Linear team, and its board is small. */
+  readBriefs(refs: readonly TicketRef[]) {
+    return Promise.allSettled(refs.map((ref) => this.readBrief(ref)));
+  }
+
   async comment(ref: TicketRef, body: string) {
     const issueId = (await this.detail(ref)).id;
     const { commentCreate } = await this.api<{ commentCreate: { success: boolean; comment: { id: string; url: string } } }>(

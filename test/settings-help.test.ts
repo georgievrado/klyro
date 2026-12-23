@@ -17,17 +17,10 @@ import { type SettingHelp, SETTINGS_HELP, type SettingsHelp } from "../src/web/s
 const ROOT = join(import.meta.dirname, "..");
 /**
  * Keys configFields() does not list one by one: sessions.agents, shown
- * read-only through ELSEWHERE; the claude-code runtime's settings, set inside
- * the one `runtimes` field or with klyro config set; and the old keys they
- * replaced, still read but never set (LEGACY_RUNTIME_KEYS).
+ * read-only through ELSEWHERE, and the old keys that the claude-code runtime's
+ * settings replaced, still read but never set (LEGACY_RUNTIME_KEYS).
  */
-const EXTRA_CONFIG_KEYS = [
-  "sessions.agents",
-  "runtimes.claude-code.command",
-  "runtimes.claude-code.permissionMode",
-  "runtimes.claude-code.plugin",
-  ...Object.keys(LEGACY_RUNTIME_KEYS),
-];
+const EXTRA_CONFIG_KEYS = ["sessions.agents", ...Object.keys(LEGACY_RUNTIME_KEYS)];
 
 const fields: readonly ConfigField[] = configFields(parseConfig({ timeZone: "UTC" }), {});
 const fieldOf = new Map(fields.map((f) => [f.key, f]));
@@ -164,7 +157,9 @@ describe("settings help catalogue", () => {
     expect(badOptions(withEntry("qualityGate.requiredScanners", { ...scanners, options: [...(scanners.options ?? []), { value: "trivy", text: "x" }] }))).toHaveLength(1);
     const { options: _sandbox, ...sandbox } = entry("sessions.sandbox.enabled");
     expect(badOptions(withEntry("sessions.sandbox.enabled", sandbox))).toHaveLength(1);
-    // The claude-code runtime's settings are not fields of their own, so their choices are checked here.
+    // configFields() lists the claude-code runtime's settings, so badOptions checks their choices too.
+    const mode = entry("runtimes.claude-code.permissionMode");
+    expect(badOptions(withEntry("runtimes.claude-code.permissionMode", { ...mode, options: mode.options?.slice(1) ?? [] }))).toHaveLength(1);
     expect(entry("runtimes.claude-code.permissionMode").options?.map((o) => o.value)).toEqual([...PERMISSION_MODES]);
     expect(entry("runtimes.claude-code.plugin").options?.map((o) => o.value)).toEqual(["true", "false"]);
     const { options: _merge, ...merge } = entry("track.autoMerge");
@@ -189,6 +184,44 @@ describe("settings help catalogue", () => {
     // Strict: the text "true" is not the boolean.
     const loose = { ...merge, confirm: { value: "true", text: "x" } } as unknown as SettingHelp;
     expect(badSwitchConfirms(withEntry("track.autoMerge", loose))).toEqual(["track.autoMerge: confirm.value must be true"]);
+  });
+
+  it("asks about the sandbox only when it is turned off, and says what each value does where it cannot run", () => {
+    expect(entry("sessions.sandbox.enabled").confirm?.value).toBe(false);
+    const { value, text } = entry("sessions.sandbox.whenUnavailable").confirm ?? { text: "" };
+    expect(value).toBeUndefined();
+    expect(text).toContain("guard-only");
+    expect(text).toContain("refuse");
+  });
+
+  it("asks about the guard only when it is turned off, and about remote access, the full portal and auto update only when turned on", () => {
+    expect(entry("runtimes.claude-code.plugin").confirm?.value).toBe(false);
+    for (const key of ["remote.enabled", "remote.full", "updates.auto"]) expect(entry(key).confirm?.value, key).toBe(true);
+    for (const key of ["runtimes", "runtimes.claude-code.command", "runtimes.claude-code.permissionMode", "selfImprovement.fixes"]) expect(entry(key).confirm?.value, key).toBeUndefined();
+  });
+
+  it("asks a question that is true for every value of the command, the runtimes and the triage's fixes", () => {
+    const command = entry("runtimes.claude-code.command").confirm?.text;
+    expect(command).toContain("Every new session will run the program named here, with your sign-in");
+    expect(command).not.toContain("instead of Claude Code");
+    expect(entry("runtimes").confirm?.text).toContain("guard");
+    expect(entry("selfImprovement.fixes").confirm?.text).toMatch(/\bprs\b.*\bissues\b/);
+  });
+
+  it("asks about the triage's track and the disposable files with a text that is true for every value", () => {
+    const track = entry("selfImprovement.track").confirm?.text;
+    for (const word of [/\bprs\b/, /\bissues\b/, /tickets/, /\bPRs\b/, /\bno track\b/]) expect(track).toMatch(word);
+    const files = entry("janitor.disposableIgnored").confirm?.text;
+    for (const word of [/whole list/, /on GitHub/]) expect(files).toMatch(word);
+  });
+
+  it("names everything the watchdog does, not only its messages", () => {
+    for (const key of ["watchdog.autoFix", "watchdog.capPerHour", "watchdog.stopAfter"]) {
+      expect(entry(key).what, key).toMatch(/message/);
+      expect(entry(key).what, key).toMatch(/restart/);
+    }
+    for (const key of ["watchdog.autoFix", "watchdog.capPerHour"]) expect(entry(key).what, key).toMatch(/compaction/);
+    for (const key of ["watchdog.capPerHour", "watchdog.stopAfter"]) expect(entry(key).units, key).not.toBe("messages");
   });
 
   it("matches each field's range and default, and each switch's default, with readyFloor from 0 to 50", () => {
@@ -221,5 +254,21 @@ describe("settings help catalogue", () => {
     expect(await badSources(SETTINGS_HELP)).toEqual([]);
     expect(await badSources(withEntry("timeZone", { ...entry("timeZone"), source: "src/nope.ts" }))).toEqual(["timeZone: source src/nope.ts does not exist"]);
     expect(await badSources(withEntry("timeZone", { ...entry("timeZone"), source: "test/helpers.ts" }))).toEqual(["timeZone: source test/helpers.ts is not a file under src/"]);
+  });
+
+  it("says what gates.acceptResults gives up before it is changed", () => {
+    expect(SETTINGS_HELP["gates.acceptResults"]).toMatchObject({ risk: "high", takesEffect: "now", related: ["gates.autoMerge", "gates.requireSignature"] });
+    expect(SETTINGS_HELP["gates.acceptResults"]?.confirm).toEqual({
+      text: "With auto, Klyro closes a ships: none ticket when its result marks every acceptance item PASS, without asking you. The result is posted under your login (a worker's report posts there too), and Klyro does not read it against the brief. Change it?",
+    });
+  });
+
+  it.each([
+    ["gates.messagePeople", "gates.breakingChanges"],
+    ["gates.breakingChanges", "gates.messagePeople"],
+  ])("says what %s gives up before it is changed", (key, other) => {
+    expect(SETTINGS_HELP[key]).toMatchObject({ risk: "high", takesEffect: "now", related: [other, "gates.requireSignature"] });
+    const text = SETTINGS_HELP[key]?.confirm?.text ?? "";
+    for (const part of ["a manager goes ahead", "without asking you and without your passkey", "Klyro records the decision, but does not check what the manager then does"]) expect(text).toContain(part);
   });
 });

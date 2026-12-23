@@ -1,17 +1,21 @@
-import type { BranchProtection, ChangeRead, CiRun, CodeHost, FindingThreadsRead, LinkedPull, ReviewSnapshot, StatusWrite } from "../codehost/codehost.js";
+import type { BranchProtection, ChangeChecks, ChangeRead, CiRun, CodeHost, DefaultBranchCiRun, DraftChange, FindingThreadsRead, LinkedPull, ListedChange, OpenChange, ReviewSnapshot, StatusWrite } from "../codehost/codehost.js";
 import type { Runner } from "../exec.js";
 import type { Env } from "../paths.js";
 import type { PullFile } from "../pipeline/dependencies.js";
 import type { ChangeRef, TicketRef } from "../refs.js";
-import { latestCiRun, rerunFailedJobs, runJobs } from "./actions.js";
+import { latestCiRun, latestDefaultBranchRun, rerunFailedJobs, runJobs } from "./actions.js";
 import { createGitHubClient, fetchTokenAccess, fetchViewer, type GitHubClient, type GitHubClientOptions, type TokenAccess, type ViewerInfo } from "./client.js";
 import { readBranchProtection } from "./protection.js";
 import {
   fetchFindingThreads,
   fetchAssociatedPulls,
+  fetchLinkedChanges,
   fetchLinkedPulls,
   fetchPullFiles,
+  listOpenPullsFrom,
+  openDraftPull,
   postPullComment,
+  readChangeChecks,
   readPull,
   readReviewSnapshot,
   setCommitStatus,
@@ -64,6 +68,18 @@ export class GitHubCodeHost implements CodeHost {
     return fetchLinkedPulls(this.client, ticket, options);
   }
 
+  changesClosingEach(tickets: readonly TicketRef[]): Promise<Array<PromiseSettledResult<ListedChange[]>>> {
+    return fetchLinkedChanges(this.client, tickets);
+  }
+
+  openChangesFrom(at: TicketRef, branch: string): Promise<OpenChange[]> {
+    return listOpenPullsFrom(this.client, at, branch);
+  }
+
+  openDraftChange(at: TicketRef, draft: DraftChange): Promise<ChangeRef> {
+    return openDraftPull(this.client, at, draft);
+  }
+
   readChange(change: ChangeRef): Promise<ChangeRead> {
     return readPull(this.client, change);
   }
@@ -74,6 +90,10 @@ export class GitHubCodeHost implements CodeHost {
 
   readReview(change: ChangeRef): Promise<ReviewSnapshot> {
     return readReviewSnapshot(this.client, change);
+  }
+
+  changeChecks(change: ChangeRef): Promise<ChangeChecks> {
+    return readChangeChecks(this.client, change);
   }
 
   writeChangeBody(change: ChangeRef, body: string): Promise<void> {
@@ -108,8 +128,16 @@ export class GitHubCodeHost implements CodeHost {
     return { id: run.id, status: run.status, attempt: run.attempt, url: run.url, jobs };
   }
 
-  rerunFailedJobs(change: ChangeRef, runId: number): Promise<void> {
-    return rerunFailedJobs(this.client, change, runId);
+  /** The newest `ci.yml` run a push to the default branch started: one repo read, one runs read, then one jobs read when there is a run. */
+  async defaultBranchCi(at: TicketRef): Promise<DefaultBranchCiRun | undefined> {
+    const run = await latestDefaultBranchRun(this.client, at);
+    if (run === undefined) return undefined;
+    const jobs = await runJobs(this.client, at, run.id);
+    return { id: run.id, status: run.status, attempt: run.attempt, url: run.url, branch: run.branch, headSha: run.headSha, jobs };
+  }
+
+  rerunFailedJobs(at: ChangeRef | TicketRef, runId: number): Promise<void> {
+    return rerunFailedJobs(this.client, at, runId);
   }
 
   /** The signed-in login and GitHub's rate limit; GitHub's alone, so not on CodeHost. */

@@ -81,6 +81,11 @@ export interface LinkedPull {
   readonly headSha: string;
   readonly headRef: string;
   readonly checks: ChecksState;
+  /**
+   * True only when `checks` reads success because a cancelled run another run
+   * took over was set aside, while the host itself counts it as a failure.
+   */
+  readonly cancelledRunSetAside?: true;
   readonly mergeState: MergeState;
   readonly reviewDecision: ReviewDecision;
   /**
@@ -88,8 +93,8 @@ export interface LinkedPull {
    * commit, and no such reviewer's newest verdict asks for changes.
    */
   readonly approvedAtHead: boolean;
-  /** How many issues this PR closes on merge. */
-  readonly closesCount: number;
+  /** How many issues this PR closes on merge; undefined on a closed or merged one, where it is not read. */
+  readonly closesCount?: number;
   readonly mergedAt?: string;
   /** GitHub login of the PR's author. */
   readonly author: string;
@@ -117,6 +122,16 @@ export interface LinkedPull {
   readonly lastChangesReview?: { readonly id: string; readonly at: string };
   /** The PR's review threads whose id passes `SAFE_ID`; undefined means none. */
   readonly reviewThreads?: readonly ReviewThread[];
+  /**
+   * When what makes the pull request ready last changed, by the host's own
+   * clock, in epoch milliseconds: the newest of its head's checks and
+   * statuses, its writers' approvals and change requests, and it leaving
+   * draft, being reopened, force-pushed or given another base branch, or
+   * having a review dismissed. Undefined when any of these times was not read.
+   * Other changes, such as a resolved thread, have no time here. The App that
+   * reports a check run may set its completion time itself.
+   */
+  readonly changedAt?: number;
 }
 
 /** A review thread, by id only. Only `findingThreads` reads review thread text, for held findings (src/pipeline/held-findings.ts). */
@@ -159,6 +174,8 @@ export interface FindingThreadsRead {
   /** The PR author's login. */
   readonly author: string;
   readonly headSha: string;
+  /** The head commit's committer date, set by whoever made the commit; unset when the read did not give the head's own. */
+  readonly headCommittedAt?: string;
   /** CHANGES_REQUESTED reviews, newest last: login, Bot or not, the commit, submittedAt. */
   readonly changesReviews: readonly { readonly author: string; readonly bot: boolean; readonly commit: string; readonly at: string }[];
   readonly threads: readonly FindingThread[];
@@ -178,6 +195,8 @@ export interface SeenReview {
   readonly author: string;
   /** The commit the review is on. */
   readonly commit: string;
+  /** When the review was submitted; left out when the host gives no valid time. */
+  readonly submittedAt?: string;
 }
 
 /** What one read of the PR returns. */
@@ -190,6 +209,27 @@ export interface ReviewSnapshot {
   readonly checks: HeadChecks;
   /** Reviews on the PR by anyone but its author, oldest first. */
   readonly reviews: readonly SeenReview[];
+  /** When the PR's author last commented on it; left out when no comment read is the author's. */
+  readonly authorCommentedAt?: string;
+}
+
+/** One check on a change's head: a check run or a commit status. url is an https link to its details, or empty. */
+export interface ChangeCheck {
+  readonly name: string;
+  readonly state: "success" | "failure" | "pending" | "skipped";
+  readonly url: string;
+}
+
+/**
+ * The checks on a change's head. stale: the last commit is not the head yet,
+ * so no check is listed. truncated: the host holds more checks than were read.
+ */
+export interface ChangeChecks {
+  readonly headSha: string;
+  readonly stale: boolean;
+  readonly truncated: boolean;
+  /** Failures first, then pending, success and skipped; by name within each. */
+  readonly checks: readonly ChangeCheck[];
 }
 
 /** A commit status to set on a change's head. Its context is Klyro's own name, such as `klyro/review`. */
@@ -225,15 +265,74 @@ export interface CiRun {
   readonly jobs: readonly CiJob[];
 }
 
+/** The newest CI run a push to the repo's default branch started. */
+export interface DefaultBranchCiRun extends CiRun {
+  readonly branch: string;
+  readonly headSha: string;
+}
+
+/** A change that closes a ticket as a list of them gives it: everything but its checks, reviews and threads. */
+export type ListedChange = Pick<LinkedPull, "ref" | "url" | "state" | "draft" | "headSha" | "headRef" | "mergedAt" | "author" | "baseRef" | "defaultBranch">;
+
+/** Which change closes a ticket, and whose it is: all that a check of many tickets needs. */
+export type LinkedChange = Pick<LinkedPull, "ref" | "state" | "draft" | "author">;
+
+/** An open change from one branch, and who opened it. */
+export interface OpenChange {
+  readonly ref: ChangeRef;
+  /** The author's login; "" when the host gives none. */
+  readonly author: string;
+}
+
+/** A draft change to open: from which branch, and its texts. */
+export interface DraftChange {
+  readonly branch: string;
+  readonly title: string;
+  readonly body: string;
+}
+
+/** The host has no such branch, so no change was opened from it. */
+export class BranchNotFoundError extends Error {
+  constructor(readonly branch: string) {
+    super(`the code host has no branch ${branch}`);
+    this.name = "BranchNotFoundError";
+  }
+}
+
+/** The host did not say how the request to open a change ended: the change may have been made. */
+export class ChangeMaybeMadeError extends Error {
+  constructor(detail: string, options?: ErrorOptions) {
+    super(`the code host did not confirm the change: ${detail}`, options);
+    this.name = "ChangeMaybeMadeError";
+  }
+}
+
 export interface CodeHost {
   readonly provider: ProviderId;
   /** The login Klyro writes with: the owner. Only changes it opened and statuses it set count. */
   owner(): Promise<string>;
-  /** Changes that close the ticket on merge, open ones first; with checksApp, that App's check runs on each head. */
+  /**
+   * Changes that close the ticket on merge, open ones first; with checksApp,
+   * that App's check runs on each open one's head. Only an open change's
+   * checks, reviews and threads are read; a closed or merged one's are empty.
+   */
   changesClosing(ticket: TicketRef, options?: { checksApp?: number | null }): Promise<LinkedPull[]>;
+  /** The changes `changesClosing` would list, for many tickets in few requests: one result per ticket, in order. Never rejects. */
+  changesClosingEach(tickets: readonly TicketRef[]): Promise<Array<PromiseSettledResult<ListedChange[]>>>;
+  /** The open changes from `branch` of `at`'s own repo, read fresh: never one from a fork's branch of the same name. */
+  openChangesFrom(at: TicketRef, branch: string): Promise<OpenChange[]>;
+  /**
+   * Opens a draft change from a branch of `at`'s repo into its default branch,
+   * with one request that is never repeated after a failure. Throws a
+   * BranchNotFoundError when the host has no such branch, and a
+   * ChangeMaybeMadeError when it does not say whether the change was made.
+   */
+  openDraftChange(at: TicketRef, draft: DraftChange): Promise<ChangeRef>;
   readChange(change: ChangeRef): Promise<ChangeRead>;
   changeFiles(change: ChangeRef): Promise<PullFile[]>;
   readReview(change: ChangeRef): Promise<ReviewSnapshot>;
+  /** Every check on the change's head, read fresh. */
+  changeChecks(change: ChangeRef): Promise<ChangeChecks>;
   writeChangeBody(change: ChangeRef, body: string): Promise<void>;
   /** The PR's review threads with their comments, its head and its changes-requested reviews, in one read. */
   findingThreads(change: ChangeRef): Promise<FindingThreadsRead>;
@@ -250,6 +349,8 @@ export interface CodeHost {
   branchProtection(owner: string, repo: string): Promise<BranchProtection>;
   /** The newest run of the repo's CI workflow on headSha with its jobs; undefined when the repo has no such run. */
   ciJobs?(change: ChangeRef, headSha: string): Promise<CiRun | undefined>;
-  /** Re-runs the failed and cancelled jobs of a CI run. */
-  rerunFailedJobs?(change: ChangeRef, runId: number): Promise<void>;
+  /** The newest run of the CI workflow a push to the default branch of `at`'s repo started, with its jobs; undefined when there is none. */
+  defaultBranchCi?(at: TicketRef): Promise<DefaultBranchCiRun | undefined>;
+  /** Re-runs the failed and cancelled jobs of a CI run in `at`'s repo. */
+  rerunFailedJobs?(at: ChangeRef | TicketRef, runId: number): Promise<void>;
 }

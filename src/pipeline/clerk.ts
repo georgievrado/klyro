@@ -2,42 +2,62 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { Clock } from "../clock.js";
 import type { EventBus, NewEvent } from "../events/bus.js";
-import type { CheckRunSummary, CiRun, FindingThreadsRead, LinkedPull, ReviewDecision } from "../codehost/codehost.js";
+import type { CheckRunSummary, CiRun, DefaultBranchCiRun, FindingThreadsRead, LinkedPull, ReviewDecision } from "../codehost/codehost.js";
 import { LockTimeoutError, withLock } from "../lock.js";
-import { activityJson, type SessionActivity } from "../sessions/activity.js";
+import { activityJson, type SessionActivity, waitsOnBackgroundShells } from "../sessions/activity.js";
 import { DEFAULT_SCREEN_READER } from "../runtimes/index.js";
-import { checksDoneLine, nudgeLine, readWait, reviewLine, sendOnce, type Wait, waitLock } from "../sessions/wait.js";
+import { isOver, sleepsOnTicket } from "./ticket-wait.js";
+import { checksDoneLine, nudgeLine, readWait, reviewLine, sendOnce, ticketDoneLine, type Wait, waitLock } from "../sessions/wait.js";
 import type { SessionService, SessionState, SessionView } from "../sessions/service.js";
 import type { SessionRestore } from "../sessions/restore.js";
 import { activityText, duration } from "../web/shared.js";
 import { isStartable, type Ticket } from "../tickets/model.js";
-import { type ChangeRef, changeIdentity, changeRepo, changeShortId, formatChangeRef, formatTicketRef, parseChangeRef, parseTicketRef, sameTicket, type TicketRef, ticketIdentity, ticketRepo } from "../refs.js";
-import { DEFAULT_SWITCHES, type TrackRegistry, type TrackSwitches } from "../tracks/registry.js";
+import { type ChangeRef, changeIdentity, changeRepo, changeShortId, formatChangeRef, formatTicketRef, parseChangeRef, parseTicketRef, sameTicket, type TicketRef, ticketIdentity, ticketRepo, ticketRepoKey } from "../refs.js";
+import { DEFAULT_SWITCHES, type GateSources, type TrackRegistry, type TrackSwitches } from "../tracks/registry.js";
 import type { TrackService } from "../tracks/service.js";
 import type { Inbox } from "../decisions/inbox.js";
 import { type Decision, MAX_EVIDENCE, MAX_FACT } from "../decisions/model.js";
 import { safeText } from "../text.js";
+import { mergeRecordDetail, mergeRecordLine, type SkippedGate } from "../gates.js";
 import { errorReason } from "./errors.js";
-import { approvalKey, type ClerkState, type ClerkStateStore, mergeQuestionKey } from "./state.js";
+import { approvalKey, type ClerkState, type ClerkStateStore, type GateRecord, managerKey, mergeQuestionKey, SENT_RETENTION_MS } from "./state.js";
 import { dependencyChanges, dependencyCount, markedFirst, markerTail, moreLine, type PullFile, splitChanges } from "./dependencies.js";
 import { hasRollbackSection } from "../quality/pr-body.js";
 import { scenarioDigest, scenarioGap } from "../quality/scenario.js";
 import { watchTrust } from "./trust.js";
-import { fileNames, MAX_PULL_FILES, sensitiveFiles } from "./sensitive-paths.js";
+import { fileNames, isExcepted, MAX_PULL_FILES, sensitiveFiles } from "./sensitive-paths.js";
 import { type TrackFacts, type WatchdogDeps, watchStalls } from "./watchdog.js";
 import type { KlyroConfig } from "../config.js";
 import { Acceptance } from "./acceptance.js";
 import { HeldFindings } from "./held-findings.js";
-import { MACOS_JOB, runnerLess } from "./macos-rerun.js";
+import { type LoginResumeDeps, resumeSignedIn } from "./login-resume.js";
+import { MACOS_JOB, MACOS_RERUNS, rerunDefaultBranch, runnerLess } from "./macos-rerun.js";
 import { ciRunHref, type CiRunFound, CiRunStore } from "./ci-runs.js";
-import { marksFor } from "../tracker/marks.js";
+import { isUrgent, marksFor } from "../tracker/marks.js";
 import { readBudget } from "../github/budget.js";
 import { budgetLow, guardLogLine, noteOnce, resetTime } from "../github/budget-guard.js";
 
 export { acceptQuestionId, isClerkAcceptQuestion } from "./acceptance.js";
 
-/** A PR must stay ready on the same head this long before it merges, so a quick follow-up push is not raced. */
+/** A PR must be ready on the same head this long before it merges, so a quick follow-up push or a late review is not raced. */
 export const SETTLE_MS = 120_000;
+
+/** In `state.sent` while a PR's settle time must count from the clerk's own clock. `pr`: its ref, lowercased. */
+const settleAfreshKey = (pr: string): string => `settle-afresh:${pr}`;
+
+/**
+ * When a PR's settle time starts. `hostTime` is the code host's own time of the
+ * last change, undefined when it was not read or is ahead of this machine's
+ * clock; `seenSince` is when the clerk first saw this head ready.
+ */
+function settleStart(hostTime: number | undefined, seenSince: number, afresh: boolean): number {
+  if (hostTime === undefined) return seenSince;
+  // Something the code host gives no time for kept the PR back, so its time may be too old, but a newer one still counts.
+  if (afresh) return Math.max(hostTime, seenSince);
+  // It alone decides, so a PR ready long before this run does not wait for another one.
+  return hostTime;
+}
+
 /** An approved, green PR that GitHub still blocks this long is reported: a required check that never ran, say. */
 export const BLOCKED_REPORT_MS = 30 * 60_000;
 /** A green PR whose head lacks the quality gate this long, with its worker still busy, is reported. */
@@ -56,8 +76,8 @@ const LIVE: ReadonlySet<SessionState> = new Set(["running", "needs-trust", "need
 export const REPORT_AFTER_MS = 2 * 60_000;
 /**
  * A stuck worker the manager was told about and that is still stuck this long
- * after is raised to the owner on the Now page; so is a worker question left
- * unanswered this long.
+ * after gets its manager one reminder, and the Health page names it after
+ * this long again; so does a worker question left unanswered.
  */
 export const ESCALATE_MS = 20 * 60_000;
 
@@ -123,7 +143,7 @@ export { errorReason } from "./errors.js";
  */
 const MANAGER_LISTENING: ReadonlySet<string> = new Set(["working", "idle", "quiet", "retrying"]);
 
-/** What the macOS re-run says about `ci-failed`: hold it this run, or send it, with the second-loss detail when there is one and the run it read on this call when it read one. */
+/** What the macOS re-run says about `ci-failed`: hold it this run, or send it, with the last loss's detail when there is one and the run it read on this call when it read one. */
 type MacosOutcome = { readonly kind: "wait" } | { readonly kind: "send"; readonly detail?: string; readonly run?: CiRun };
 const WAIT: MacosOutcome = { kind: "wait" };
 const SEND: MacosOutcome = { kind: "send" };
@@ -136,6 +156,8 @@ export interface PullHost {
   linked(ticket: TicketRef): Promise<LinkedPull[]>;
   merge(pull: ChangeRef, headSha: string): Promise<void>;
   closeIssue(ref: TicketRef): Promise<void>;
+  /** Posts a comment on a ticket from the owner's login: only the record of a result accepted under `gates.acceptResults` (src/gates.ts). */
+  commentTicket?(ref: TicketRef, body: string): Promise<void>;
   /** The signed-in GitHub login. Klyro merges only PRs this login opened. */
   viewer(): Promise<string>;
   /**
@@ -148,11 +170,16 @@ export interface PullHost {
   body(pull: ChangeRef): Promise<string>;
   /** The newest `ci.yml` run on headSha with its jobs, read only for a PR whose checks failed; undefined when there is none. */
   ciJobs?(pull: ChangeRef, headSha: string): Promise<CiRun | undefined>;
-  /** Re-runs a CI run's failed jobs: the clerk does it once per head, for a macOS job that got no runner. */
-  rerunFailedJobs?(pull: ChangeRef, runId: number): Promise<void>;
+  /** The newest `ci.yml` run a push to the default branch of `at`'s repo started, with its jobs; undefined when there is none. */
+  defaultBranchCi?(at: TicketRef): Promise<DefaultBranchCiRun | undefined>;
+  /** Re-runs a CI run's failed jobs, only for a macOS job that got no runner: up to MACOS_RERUNS times per PR head, and on the default branch. */
+  rerunFailedJobs?(at: ChangeRef | TicketRef, runId: number): Promise<void>;
   /** The PR's review threads with their text, for held findings (src/pipeline/held-findings.ts). Without it and the two below, that flow is off. */
   findingThreads?(pull: ChangeRef): Promise<FindingThreadsRead>;
-  /** Posts a top-level comment on the PR from the owner's login: only the accept of a held finding the owner signed. */
+  /**
+   * Posts a top-level comment on the PR from the owner's login: only the accept of a held finding the owner signed,
+   * and the record of a merge that skipped a gate the owner loosened (src/gates.ts).
+   */
   comment?(pull: ChangeRef, body: string): Promise<void>;
   /** Replaces the PR's body: only to record an accepted held finding. */
   writeBody?(pull: ChangeRef, body: string): Promise<void>;
@@ -187,6 +214,8 @@ export interface ClerkDeps {
   readonly watchdog?: KlyroConfig["watchdog"];
   /** A role's runtime's screen reader and display name, for the watchdog and `screenClear`; unset, Claude Code's. */
   readonly screens?: NonNullable<WatchdogDeps["screens"]>;
+  /** Whether a role's runtime is signed in; asked only while a session is stopped on a login problem. */
+  readonly signedIn?: LoginResumeDeps["signedIn"];
   /**
    * The owner's Klyro GitHub App (`github.checksApp.id`): its newest check run
    * on a head decides a quality gate context alone. Null or missing: only the
@@ -195,6 +224,8 @@ export interface ClerkDeps {
   readonly checksApp?: number | null;
   /** The owner's own sensitive-path globs (config `sensitivePaths`), added to the built-in list in src/pipeline/sensitive-paths.ts. */
   readonly sensitivePaths?: readonly string[];
+  /** The config's gates with no track switch that the clerk uses, as this run read them; missing means their defaults. */
+  readonly gates?: Pick<KlyroConfig["gates"], "acceptResults" | "sensitiveExcept">;
   /** `github.budgetGuardPercent`: below this share of the owner's GitHub budget, a run reads only tickets with an open PR. */
   readonly budgetGuardPercent: number;
 }
@@ -205,6 +236,8 @@ interface FileChecks {
   readonly dependencies: readonly string[];
   /** Its files on the sensitive-path list, by the running build's list and the owner's config. */
   readonly sensitive: readonly string[];
+  /** How many of its files would be in `sensitive` but for `gates.sensitiveExcept`. */
+  readonly excepted: number;
   /** GitHub listed MAX_PULL_FILES files or more, so the list may be cut off. */
   readonly capped: boolean;
 }
@@ -283,6 +316,7 @@ export class Clerk {
     const workers = sessions.filter((v) => v.record.role === "worker" && LIVE.has(v.state));
     const stopped = new Set<string>();
     const entries = await this.deps.registry.list();
+    if (this.deps.dryRun !== true) this.dropGateRecords(state, report, new Set(entries.map((e) => formatTicketRef(e.ref).toLowerCase())));
     let viewer: string | undefined;
     try {
       viewer = await this.deps.pulls.viewer();
@@ -305,6 +339,8 @@ export class Clerk {
     const facts = new Map<string, TrackFacts>();
     /** The CI runs each track's run found, written to ci-runs.json once at the end. */
     const ciRuns: CiRunFound[] = [];
+    /** One ref in each repo of the tracks and their tickets, keyed by the repo. */
+    const repos = new Map<string, TicketRef>();
     for (const entry of entries) {
       if (viewer === undefined) break;
       const name = formatTicketRef(entry.ref);
@@ -326,13 +362,14 @@ export class Clerk {
       if (low !== undefined) {
         for (const [key, info] of Object.entries(state.tickets)) if (info.track.toLowerCase() === name.toLowerCase() && info.pull !== undefined) withPull.set(key.toLowerCase(), info.pull);
       }
+      for (const ref of [entry.ref, ...view.track.tickets.map((t) => t.ref)]) if (!repos.has(ticketRepoKey(ref))) repos.set(ticketRepoKey(ref), ref);
       // What the session watch reads: each ticket as GitHub shows it now.
       for (const [key, info] of Object.entries(state.tickets)) if (info.track.toLowerCase() === name.toLowerCase()) delete state.tickets[key];
       for (const ticket of view.track.tickets) {
         state.tickets[formatTicketRef(ticket.ref).toLowerCase()] = { track: name, status: ticket.status, closed: ticket.closed, ciPending: false };
       }
       const save = () => (this.deps.dryRun === true ? Promise.resolve() : this.deps.state.write(state, this.deps.clock.now()));
-      const run = new TrackRun(this.deps, state, report, entry.ref, entry.switches, viewer, save);
+      const run = new TrackRun(this.deps, state, report, entry.ref, entry.switches, entry.gateSources, viewer, save);
       for (const ticket of view.track.tickets) {
         if (!needsClerk(ticket)) continue;
         if (low !== undefined && !withPull.has(formatTicketRef(ticket.ref).toLowerCase())) {
@@ -361,21 +398,26 @@ export class Clerk {
       const startable = view.track.tickets.filter(isStartable).length;
       if (!entry.switches.paused && !view.track.closed) {
         run.readyFloor(startable);
+        run.urgentTickets(view.track.tickets);
       }
       facts.set(name.toLowerCase(), {
         closed: view.track.closed,
         startable,
         floor: entry.switches.readyFloor ?? DEFAULT_SWITCHES.readyFloor,
-        briefable: view.track.tickets.filter(isBriefable).map((t) => ({ ref: formatTicketRef(t.ref), title: t.title })),
+        briefable: view.track.tickets.filter(isBriefable).map((t) => formatTicketRef(t.ref)),
       });
+      await run.postGateRecords();
       try {
         await run.flush();
       } catch (error) {
         // Kept in the outbox: the next run writes them before anything else.
         report.notes.push(`${name}: events could not be written (${(error as Error).message}); retried next run`);
       }
+      await run.dropPostedRecords();
       ciRuns.push(...run.ciRunsFound);
     }
+    // Under the budget guard the default branches wait for a later run.
+    if (low === undefined) await this.rerunDefaultBranches([...repos.values()], state, report);
     // A PR held, made a draft, retargeted or closed was not waiting on review this run:
     // its wait starts over when it comes back, so it is never reported at once.
     if (readAll) {
@@ -383,7 +425,9 @@ export class Clerk {
     }
     const left = sessions.filter((s) => !stopped.has(s.record.name));
     const trackNames = entries.map((e) => formatTicketRef(e.ref));
-    const told = await this.watchSessions(state, report, left, trackNames);
+    const active = new Set(entries.filter((e) => !e.switches.paused).map((e) => formatTicketRef(e.ref).toLowerCase()));
+    const resumed = await resumeSignedIn(this.deps, state, report, left, active);
+    const told = await this.watchSessions(state, report, left, trackNames, resumed);
     // Folder-trust questions: local inputs only, so they run when GitHub cannot be reached.
     await watchTrust(this.deps, state, report, left, trackNames);
     // Stalled sessions: local inputs and this run's reads only, so it runs when GitHub cannot be reached.
@@ -399,6 +443,33 @@ export class Clerk {
     }
     if (this.deps.dryRun !== true) await this.deps.state.write(state, this.deps.clock.now());
     return report;
+  }
+
+  /** Re-runs each repo's default branch CI whose macOS job got no runner (src/pipeline/macos-rerun.ts). */
+  private async rerunDefaultBranches(repos: readonly TicketRef[], state: ClerkState, report: ClerkReport): Promise<void> {
+    const read = this.deps.pulls.defaultBranchCi?.bind(this.deps.pulls);
+    const rerun = this.deps.pulls.rerunFailedJobs?.bind(this.deps.pulls);
+    if (read === undefined || rerun === undefined) return;
+    for (const at of repos) {
+      const { action, note, once } = await rerunDefaultBranch(at, { read, rerun, dryRun: this.deps.dryRun === true });
+      if (action !== undefined) report.actions.push(action);
+      if (note === undefined || (once !== undefined && state.sent[once] !== undefined)) continue;
+      report.notes.push(note);
+      if (once !== undefined) state.sent[once] = this.deps.clock.now();
+    }
+  }
+
+  /** Drops the gate records no run can settle or post any more: older than the event keys are kept, or of a track that is gone. */
+  private dropGateRecords(state: ClerkState, report: ClerkReport, tracks: ReadonlySet<string>): void {
+    for (const [key, record] of Object.entries(state.gateRecords ?? {})) {
+      if (this.deps.clock.now() - record.at <= SENT_RETENTION_MS && tracks.has(record.track.toLowerCase())) continue;
+      delete state.gateRecords?.[key];
+      report.notes.push(
+        record.confirmed
+          ? `${record.pr}: the gate record comment was never posted; dropped`
+          : `${record.pr}: whether Klyro merged it was never learned; its gate record was dropped`,
+      );
+    }
   }
 
   /**
@@ -433,23 +504,24 @@ export class Clerk {
    * screen; no model call), with each ticket's last-known status, so it runs
    * even when GitHub cannot be read. A worker that waits on a prompt, ended
    * its turn while its ticket is still being built, went quiet, or stalled on
-   * an API error is reported to its track's manager once per cause. When it is
-   * still stuck ESCALATE_MS later, or no manager is listening, it is raised to
-   * the owner. A stall only the owner can fix, or one that came back after the
-   * manager was told, is raised at once, so an outage never loops between the
-   * manager and the worker. A worker question is already an event
-   * (`klyro worker ask`); it is raised when left unanswered.
+   * an API error is reported to its track's manager once per cause. A stall
+   * only the owner can fix is raised to them at once. For anything else, a
+   * manager that listens gets one reminder ESCALATE_MS later; another
+   * ESCALATE_MS later, or at once when no manager listens or the stall came
+   * back after the manager was told, the Health page names the worker
+   * (`managerKey`), so an outage never loops between the manager and the
+   * worker. A worker question is already an event (`klyro worker ask`).
    */
-  private async watchSessions(state: ClerkState, report: ClerkReport, sessions: readonly SessionView[], tracks: readonly string[]): Promise<Set<string>> {
+  private async watchSessions(state: ClerkState, report: ClerkReport, sessions: readonly SessionView[], tracks: readonly string[], resumed: ReadonlySet<string>): Promise<Set<string>> {
     const now = this.deps.clock.now();
     /** Workers that got a carry-on line or a nudge this run: no event, no escalation, and no watchdog message for them this run. */
-    const lined = new Set<string>();
+    const lined = new Set<string>(resumed);
     const pending = new Map<string, Array<{ key: string; event: NewEvent }>>();
     // The worker entries are rebuilt below; the clerk's own (a merge question that failed) stay.
     for (const [key, entry] of Object.entries(state.escalated)) if (entry.session !== CLERK_SESSION) delete state.escalated[key];
     for (const worker of sessions) {
       const activity = worker.activity;
-      if (worker.record.role !== "worker" || !LIVE.has(worker.state) || activity === undefined) continue;
+      if (worker.record.role !== "worker" || !LIVE.has(worker.state) || activity === undefined || resumed.has(worker.record.name)) continue;
       const t = worker.record.ref;
       const info = state.tickets[t.toLowerCase()];
       const track = tracks.find((name) => name.toLowerCase() === (info?.track ?? worker.record.track ?? "").toLowerCase());
@@ -458,7 +530,10 @@ export class Clerk {
         lined.add(worker.record.name);
         continue;
       }
-      const building = info !== undefined && isBuilding(info);
+      // Asleep until another ticket ends, which this clerk follows: nothing for its manager to clear.
+      if (activity.state === "idle" && (await sleepsOnTicket(this.deps.stateDir, state.tickets, worker.record.name, now))) continue;
+      // A worker whose turn ended while its background shells run is resumed by its runtime when they end: not idle.
+      const building = info !== undefined && isBuilding(info) && !waitsOnBackgroundShells(activity);
       const cause = causeOf(activity.state, building);
       if (cause === undefined || now - activity.since < REPORT_AFTER_MS) continue;
       const name = worker.record.name;
@@ -476,14 +551,31 @@ export class Clerk {
       // A quiet manager may be in a long step; its events wait for it, and its own health check warns the owner.
       const listening =
         manager !== undefined && manager.state === "running" && (manager.activity === undefined || MANAGER_LISTENING.has(manager.activity.state));
-      let atOnce: string | undefined;
-      if (activity.failure?.ownerOnly === true) atOnce = "only you can fix it";
-      else if (activity.failure !== undefined && activity.since > told) atOnce = "it stalled again after the manager was told";
-      if (atOnce === undefined && listening && now - told < ESCALATE_MS) continue;
-      const why = atOnce ?? (listening
-        ? `the manager has not cleared it in ${duration(now - told)}`
+      const raise = (at: string, why: string) => {
+        state.escalated[at] = { track, ticket: t, session: name, state: activity.state, since: activity.since, at: now, text: `${t}: worker ${text}; ${why}` };
+      };
+      if (activity.failure?.ownerOnly === true) {
+        raise(key, "only you can fix it");
+        continue;
+      }
+      // Only the manager can clear the rest: one reminder, then the Health page names it. The owner gets no item.
+      const again = activity.failure !== undefined && activity.since > told;
+      if (listening && !again) {
+        if (now - told < ESCALATE_MS) continue;
+        const reminder = `${key}:reminded`;
+        const reminded = state.sent[reminder];
+        if (reminded === undefined) {
+          const list = pending.get(track) ?? [];
+          list.push({ key: reminder, event: { type: cause, ticket: t, session: name, detail: reminderText(cause, name, t, text, activity.failure) } });
+          pending.set(track, list);
+          continue;
+        }
+        if (now - reminded < ESCALATE_MS) continue;
+      }
+      const why = again ? "it stalled again after the manager was told" : (listening
+        ? `the manager has not cleared it in ${duration(now - told)}, though Klyro reminded it`
         : `no manager is listening on ${track}${manager === undefined ? "" : ` (${manager.record.name} is ${manager.activity !== undefined ? activityText(activityJson(manager.activity), now) : manager.state})`}`);
-      state.escalated[key] = { track, ticket: t, session: name, state: activity.state, since: activity.since, at: now, text: `${t}: worker ${text}; ${why}` };
+      raise(managerKey(key), why);
     }
     for (const [track, items] of pending) {
       for (const { key } of items) state.sent[key] = now;
@@ -526,12 +618,13 @@ export class Clerk {
   }
 
   /**
-   * A stopped ci or review wait whose thing happened (the checks on its head
-   * finished, or a review newer than the wait asks for changes) gets its one
+   * A stopped ci, review or ticket wait whose thing happened (the checks on its
+   * head finished, a review newer than the wait asks for changes, or the other
+   * ticket is done or closed) gets its one
    * fixed line; `sentAt` is claimed before the send and cleared if it fails.
    */
   private async sendDueWaitLine(state: ClerkState, report: ClerkReport, name: string, wait: Wait, info: ClerkState["tickets"][string]): Promise<boolean> {
-    const line = this.carryOnLine(state, wait, info);
+    const line = this.carryOnLine(state, name, wait, info);
     if (line === undefined || !(await this.screenClear(name))) return false;
     if (this.deps.dryRun === true) {
       report.actions.push(`would tell ${name} to carry on (${wait.on})`);
@@ -544,6 +637,12 @@ export class Clerk {
       report.notes.push(`${name}: carry-on not sent (${errorReason(error)})`);
       return false;
     }
+    // A ci line answers one finish of the head's checks: a later ci wait on that head gets none until they run again.
+    const pull = info.pull;
+    if (wait.on === "ci" && pull !== undefined) {
+      const done = state.sent[checksDoneKey(pull.pr, pull.head)];
+      if (done !== undefined) state.sent[checksToldKey(name, pull.pr, pull.head)] = done;
+    }
     report.actions.push(`tell ${name} to carry on (${wait.on})`);
     return true;
   }
@@ -551,12 +650,13 @@ export class Clerk {
   /**
    * A worker idle REPORT_AFTER_MS with no wait, while its ticket is being
    * built or has changes requested, gets one nudge per idle spell, unless the
-   * watchdog already messaged it in this spell or its screen shows a typed line.
+   * watchdog already messaged it in this spell, its screen shows a typed line,
+   * or its background shells still run.
    */
   private async nudgeIdle(state: ClerkState, report: ClerkReport, worker: SessionView, activity: SessionActivity, info: ClerkState["tickets"][string]): Promise<boolean> {
     const name = worker.record.name;
     const now = this.deps.clock.now();
-    if (now - activity.since < REPORT_AFTER_MS) return false;
+    if (now - activity.since < REPORT_AFTER_MS || waitsOnBackgroundShells(activity)) return false;
     const building = isBuilding(info);
     const fixing = info.status === "review" && info.pull?.changesRequested === true;
     if (!building && !fixing) return false;
@@ -582,13 +682,21 @@ export class Clerk {
     return true;
   }
 
-  /** The line a stopped ci or review wait is due, from the ticket as last read; undefined while it is not due. */
-  private carryOnLine(state: ClerkState, wait: Wait, info: ClerkState["tickets"][string]): string | undefined {
+  /** The line a stopped ci, review or ticket wait is due, from the ticket as last read; undefined while it is not due. */
+  private carryOnLine(state: ClerkState, name: string, wait: Wait, info: ClerkState["tickets"][string]): string | undefined {
+    if (wait.on === "ticket") {
+      const other = wait.ticket === undefined ? undefined : state.tickets[wait.ticket.toLowerCase()];
+      return wait.ticket !== undefined && other !== undefined && isOver(other) ? ticketDoneLine(wait.ticket) : undefined;
+    }
     const pull = info.pull;
     if (pull === undefined) return undefined;
     const key = pull.pr.toLowerCase();
     if (wait.on === "ci") {
-      return wait.head === pull.head && state.sent[checksDoneKey(pull.pr, pull.head)] !== undefined ? checksDoneLine(pull.pr) : undefined;
+      if (wait.head !== pull.head || info.ciPending) return undefined;
+      const done = state.sent[checksDoneKey(pull.pr, pull.head)];
+      // Already told for this finish of the head's checks: a second ci wait on the same head is not woken again.
+      if (done === undefined || state.sent[checksToldKey(name, pull.pr, pull.head)] === done) return undefined;
+      return checksDoneLine(pull.pr);
     }
     if (!pull.changesRequested) return undefined;
     const seen = state.reviewSeen[key];
@@ -645,6 +753,8 @@ export class TrackRun {
   /** The failed CI runs this run sent ci-failed for, with a run URL; the clerk writes them to ci-runs.json once the run ends. */
   readonly ciRunsFound: CiRunFound[] = [];
   private readonly pending: Array<{ key: string; event: NewEvent }> = [];
+  /** The gate records whose comment this run posted; dropped once their events are written or in the outbox. */
+  private readonly postedRecords: string[] = [];
   /** Each ticket's brief, read at most once per run and shared by the ships, scenario, risk and acceptance checks; a failed read fails them all. */
   private readonly briefs = new Map<string, ReturnType<TrackService["readBrief"]>>();
   /** The `ships: none` acceptance flow, sharing this run's brief reads, events and report. */
@@ -658,6 +768,8 @@ export class TrackRun {
     private readonly report: ClerkReport,
     private readonly track: TicketRef,
     private readonly switches: TrackSwitches,
+    /** Where each gate's value in `switches` comes from, for the records. */
+    private readonly gateSources: GateSources,
     private readonly viewer: string,
     /** Writes the clerk's state now, right after a change on GitHub it must not forget. */
     private readonly save: () => Promise<void>,
@@ -675,6 +787,10 @@ export class TrackRun {
         }
         this.finished.add(t);
       },
+      sent: (key) => this.state.sent[key] !== undefined,
+      sentAt: (key) => this.state.sent[key],
+      sentWith: (prefix) => Object.keys(this.state.sent).some((key) => key.startsWith(prefix)),
+      recordNow: (key, event) => this.recordNow(key, event),
     });
     this.held = new HeldFindings(deps, {
       track,
@@ -713,6 +829,24 @@ export class TrackRun {
     return true;
   }
 
+  /**
+   * Saves the event in the outbox with its key marked sent, in one write, so
+   * a stop right after loses neither; the next run writes it. A failed save
+   * throws and leaves both out.
+   */
+  private async recordNow(key: string, event: NewEvent): Promise<void> {
+    const item = { track: formatTicketRef(this.track), event: { ...event } };
+    this.state.outbox.push(item);
+    this.state.sent[key] = this.now;
+    try {
+      await this.save();
+    } catch (error) {
+      this.state.outbox = this.state.outbox.filter((queued) => queued !== item);
+      delete this.state.sent[key];
+      throw error;
+    }
+  }
+
   private act(line: string): void {
     this.report.actions.push(`${this.dry ? "would " : ""}${line}`);
   }
@@ -739,6 +873,72 @@ export class TrackRun {
     }
   }
 
+  /**
+   * Writes this track's confirmed gate records: the event, then the comment on
+   * the PR. A comment that fails keeps its record for the next run, and the
+   * event's key keeps that run from writing the event twice.
+   */
+  async postGateRecords(): Promise<void> {
+    const track = formatTicketRef(this.track).toLowerCase();
+    for (const [key, record] of Object.entries(this.state.gateRecords ?? {})) {
+      if (!record.confirmed || record.track.toLowerCase() !== track) continue;
+      const { pr } = record;
+      this.emit(`gate-skipped:${record.gate}:${key}:${record.head}`, { type: "gate-skipped", ticket: record.ticket, pr, detail: mergeRecordDetail(pr, record.line) });
+      if (this.dry) {
+        this.act(`post the gate record comment on ${pr}`);
+        continue;
+      }
+      try {
+        if (this.deps.pulls.comment === undefined) throw new Error("this code host cannot post comments");
+        await this.deps.pulls.comment(parseChangeRef(pr), record.line);
+        this.postedRecords.push(key);
+      } catch (error) {
+        this.report.notes.push(`${pr}: the gate record comment could not be posted (${errorReason(error)}); posted again next run`);
+      }
+    }
+  }
+
+  /**
+   * Forgets the gate records whose comment was posted; called once `flush` wrote their events or put them in the outbox.
+   * Saved at once, so a stop later in the run does not make the next one post the comment again.
+   */
+  async dropPostedRecords(): Promise<void> {
+    if (this.postedRecords.length === 0) return;
+    for (const key of this.postedRecords) delete this.state.gateRecords?.[key];
+    try {
+      await this.save();
+    } catch (error) {
+      this.report.notes.push(`${formatTicketRef(this.track)}: the posted gate records could not be saved as posted (${errorReason(error)}); saved again at the end of the run`);
+    }
+  }
+
+  /**
+   * Marks a gate record's merge as real, and saves it before anything else
+   * happens to the ticket. When the save fails it throws with the record as it
+   * was, so nothing is posted or moved on a state the next run cannot see.
+   */
+  private async confirmRecord(record: GateRecord): Promise<void> {
+    record.confirmed = true;
+    try {
+      await this.save();
+    } catch (error) {
+      record.confirmed = false;
+      throw error;
+    }
+  }
+
+  /** Settles the gate records of merges whose outcome an earlier run never learned, from the ticket's PRs as just read. */
+  private async settleRecords(pulls: readonly LinkedPull[]): Promise<void> {
+    if (this.dry) return;
+    for (const pull of pulls) {
+      const key = formatChangeRef(pull.ref).toLowerCase();
+      const record = this.state.gateRecords?.[key];
+      if (record === undefined || record.confirmed) continue;
+      if (pull.state === "merged" && pull.headSha === record.head) await this.confirmRecord(record);
+      else delete this.state.gateRecords?.[key];
+    }
+  }
+
   /** `workerActivity` is the live worker's activity state, when its hooks recorded one; `workerName` its session name. */
   async ticket(ticket: Ticket, workerLive: boolean, workerActivity?: string, workerName?: string): Promise<void> {
     const t = formatTicketRef(ticket.ref);
@@ -759,6 +959,7 @@ export class TrackRun {
         this.report.notes.push(`${t}: ignored ${formatChangeRef(p.ref)} by ${p.author || "an unknown account"}; only your own PRs count`);
       }
     }
+    await this.settleRecords(pulls);
     // The janitor reads these to tell a pushed branch after GitHub deletes it.
     if (pulls.length > 0) this.state.pullHeads[t.toLowerCase()] = { at: this.now, heads: pulls.map((p) => p.headSha) };
     const open = pulls.find((p) => p.state === "open");
@@ -784,8 +985,8 @@ export class TrackRun {
     if (ticket.closed) {
       // Closed by hand while a question waited: the close is the owner's call, so a later answer must not move it.
       await this.accepts.withdraw(ticket, undefined, `${t} was closed`, true);
-      // A ships: none ticket closed after its result was accepted, with its status not yet written.
-      if (linked.length === 0 && !isFinished(ticket) && (await this.accepts.hasAcceptAnswer(ticket))) await this.accepts.check(ticket, linked, true);
+      // A ships: none ticket closed after its result was accepted, by the owner or under gates.acceptResults, with its status not yet written.
+      if (linked.length === 0 && !isFinished(ticket) && (this.accepts.autoAccepted(ticket) || (await this.accepts.hasAcceptAnswer(ticket)))) await this.accepts.check(ticket, linked, true);
       for (const p of pulls) {
         await this.withdrawStaleMergeQuestions(p, `${t} was closed`, true);
         await this.held.withdraw(p.ref, `${t} was closed`);
@@ -834,6 +1035,8 @@ export class TrackRun {
     // A worker's ci wait on this head is due once its checks are done: passed, or, on a ready PR, failed with
     // ci-failed sent (assess), so a macOS loss the clerk holds and re-runs does not count as done.
     if (open.checks === "success" || (open.checks === "failure" && open.draft)) this.state.sent[checksDoneKey(formatChangeRef(open.ref), open.headSha)] ??= this.now;
+    // A job re-run on the same head makes its checks not done again, until the clerk sees them finish.
+    else if (open.checks === "pending") delete this.state.sent[checksDoneKey(formatChangeRef(open.ref), open.headSha)];
     if (open.draft) return;
 
     const pr = formatChangeRef(open.ref);
@@ -850,16 +1053,21 @@ export class TrackRun {
   /**
    * The macOS re-run (SPEC.md "Pipeline", Merge): on a failing head, reads the
    * newest `ci.yml` run, and when its `Full check (macos-latest)` job got no
-   * runner, re-runs it once per head. `wait` holds the `ci-failed` event this
-   * run: the re-run is the fix, or the run is not completed yet. `send` lets
-   * `ci-failed` go out, with the second loss's detail when there is one. Each attempt is read at most once, once its run completed.
+   * runner, re-runs it, up to MACOS_RERUNS times per head. `wait` holds the
+   * `ci-failed` event this run: the re-run is the fix, or the run is not
+   * completed yet. `send` lets `ci-failed` go out, with the detail of the loss
+   * after the last re-run when there is one. Each attempt is read at most once, once its run completed.
    */
   private async macosRerun(pr: string, atHead: string, pull: LinkedPull): Promise<MacosOutcome> {
     const read = this.deps.pulls.ciJobs?.bind(this.deps.pulls);
     const rerun = this.deps.pulls.rerunFailedJobs?.bind(this.deps.pulls);
     if (read === undefined || rerun === undefined) return SEND;
-    const rerunKey = `macos-rerun:${atHead}`;
-    const attempt = this.state.sent[rerunKey] === undefined ? 1 : 2;
+    // The first re-run keeps the key it had when there was only one, so a head re-run before an update counts it.
+    const rerunKey = (n: number) => (n === 1 ? `macos-rerun:${atHead}` : `macos-rerun:${atHead}:${n}`);
+    // The highest re-run keyed counts, so one key aged out of `sent` before the others does not undo the count.
+    let reruns = 0;
+    for (let n = 1; n <= MACOS_RERUNS; n += 1) if (this.state.sent[rerunKey(n)] !== undefined) reruns = n;
+    const attempt = reruns + 1;
     const readKey = `macos-read:${atHead}:${attempt}`;
     if (this.state.sent[readKey] !== undefined) return SEND;
     let run: CiRun | undefined;
@@ -888,11 +1096,15 @@ export class TrackRun {
     if (run === undefined) return SEND;
     if (!runnerLess(run.jobs)) return { kind: "send", run };
     const sha = pull.headSha.slice(0, 7);
-    if (attempt === 2) {
+    if (reruns >= MACOS_RERUNS) {
       const job = run.jobs.find((j) => j.name === MACOS_JOB);
-      return { kind: "send", detail: `${pr}: ${MACOS_JOB} got no runner twice on ${sha}; the clerk re-ran it once. Run: ${run.url}; job: ${job?.url ?? ""}`, run };
+      return {
+        kind: "send",
+        detail: `${pr}: GitHub had no runner for ${MACOS_JOB} on ${sha}, ${attempt} times; the clerk re-ran it ${MACOS_RERUNS} times and stops. Run: ${run.url}; job: ${job?.url ?? ""}`,
+        run,
+      };
     }
-    this.act(`re-run ${MACOS_JOB} on ${pr} at ${sha} (no runner)`);
+    this.act(`re-run ${MACOS_JOB} on ${pr} at ${sha} (no runner, re-run ${attempt} of ${MACOS_RERUNS})`);
     if (this.dry) return WAIT;
     try {
       await rerun(pull.ref, run.id);
@@ -900,7 +1112,7 @@ export class TrackRun {
       this.report.notes.push(`${pr}: the macOS re-run failed (${errorReason(error)})`);
       return { kind: "send", run };
     }
-    this.state.sent[rerunKey] = this.now;
+    this.state.sent[rerunKey(attempt)] = this.now;
     await this.save();
     return WAIT;
   }
@@ -915,14 +1127,15 @@ export class TrackRun {
     // A blocked PR sends no ci-failed and has no macOS re-run, so a worker's ci wait on it is due once its checks failed.
     const blocked = () => {
       if (pull.checks === "failure") this.state.sent[checksDoneKey(pr, pull.headSha)] ??= this.now;
+      this.settleAfresh(key);
       return this.notReady(key);
     };
-    if (pull.closesCount > 1) {
+    if (pull.closesCount === undefined || pull.closesCount > 1) {
       this.emit(`merge-blocked:several:${key}`, {
         type: "merge-blocked",
         ticket: t,
         pr,
-        detail: `${pr} closes ${pull.closesCount} issues; Klyro merges only a PR that closes one ticket, so each ticket's merge rules apply`,
+        detail: `${pr} closes ${pull.closesCount ?? "an unknown number of"} issues; Klyro merges only a PR that closes one ticket, so each ticket's merge rules apply`,
       });
       return blocked();
     }
@@ -990,7 +1203,8 @@ export class TrackRun {
     const approved =
       pull.approvedAtHead && (pull.reviewDecision === "approved" || pull.reviewDecision === "none");
     const green = pull.checks === "success";
-    const mergeable = pull.mergeState === "clean" || pull.mergeState === "has_hooks";
+    // GitHub calls a head "unstable" while a check it counts failed. That is fine only when the one such check is a cancelled run another run took over.
+    const mergeable = pull.mergeState === "clean" || pull.mergeState === "has_hooks" || (pull.mergeState === "unstable" && green && pull.cancelledRunSetAside === true);
     const gateGaps = this.switches.qualityGate ? qualityGateGaps(pull, this.viewer, this.deps.checksApp ?? null) : [];
     // The brief is read only where the answer matters: the switch is on and the head is green.
     const scenario: ScenarioCheck = this.switches.scenarioBeforeMerge && green ? await this.scenario(ticket, pull, false) : { state: "not-needed" };
@@ -1000,30 +1214,59 @@ export class TrackRun {
     const waitsOnReview = ticket.status === "review" && green && !approved && !pull.conflicting && pull.mergeState !== "dirty" && gateGaps.length === 0;
     this.watchReview(t, pr, pull, waitsOnReview, scenario, workerBusy);
 
-    if (!(approved && green && mergeable)) {
+    // Every condition but the merge state itself, in one list: a new one added here is part of each check below.
+    // `timed`: `changedAt` says when it was put right. Set it only for an approval, a check or a gate's status.
+    const unmet: Array<{ why: string; timed?: true }> = [
+      ...(approved ? [] : [{ why: "not approved", timed: true as const }]),
+      ...(green ? [] : [{ why: `checks ${pull.checks}`, timed: true as const }]),
+      ...(!mergeable && (pull.conflicting || pull.mergeState === "dirty") ? [{ why: "conflicts" }] : []),
+      ...(gateGaps.length > 0 ? [{ why: "quality gate not passed", timed: true as const }] : []),
+      ...(scenario.state === "missing" ? [{ why: "scenario not passed" }] : []),
+    ];
+    // Only GitHub's answer is missing: it works the merge state out again for every open PR after the base branch moves.
+    // Nothing merges this run, and the timers stay as they are. `scenario()` has already noted a failed read.
+    // A settle time of another head goes, or a branch set back to that head would merge with no new one.
+    if (unmet.length === 0 && pull.mergeState === "unknown") {
+      if (this.state.readySince[key] !== undefined && this.state.readySince[key].head !== pull.headSha) {
+        delete this.state.readySince[key];
+        this.settleAfresh(key);
+      }
+      if (scenario.state !== "unread") this.report.notes.push(`${pr}: ready, but GitHub has not worked out yet whether it can merge; checked again next run`);
+      return;
+    }
+    if (unmet.length > 0 || !mergeable) {
       // Blocked while green, or blocked with checks pending: a required check
-      // that never reports shows as expected, which reads as pending.
+      // that never reports shows as expected, which reads as pending. A PR that lacks
+      // only the gate or the scenario is never stuck: it is green (so its checks are not
+      // "none") and mergeable (so not "blocked").
       const stuck =
         approved && (pull.checks === "none" || ((green || pull.checks === "pending") && pull.mergeState === "blocked"));
       this.watchStuck(t, pr, pull, stuck);
+      if (this.state.readySince[key]?.head === pull.headSha) {
+        this.report.notes.push(`${pr}: no longer ready (${unmet[0]?.why ?? `merge state ${pull.mergeState}`}); its settle time starts over`);
+      }
+      // The code host does not say why it blocks a merge: a missing approval or check explains it, and nothing else does.
+      const explained = mergeable || pull.mergeState === "unknown" || !approved || !green;
+      if (!explained || !unmet.every((u) => u.timed === true)) this.settleAfresh(key);
       return this.notReady(key, stuck);
     }
     delete this.state.blockedSince[key];
-    if (gateGaps.length > 0 || scenario.state === "missing") return this.notReady(key);
     // Not read this run, so nothing is known: wait for the next one.
     if (scenario.state === "unread") return;
 
     // Settle: ready on this head for SETTLE_MS before anything merges.
-    const since = this.state.readySince[key];
-    if (since === undefined || since.head !== pull.headSha) {
-      this.state.readySince[key] = { head: pull.headSha, since: this.now };
-      this.report.notes.push(`${pr}: ready; merges after it settles for ${SETTLE_MS / 1000}s`);
+    const seen = this.state.readySince[key];
+    if (seen !== undefined && seen.head !== pull.headSha) this.settleAfresh(key);
+    const first = seen === undefined || seen.head !== pull.headSha;
+    const seenSince = first ? this.now : seen.since;
+    if (first) this.state.readySince[key] = { head: pull.headSha, since: this.now };
+    const hostTime = pull.changedAt !== undefined && pull.changedAt <= this.now ? pull.changedAt : undefined;
+    const afresh = this.state.sent[settleAfreshKey(key)] !== undefined;
+    if (this.now - settleStart(hostTime, seenSince, afresh) < SETTLE_MS) {
+      this.report.notes.push(first ? `${pr}: ready; merges after it settles for ${SETTLE_MS / 1000}s` : `${pr}: ready; settling`);
       return;
     }
-    if (this.now - since.since < SETTLE_MS) {
-      this.report.notes.push(`${pr}: ready; settling`);
-      return;
-    }
+    delete this.state.sent[settleAfreshKey(key)];
 
     // A ticket that ships nothing never merges a PR, whatever path it would take.
     let shipsRead;
@@ -1040,6 +1283,7 @@ export class TrackRun {
         pr,
         detail: `${pr} is open for ${t}, whose brief says ships: none; Klyro does not merge it. Close the PR, or remove the line with klyro brief write`,
       });
+      this.settleAfresh(key);
       return this.notReady(key);
     }
 
@@ -1051,17 +1295,31 @@ export class TrackRun {
     const asked = ticket.status === "held" && this.state.sent[mergeQuestionKey(pr, pull.headSha)] !== undefined;
     const beforeQuestion = asked ? scenario : await this.recheckScenario(ticket, pull, workerBusy);
     if (!letsMerge(beforeQuestion)) return;
-    if (!this.switches.autoMerge || ticket.askBeforeMerge || filesHold(files)) {
+    // The gate this merge skips, for its record: nobody is asked with autoMerge on, unless something else holds the PR.
+    let skipped: SkippedGate | undefined = "autoMerge";
+    if (!this.switches.autoMerge || ticket.askBeforeMerge || filesHold(files) || (await this.waitsForAnswer(ticket, pull))) {
       // `klyro ticket approve-merge` is an unsigned go-ahead: it counts only where the track does not require signatures.
       const cliApproved =
         this.state.approvals[approvalKey(pr, pull.headSha)] !== undefined && (this.deps.inbox === undefined || !this.switches.requireSignature);
-      if (!cliApproved) {
+      if (cliApproved) {
+        // Without an inbox no answer can be signed, so there is no signature to skip.
+        skipped = this.deps.inbox === undefined ? undefined : "requireSignature";
+      } else {
         if (this.deps.inbox === undefined) return this.askOwner(ticket, pull, undefined, files);
-        if (!(await this.askInbox(ticket, pull, files, beforeQuestion.state === "passed"))) return;
+        const answer = await this.askInbox(ticket, pull, files, beforeQuestion.state === "passed");
+        if (answer === undefined) return;
+        skipped = answer === "signed" ? undefined : "requireSignature";
       }
     }
     if (asked && !letsMerge(await this.recheckScenario(ticket, pull, workerBusy))) return;
-    await this.merge(ticket, pull);
+    await this.merge(ticket, pull, skipped, files.excepted);
+  }
+
+  /** Whether the owner was asked about this head and the ticket is still held for it: a gate loosened since must not merge over an open question or a "Hold it". */
+  private async waitsForAnswer(ticket: Ticket, pull: LinkedPull): Promise<boolean> {
+    if (ticket.status !== "held" || this.deps.inbox === undefined) return false;
+    const question = await this.deps.inbox.store.latest(mergeQuestionId(pull));
+    return question !== undefined && question.status !== "withdrawn";
   }
 
   /**
@@ -1101,10 +1359,14 @@ export class TrackRun {
     // The extras of Klyro's own repo apply when either the PR's or the ticket's repo is it.
     const extra = this.deps.sensitivePaths ?? [];
     const repos = new Set([changeRepo(pull.ref).toLowerCase(), ticketRepo(ticket.ref).toLowerCase()]);
-    const sensitive = new Set([...repos].flatMap((repo) => sensitiveFiles(repo, kept.names, extra)));
+    const except = this.deps.gates?.sensitiveExcept ?? [];
+    const listed = [...repos].flatMap((repo) => sensitiveFiles(repo, kept.names, extra).map((name) => ({ name, excepted: isExcepted(repo, name, extra, except) })));
+    // Sensitive for one of the two repos with no exception there is enough to ask.
+    const sensitive = new Set(listed.filter((f) => !f.excepted).map((f) => f.name));
     return {
       dependencies: holdDependencies && changes !== undefined ? changes.changes : [],
       sensitive: kept.names.filter((name) => sensitive.has(name)),
+      excepted: new Set(listed.map((f) => f.name)).size - sensitive.size,
       capped: kept.capped,
     };
   }
@@ -1161,6 +1423,7 @@ export class TrackRun {
     if (scenario.state === "missing") {
       const pr = formatChangeRef(pull.ref);
       this.watchScenario(formatTicketRef(ticket.ref), pr, pull, scenario, true, workerBusy);
+      this.settleAfresh(pr.toLowerCase());
       this.notReady(pr.toLowerCase());
     }
     return scenario;
@@ -1179,14 +1442,15 @@ export class TrackRun {
 
   /**
    * Asks the owner in the inbox whether to merge this PR at this head, and
-   * reads the answer. Returns true when a settled answer says merge (signed,
-   * where the track requires it); otherwise the ticket is held and waits.
+   * reads the answer. Returns whether the answer is signed when a settled one
+   * says merge (always signed where the track requires it); otherwise
+   * undefined, and the ticket is held and waits.
    * A question the inbox refuses is raised to the owner (the Now page) and to
    * the manager, and is asked again next run; the ticket is then not held.
    */
-  private async askInbox(ticket: Ticket, pull: LinkedPull, files: FileChecks, scenarioPassed: boolean): Promise<boolean> {
+  private async askInbox(ticket: Ticket, pull: LinkedPull, files: FileChecks, scenarioPassed: boolean): Promise<"signed" | "unsigned" | undefined> {
     const inbox = this.deps.inbox;
-    if (inbox === undefined) return false;
+    if (inbox === undefined) return undefined;
     const t = formatTicketRef(ticket.ref);
     const pr = formatChangeRef(pull.ref);
     const base = mergeQuestionId(pull);
@@ -1202,37 +1466,50 @@ export class TrackRun {
           `${pr}: the answer to ${decision.posted.id} is not signed (${view.signature.state === "invalid" ? view.signature.why : "no signature"}); answer it again on the inbox page`,
         );
       } else if (chosen === "merge") {
+        if (view.signature.state !== "signed" && this.switches.requireSignature) {
+          // The inbox read a gate loosened after this run read it: the next run reads it again and records its source.
+          this.report.notes.push(`${pr}: the answer to ${decision.posted.id} is not signed, and requireSignature was on when this run started; read again next run`);
+          return undefined;
+        }
         // Marked before the merge: a merge that fails is tried again on the same answer.
         if (!this.dry && decision.acted === undefined) await inbox.store.acted(decision.posted.id, "merge");
-        return true;
+        return view.signature.state === "signed" ? "signed" : "unsigned";
       } else if (decision.acted === undefined) {
         this.act(`keep ${t} held: you answered ${decision.posted.id} with "${chosen}"`);
         if (!this.dry) await inbox.store.acted(decision.posted.id, chosen);
       } else if (ticket.status === "held") {
-        return false;
+        // A hold from before questions were recorded learns its own here, so the Now page knows the owner answered it.
+        if (decision.posted.id === base) await this.recordQuestion(t, base);
+        return undefined;
       } else {
         // The owner set a held ticket back to review: ask again.
         askAgain = true;
       }
     }
 
+    // Any session can post under the next suffix of this chain, so only the id itself or a post made here is recorded.
+    let question = decision?.posted.id === base ? base : undefined;
     if (decision === undefined || askAgain) {
       let risk: RiskOutcome;
       if (!this.dry) {
         const read = await this.readRisk(ticket, pull);
-        if (read === "unread") return false;
+        if (read === "unread") return undefined;
         risk = read;
       }
       this.act(`ask in the inbox whether to merge ${pr}`);
       try {
-        if (!this.dry) decision = (await inbox.post(this.mergeQuestion(ticket, pull, base, files, scenarioPassed, risk), { fresh: askAgain })).decision;
+        if (!this.dry) {
+          const post = await inbox.post(this.mergeQuestion(ticket, pull, base, files, scenarioPassed, risk), { fresh: askAgain });
+          decision = post.decision;
+          question = post.created || decision.posted.id === base ? decision.posted.id : undefined;
+        }
       } catch (error) {
         this.questionFailed(t, pr, pull, errorReason(error));
-        return false;
+        return undefined;
       }
     }
-    await this.askOwner(ticket, pull, decision?.posted.id, files);
-    return false;
+    await this.askOwner(ticket, pull, decision?.posted.id, files, question);
+    return undefined;
   }
 
   /**
@@ -1298,7 +1575,7 @@ export class TrackRun {
         ? undefined
         : `adds or changes ${dependencyCount(files.dependencies) === 1 ? "a dependency" : `${dependencyCount(files.dependencies)} dependencies`} (hold_new_dependencies is on)`;
     const n = files.sensitive.length;
-    // The sensitive-path gate always asks, so it comes before the switches; dependencies it holds too are named with it.
+    // The sensitive-path gate asks whatever the switches say, so it comes before them; dependencies it holds too are named with it.
     if (n > 0 || files.capped) {
       const paths =
         n > 0
@@ -1307,7 +1584,7 @@ export class TrackRun {
       return dependencies === undefined ? paths : `${paths}, and it ${dependencies}`;
     }
     if (!this.switches.autoMerge) return `auto_merge is off on the track ${formatTicketRef(this.track)}`;
-    return `it ${dependencies ?? "adds or changes a dependency (hold_new_dependencies is on)"}`;
+    return dependencies === undefined ? "Klyro already asked you about this head" : `it ${dependencies}`;
   }
 
   private mergeQuestion(ticket: Ticket, pull: LinkedPull, id: string, files: FileChecks, scenarioPassed: boolean, risk: RiskOutcome): Record<string, unknown> {
@@ -1530,6 +1807,11 @@ export class TrackRun {
     return result;
   }
 
+  /** The PR was kept back by something the code host gives no time for: its next settle counts from when the clerk sees it ready again. */
+  private settleAfresh(key: string): void {
+    this.state.sent[settleAfreshKey(key)] = this.now;
+  }
+
   private notReady(key: string, keepBlocked = false): void {
     delete this.state.readySince[key];
     if (!keepBlocked) delete this.state.blockedSince[key];
@@ -1561,7 +1843,17 @@ export class TrackRun {
     }
   }
 
-  private async askOwner(ticket: Ticket, pull: LinkedPull, decisionId: string | undefined, files: FileChecks): Promise<void> {
+  /** Records a new merge question on a hold the clerk already has. */
+  private async recordQuestion(t: string, question: string): Promise<void> {
+    const hold = this.state.heldForMerge[t.toLowerCase()];
+    if (this.dry || hold === undefined || hold.question === question) return;
+    hold.question = question;
+    // Saved at once: a later run could not tell a suffixed id is the clerk's own.
+    await this.save();
+  }
+
+  /** `question`: the merge question to record on the hold, only when the clerk can tell it is its own. */
+  private async askOwner(ticket: Ticket, pull: LinkedPull, decisionId: string | undefined, files: FileChecks, question?: string): Promise<void> {
     const t = formatTicketRef(ticket.ref);
     const pr = formatChangeRef(pull.ref);
     if (ticket.status !== "held") {
@@ -1569,12 +1861,14 @@ export class TrackRun {
       if (!this.dry) {
         // Recorded before the label moves, and saved at once: a held ticket
         // the clerk forgot would look like the owner's hold and stay put.
-        this.state.heldForMerge[t.toLowerCase()] = this.now;
+        this.state.heldForMerge[t.toLowerCase()] = { at: this.now, ...(question !== undefined ? { question } : {}) };
         await this.save();
         // Kept if this fails: a label half moved still reads as held, and a
         // ticket still in review clears the record on the next run.
         await this.deps.tracks.setStatus(ticket.ref, "held", { from: ["review"] });
       }
+    } else if (question !== undefined) {
+      await this.recordQuestion(t, question);
     }
     const why = this.holdReason(ticket, files);
     this.emit(mergeQuestionKey(pr, pull.headSha), {
@@ -1588,9 +1882,22 @@ export class TrackRun {
     });
   }
 
-  private async merge(ticket: Ticket, pull: LinkedPull): Promise<void> {
+  /** `skipped`: the loosened gate that lets this merge go ahead, which leaves a record; `excepted`: its files that `gates.sensitiveExcept` took off the sensitive list. */
+  private async merge(ticket: Ticket, pull: LinkedPull, skipped: SkippedGate | undefined, excepted: number): Promise<void> {
     const t = formatTicketRef(ticket.ref);
     const pr = formatChangeRef(pull.ref);
+    if (skipped !== undefined && !this.dry) {
+      // Saved before the merge: a stop or a lost reply right after it must still leave the record.
+      const records = (this.state.gateRecords ??= {});
+      records[pr.toLowerCase()] = { at: this.now, track: formatTicketRef(this.track), ticket: t, pr, head: pull.headSha, gate: skipped, line: mergeRecordLine(skipped, this.gateSources[skipped], excepted), confirmed: false };
+      try {
+        await this.save();
+      } catch (error) {
+        delete records[pr.toLowerCase()];
+        this.report.notes.push(`${pr}: the record of this merge could not be saved (${errorReason(error)}); not merged this run`);
+        return;
+      }
+    }
     this.act(`squash-merge ${pr} at ${pull.headSha.slice(0, 7)}`);
     if (this.dry) return;
     try {
@@ -1603,15 +1910,33 @@ export class TrackRun {
         detail: `${pr} did not merge: ${(error as Error).message}`,
       });
       delete this.state.readySince[pr.toLowerCase()];
+      await this.recheckRecord(ticket, pr.toLowerCase());
       return;
     }
     await this.finishMerged(ticket, { ...pull, state: "merged" });
+  }
+
+  /**
+   * After a merge call that failed: forgets its gate record when the PR is
+   * still open. GitHub may have merged it and lost the reply, so on any other
+   * answer, or none, the next run settles the record.
+   */
+  private async recheckRecord(ticket: Ticket, key: string): Promise<void> {
+    if (this.state.gateRecords?.[key] === undefined) return;
+    try {
+      const pull = (await this.deps.pulls.linked(ticket.ref)).find((p) => formatChangeRef(p.ref).toLowerCase() === key);
+      if (pull?.state === "open") delete this.state.gateRecords[key];
+    } catch {
+      // Not read: the next run settles it.
+    }
   }
 
   /** The PR merged: make sure the ticket is closed and done, and tell the manager. */
   private async finishMerged(ticket: Ticket, pull: LinkedPull): Promise<void> {
     const t = formatTicketRef(ticket.ref);
     const pr = formatChangeRef(pull.ref);
+    const record = this.state.gateRecords?.[pr.toLowerCase()];
+    if (record !== undefined && !record.confirmed && !this.dry) await this.confirmRecord(record);
     await this.withdrawStaleMergeQuestions(pull, `${pr} merged`, true);
     await this.held.withdraw(pull.ref, `${pr} merged`);
     if (!ticket.closed) {
@@ -1673,6 +1998,19 @@ export class TrackRun {
       detail: `${startable} startable ticket${startable === 1 ? "" : "s"} left, below the floor of ${floor}; brief more`,
     });
   }
+
+  /** Wakes the manager once for each urgent ticket that still needs a brief. One marked again, or set back to new, is told again. */
+  urgentTickets(tickets: readonly Ticket[]): void {
+    for (const ticket of tickets) {
+      const key = `urgent-ticket:${ticketIdentity(ticket.ref)}`;
+      if (!isUrgent(ticket) || ticket.closed || ticket.status !== "new") {
+        delete this.state.sent[key];
+        continue;
+      }
+      const t = formatTicketRef(ticket.ref);
+      this.emit(key, { type: "urgent-ticket", ticket: t, detail: `${t} is urgent and has no brief yet; brief it before any other ticket` });
+    }
+  }
 }
 
 /**
@@ -1707,6 +2045,14 @@ function causeOf(state: string, building: boolean): WorkerCause | undefined {
     default:
       return undefined;
   }
+}
+
+/** What the manager reads when a worker it was told about is still stuck. */
+function reminderText(cause: WorkerCause, name: string, ticket: string, text: string, failure?: SessionActivity["failure"]): string {
+  const hint = cause === "worker-question"
+    ? `${name} (${ticket}) is ${text}; answer it with \`klyro session send ${name} "<text>"\`, or post a decision if only the owner can say`
+    : managerHint(cause, name, ticket, text, failure);
+  return `Reminder, this still stands: ${hint}`;
 }
 
 /** What the manager reads in the event: what is wrong and the commands that look and act. */
@@ -1916,6 +2262,11 @@ export function mergeQuestionId(pull: Pick<LinkedPull, "ref" | "headSha">): stri
 /** The `sent` key that marks a PR head's checks done, which a worker's ci wait on that head waits for. */
 export function checksDoneKey(pr: string, head: string): string {
   return `checks-done:${pr.toLowerCase()}:${head}`;
+}
+
+/** The `sent` key that holds which finish of a head's checks (its `checks-done` time) a session's ci line answered. */
+export function checksToldKey(session: string, pr: string, head: string): string {
+  return `checks-told:${session.toLowerCase()}:${pr.toLowerCase()}:${head}`;
 }
 
 /**

@@ -1,9 +1,10 @@
+import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 import { themeScriptOrderProblem } from "../web/theme-order.js";
-import { contrast, CSS_NAMED_COLOURS, cssViolations, tsxStyleViolations } from "./design-rules.js";
+import { contrast, CSS_NAMED_COLOURS, cssViolations, remoteHtmlUrls, remoteUrls, tsxStyleViolations } from "./design-rules.js";
 
 const ROOT = join(import.meta.dirname, "..");
 const WEB_SRC = join(ROOT, "web", "src");
@@ -38,8 +39,84 @@ describe("design tokens", async () => {
       ...["--radius-sm", "--radius", "--radius-lg", "--shadow-1", "--shadow-2", "--z-base", "--z-sticky", "--z-dialog", "--z-toast"],
     ];
     expect(names.filter((n) => light[n] === undefined)).toEqual([]);
-    expect(light["--accent"]).toBe("#2f5bea");
-    expect(dark["--accent"]).toBe("#6c8dff");
+  });
+
+  // The look klyro-sh/klyro#448 set: each colour's light and dark value.
+  const COLOURS: Array<[string, string, string]> = [
+    ["--bg", "#ffffff", "#15181b"],
+    ["--panel", "#f7f7f4", "#1d2125"],
+    ["--text", "#151515", "#eceff1"],
+    ["--muted", "#565652", "#a9b1b9"],
+    ["--line", "#e3e3df", "#2c3237"],
+    ["--control-edge", "#85857f", "#6f7881"],
+    ["--accent", "#151515", "#ffd02e"],
+    ["--accent-text", "#ffffff", "#151515"],
+    ["--accent-soft", "#fff1bd", "#39331a"],
+    ["--good", "#1d6b3e", "#7fd6a2"],
+    ["--good-soft", "#e6f2ea", "#1a3325"],
+    ["--warn", "#8a5a00", "#ffd02e"],
+    ["--warn-soft", "#fff6dc", "#39331a"],
+    ["--bad", "#a8321a", "#ff9e8c"],
+    ["--bad-soft", "#fceae4", "#3a2320"],
+    ["--knob", "#ffffff", "#15181b"],
+    ["--term-bg", "#f7f7f4", "#1d2125"],
+    ["--term-fg", "#151515", "#eceff1"],
+    ["--hover", "#f6f6f3", "#1d2125"],
+    ["--warn-edge", "#d9a400", "#a9862a"],
+    ["--side", "#ffd02e", "#1d2125"],
+    ["--side-text", "#151515", "#e8ebed"],
+    ["--side-current", "#151515", "#ffd02e"],
+    ["--side-current-text", "#ffd02e", "#151515"],
+    ["--side-hover", "#ffe07a", "#2a3036"],
+    ["--side-line", "#c79d0b", "#343a40"],
+  ];
+  const SCALES: Record<string, string> = {
+    "--space-1": "2px",
+    "--space-2": "4px",
+    "--space-3": "6px",
+    "--space-4": "8px",
+    "--space-5": "12px",
+    "--space-6": "16px",
+    "--space-7": "20px",
+    "--space-8": "32px",
+    "--text-xs": "13px",
+    "--text-sm": "13.5px",
+    "--text-md": "14.5px",
+    "--text-lead": "16px",
+    "--text-lg": "16px",
+    "--text-panel": "20px",
+    "--text-xl": "24px",
+    "--text-decision": "27px",
+    "--weight-strong": "600",
+    "--weight-section": "700",
+    "--weight-heading": "750",
+    "--width-heading": "108%",
+    "--width-decision": "106%",
+    "--leading-body": "1.45",
+    "--leading-lead": "1.55",
+    "--radius-sm": "8px",
+    "--radius-row": "10px",
+    "--radius": "12px",
+    "--radius-lg": "14px",
+    "--radius-full": "999px",
+    "--control-height": "40px",
+  };
+
+  it("holds the exact light and dark value of every colour", () => {
+    expect(COLOURS.map(([name]) => [name, light[name], darkSwitch[name]])).toEqual(COLOURS);
+  });
+
+  it("holds the exact spacing, type, radius and size values, the same in both themes", () => {
+    expect(Object.fromEntries(Object.keys(SCALES).map((name) => [name, light[name]]))).toEqual(SCALES);
+    expect(Object.keys(SCALES).filter((name) => darkSwitch[name] !== undefined)).toEqual([]);
+    expect(light["--font-sans"]).toBe('"Archivo", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif');
+    expect(light["--font-mono"]).toBe('ui-monospace, "SF Mono", Menlo, Consolas, monospace');
+  });
+
+  it("makes controls 46px high up to 720px wide, after the light set", () => {
+    const at = tokens.indexOf("@media (max-width: 720px)");
+    expect(at).toBeGreaterThan(tokens.indexOf("}", tokens.indexOf(":root {")));
+    expect(block(tokens.slice(at), "  :root")).toEqual({ "--control-height": "46px" });
   });
 
   it("gives the dark set the same values on the switch and on the OS", () => {
@@ -56,7 +133,18 @@ describe("design tokens", async () => {
     ...["--text", "--muted", "--accent", "--good", "--warn", "--bad"].flatMap((fg): Array<[string, string]> => [
       [fg, "--bg"],
       [fg, "--panel"],
+      [fg, "--hover"],
     ]),
+    ["--text", "--accent-soft"],
+    ["--muted", "--accent-soft"],
+    ["--text", "--warn-soft"],
+    ["--muted", "--warn-soft"],
+    ["--text", "--bad-soft"],
+    // A secondary button in a banner.
+    ["--accent", "--bad-soft"],
+    ["--side-text", "--side"],
+    ["--side-text", "--side-hover"],
+    ["--side-current-text", "--side-current"],
     ["--accent", "--accent-soft"],
     ["--good", "--good-soft"],
     ["--warn", "--warn-soft"],
@@ -153,6 +241,39 @@ describe("the literal rule", () => {
     expect(cssViolations(css, "x.css")[0]?.file).toBe("x.css");
   });
 
+  it("refuses a literal font-weight and font-stretch, except in @font-face and the keywords normal and inherit", () => {
+    const css = [
+      ".a { font-weight: 600; }",
+      ".b { font-weight: bold }",
+      ".c { font-stretch: 108%; }",
+      ".d { font-stretch: condensed; }",
+      ".e { font: bold var(--text-md) var(--font-sans); }",
+      ".f { font-weight: none; }",
+      '@font-face { font-family: "X"; font-weight: 100 900; font-stretch: 62% 125% }',
+      ".g { font-weight: 700; }",
+      "@media print { .h { font-stretch: 90%; } }",
+      ".ok { font-weight: var(--weight-strong); font-stretch: var(--width-heading); line-height: 1.2; }",
+      ".i { font: 600 var(--text-md) var(--font-sans); }",
+      ".j { font: italic 700 14px/1.5 Arial; }",
+      ".k { font: 14px Arial; }",
+      ".ok { font-weight: normal; font-stretch: inherit; }",
+    ].join("\n");
+    expect(cssViolations(css, "x.css").map((v) => `${v.line} ${v.property}: ${v.why}`)).toEqual([
+      "1 font-weight: not a token: 600",
+      "2 font-weight: not a token: bold",
+      "3 font-stretch: not a token: 108%",
+      "4 font-stretch: not a token: condensed",
+      "5 font: not a token: bold",
+      "6 font-weight: not a token: none",
+      "8 font-weight: not a token: 700",
+      "9 font-stretch: not a token: 90%",
+      "11 font: not a token: 600",
+      "12 font: not a token: 700",
+      "12 font: font size is not a token",
+      "13 font: font size is not a token",
+    ]);
+  });
+
   it("knows the named colours but not the allowed keywords", () => {
     expect(CSS_NAMED_COLOURS).toContain("rebeccapurple");
     expect(CSS_NAMED_COLOURS).toHaveLength(148);
@@ -177,6 +298,52 @@ describe("the literal rule", () => {
     const users = [];
     for (const f of files) if (/var\(--mono\)/.test(await readFile(f, "utf8"))) users.push(relative(ROOT, f));
     expect(users).toEqual([]);
+  });
+});
+
+describe("the font", () => {
+  it("is the pinned Archivo file, with its licence beside it", async () => {
+    const font = await readFile(join(WEB_SRC, "fonts", "archivo-latin.woff2"));
+    expect(createHash("sha256").update(font).digest("hex")).toBe("e3a28eade21a900c7155a247757f4b2834c07bb7ef07ad7efa55cebaac1e8f5e");
+    expect(await readFile(join(WEB_SRC, "fonts", "OFL.txt"), "utf8")).toContain("SIL Open Font License, Version 1.1");
+    const css = await readFile(join(WEB_SRC, "fonts.css"), "utf8");
+    expect(css.match(/@font-face/g)).toHaveLength(1);
+    expect(css).toContain('url("./fonts/archivo-latin.woff2")');
+  });
+
+  it("comes from Klyro itself: no stylesheet names another origin", async () => {
+    const files = await filesUnder(join(ROOT, "web"), ".css");
+    expect(files.length).toBeGreaterThan(5);
+    const found: string[] = [];
+    for (const f of files) for (const url of remoteUrls(await readFile(f, "utf8"))) found.push(`${relative(ROOT, f)}: ${url}`);
+    expect(found).toEqual([]);
+    const sample = [
+      '@import "https://fonts.example/a.css";',
+      "@import '//fonts.example/b.css';",
+      "@import url(http://fonts.example/c.css);",
+      'a { src: url( "//fonts.example/d.woff2" ); }',
+      "a { src: url(//fonts.example/e.woff2); }",
+      "a { src: url(data:font/woff2;base64,AA==); }",
+      "a { src: url('ht\\74ps://fonts.example/f.woff2'); }",
+      'a { src: url("./fonts/ok.woff2") format("woff2"); background: url(/ok.png); }',
+      "/* url(https://ok.example) */ @import './ok.css';",
+    ].join("\n");
+    expect(remoteUrls(sample)).toHaveLength(7);
+  });
+
+  it("comes from Klyro itself: the page links nothing from another origin", async () => {
+    expect(remoteHtmlUrls(await readFile(join(ROOT, "web", "index.html"), "utf8"))).toEqual([]);
+    const sample = [
+      '<link rel="stylesheet" href="https://fonts.example/a.css">',
+      "<link rel=preload as=font href=//fonts.example/b.woff2>",
+      "<script src='http://fonts.example/c.js'></script>",
+      "<style>a { src: url(//fonts.example/d.woff2); }</style>",
+      '<!-- <link href="https://ok.example"> --><link rel="icon" href="/icon.png"><script type="module" src="/src/main.tsx"></script>',
+    ].join("\n");
+    expect(remoteHtmlUrls(sample)).toHaveLength(4);
+    // A comment hides only itself: over lines, and never the link between two of them or one after a comment left open.
+    expect(remoteHtmlUrls('<!-- a\n<img src="//no.example/1.png">\n--><img src="//bad.example/2.png"><!-- b --><img src="//bad.example/3.png">')).toEqual(["//bad.example/2.png", "//bad.example/3.png"]);
+    expect(remoteHtmlUrls('<!-- open <img src="//bad.example/4.png">')).toEqual(["//bad.example/4.png"]);
   });
 });
 
@@ -260,6 +427,25 @@ function widthViolations(css: string): string[] {
   return found;
 }
 
+/**
+ * What the other rules here cannot read: a hover, focus or width set inside an @media block, whose
+ * first rule `rules` takes for the block's own declarations. As "@media <query>: <what>".
+ */
+function mediaViolations(css: string): string[] {
+  const text = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  const found: string[] = [];
+  for (let at = text.search(/@media\b/i); at >= 0; ) {
+    const open = text.indexOf("{", at);
+    let end = open + 1;
+    for (let depth = 1; depth > 0 && end < text.length; end++) depth += text[end] === "{" ? 1 : text[end] === "}" ? -1 : 0;
+    const query = text.slice(at, open).trim();
+    for (const m of text.slice(open + 1, end).matchAll(/:(?:hover|focus-visible|focus)(?![\w-])|(?<![\w(-])(?:min-width|width|flex-basis)(?=\s*:)/gi)) found.push(`${query}: ${m[0]}`);
+    const next = text.slice(end).search(/@media\b/i);
+    at = next < 0 ? -1 : end + next;
+  }
+  return found;
+}
+
 /** The opening tag that starts at `start`, up to the `>` outside any `{...}`, so an arrow's `=>` inside a prop does not end it. */
 function openingTag(source: string, start: number): string {
   let depth = 0;
@@ -287,7 +473,11 @@ function componentSafetyViolations(source: string, file: string): string[] {
     [/\b(href|src)=/g, "an href or src attribute"],
   ];
   for (const [pattern, why] of checks) {
-    for (const m of source.matchAll(pattern)) found.push(`${file}:${line(m.index)} ${why}`);
+    for (const m of source.matchAll(pattern)) {
+      // LinkRow's one link, whose address linkTarget checked.
+      if (file === "link-row.tsx" && source.startsWith("href={target.href}", m.index)) continue;
+      found.push(`${file}:${line(m.index)} ${why}`);
+    }
   }
   // Tabs' roving tabindex computes -1; only tabs.tsx may, and never as a literal.
   if (file !== "tabs.tsx") {
@@ -328,11 +518,30 @@ describe("the components", async () => {
   const css = await readFile(join(COMPONENTS, "components.css"), "utf8");
 
   it("give every focusable class its own focus outline", () => {
-    for (const cls of ["k-button", "k-icon-button", "k-input", "k-checkbox", "k-toggle", "k-table-wrap", "k-tab", "k-tabpanel", "k-menu-item"]) {
+    for (const cls of ["k-button", "k-icon-button", "k-input", "k-checkbox", "k-toggle", "k-table-wrap", "k-tab", "k-tabpanel", "k-menu-item", "k-link-row"]) {
       const decls = declsFor(css, `.${cls}:focus-visible`);
       expect(decls.outline, cls).toBe("2px solid var(--accent)");
       expect(decls["outline-offset"], cls).toBe("2px");
     }
+  });
+
+  it("keep badges side by side apart, and only a row with a wide enough gap of its own turns that off", async () => {
+    expect(declsFor(css, ":where(.k-badge) + .k-badge")["margin-left"]).toBe("var(--space-4)");
+    const off: string[] = [];
+    for (const file of await filesUnder(WEB_SRC, ".css")) {
+      const text = (await readFile(file, "utf8")).replace(/\/\*[\s\S]*?\*\//g, "");
+      for (const [, selector = "", body = ""] of text.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+        if (!/\.k-badge(?![\w-])[^,]*$/.test(selector.trim()) || !/margin/.test(body) || selector.includes(":where(.k-badge)")) continue;
+        const row = selector.trim().replace(/ > \.k-badge$/, "");
+        expect(body.trim(), selector).toBe("margin-left: 0;");
+        const decls = declsFor(text, row);
+        expect(decls.display, row).toBe("flex");
+        // The last value of gap is the one between neighbours on a line.
+        expect(["var(--space-4)", "var(--space-5)"], row).toContain((decls.gap ?? "").split(" ").at(-1));
+        off.push(row);
+      }
+    }
+    expect(off.sort()).toEqual([".decision-badges", ".now-board-head", ".now-ticket-flags"]);
   });
 
   it("name each hover and focus rule's .k-demo-* twin in the same rule", () => {
@@ -380,6 +589,42 @@ describe("the components", async () => {
     expect(widthViolations(sample)).toEqual([".b width: 21rem", ".c min-width: 301px", ".d flex-basis: 30em", ".e width: 50vw", ".f width: calc(1rem + 400px)"]);
   });
 
+  it("set no hover, focus or width inside an @media block, where the rules above do not read it", () => {
+    expect(mediaViolations(css)).toEqual([]);
+    const sample = [
+      ".ok:hover, .k-demo-hover .ok { width: 1px; }",
+      "@media (min-width: 40rem) { .a:hover { color: var(--text); } .b { max-width: 1px; } }",
+      "@media print { .c { color: var(--text); } .d { min-width: 400px; } .e:focus-visible { color: var(--text); } }",
+      ".ok { width: 1px; }",
+      "@media (max-width: 720px) { @media print { .f:focus { flex-basis : 1px; width: 2px } } .g:focus-within { color: var(--text); } }",
+      ".ok { width: 1px; }",
+    ].join("\n");
+    expect(mediaViolations(sample)).toEqual([
+      "@media (min-width: 40rem): :hover",
+      "@media print: min-width",
+      "@media print: :focus-visible",
+      "@media (max-width: 720px): :focus",
+      "@media (max-width: 720px): flex-basis",
+      "@media (max-width: 720px): width",
+    ]);
+  });
+
+  it("keep a text button 44px wide and --control-height high, small or not, with no change under the pointer", () => {
+    // Each selector is one class, so the later rule wins.
+    const look = (...names: string[]) => Object.assign({}, ...rules(css).filter((r) => r.selectors.some((s) => names.includes(s))).map((r) => r.decls)) as Record<string, string>;
+    for (const [variant, colour] of [
+      [".k-button-text", "var(--text)"],
+      [".k-button-text-danger", "var(--bad)"],
+    ] as const) {
+      const normal = look(".k-button", variant);
+      expect(normal, variant).toMatchObject({ "min-width": "44px", "min-height": "var(--control-height)", padding: "var(--space-3) 0", color: colour, background: "transparent", "text-align": "left", "text-decoration": "underline" });
+      expect(normal.border, variant).toBe("1px solid transparent");
+      expect(look(".k-button", variant, ".k-button-sm"), variant).toEqual({ ...normal, "font-size": "var(--text-sm)" });
+      expect(rules(css).flatMap((r) => r.selectors).filter((s) => s.includes(variant) && s.includes(":hover"))).toEqual([]);
+    }
+    expect(declsFor(css, ".k-link-row")["min-height"]).toBe("var(--control-height)");
+  });
+
   it("render only native controls and text, never markup or links from props", async () => {
     const files = (await readdir(COMPONENTS)).filter((f) => f.endsWith(".tsx"));
     expect(files.length).toBeGreaterThan(4);
@@ -405,6 +650,7 @@ describe("the components", async () => {
       'el.setAttribute("style", s);',
       "<button tabIndex={a ? 0 : -1} />",
       'el.style.setProperty("top", t);',
+      "<a href={target.href} />",
     ].join("\n");
     expect(componentSafetyViolations(sample, "x.tsx").sort()).toEqual(
       [
@@ -422,6 +668,7 @@ describe("the components", async () => {
         "x.tsx:14 a style attribute",
         "x.tsx:15 a negative tabIndex",
         "x.tsx:16 a style write other than top or left",
+        "x.tsx:17 an href or src attribute",
       ].sort(),
     );
     // menu.tsx may set top and left, and tabs.tsx may compute a -1 tabIndex; nothing else changes for them.
@@ -433,6 +680,12 @@ describe("the components", async () => {
     expect(tabs).toContain("tabs.tsx:3 a negative tabIndex");
     expect(tabs).toContain("tabs.tsx:16 a style write other than top or left");
     expect(tabs).not.toContain("tabs.tsx:15 a negative tabIndex");
+    // link-row.tsx may link to the address linkTarget checked, in that one form; its test may not.
+    const linkRow = componentSafetyViolations(sample, "link-row.tsx");
+    expect(linkRow).not.toContain("link-row.tsx:17 an href or src attribute");
+    expect(linkRow).toContain("link-row.tsx:7 an href or src attribute");
+    expect(linkRow).toContain("link-row.tsx:8 an href or src attribute");
+    expect(componentSafetyViolations(sample, "link-row.test.tsx")).toContain("link-row.test.tsx:17 an href or src attribute");
     // A test may read an inline style; every other rule still holds for it.
     const test = componentSafetyViolations(sample, "x.test.tsx");
     expect(test.filter((f) => f.includes("style write"))).toEqual([]);

@@ -18,7 +18,7 @@ Run `klyro <command> --help` for each command's options.
 | Publish a reviewed brief and make the ticket ready | `klyro brief write <ticket> --file <file> --reviewed <record> --ready` |
 | Revise a brief | `klyro brief write <ticket> --file <file> --reviewed <record> --note "<what changed>"` |
 | Set a ticket's status | `klyro ticket status <ticket> <new|ready|working|review|held|done>` |
-| Change a track switch | `klyro track set <track> <autoMerge|paused|readyFloor|...> <value>` |
+| Change a track switch | Only the owner does, in their own terminal or on the Settings page; Klyro refuses it in a session |
 | Ask the owner | `klyro decision post --file <file>` (see the `klyro:decision-brief` skill) |
 | Wait for, read and check an answer | `klyro decision wait <id>`, `klyro decision show <id>`, `klyro decision verify <id>` |
 | Record that you acted on an answer | `klyro decision acted <id> <option>` |
@@ -27,7 +27,7 @@ Run `klyro <command> --help` for each command's options.
 | List sessions and their state | `klyro session list` |
 | Message a session | `klyro session send <session-or-ticket> "<message>"` |
 | Compact an idle session of your track | `klyro session compact <session>` |
-| Record what you wait on before ending a turn (worker) | `klyro worker waiting <ci|review|compact>` |
+| Record what you wait on before ending a turn (worker) | `klyro worker waiting <ci|review|compact>`, or `klyro worker waiting ticket <ref>` for another ticket to be done |
 | Read a session's screen | `klyro session peek <session-or-ticket>` |
 | Wait for a track's events | `klyro events wait <track>`, then `klyro events ack <track> <id>` |
 | See what the runner would claim | `klyro runner --peek` |

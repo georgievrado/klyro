@@ -37,6 +37,16 @@ describe("buildSessionSettings", () => {
     expect(covers("Edit")).toBe(true);
   });
 
+  it("leaves a worker's handoff folder readable, so its helper agents can read the brief", () => {
+    const deny = (buildSessionSettings({ ...base, role: "worker", sandbox: true, failIfUnavailable: true }).permissions as { deny: string[] }).deny;
+    // Rules on absolute paths, with `*` for any text but `/` and `**` for any text.
+    const rules = deny.filter((rule) => rule.startsWith("Read(//")).map((rule) => new RegExp(`^${rule.slice("Read(/".length, -1).split(/(\\*\\*|\\*)/).map((part) => (part === "**" ? ".*" : part === "*" ? "[^/]*" : part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))).join("")}$`));
+    const denied = (path: string) => rules.some((rule) => rule.test(path));
+    expect(denied(`${base.stateDir}/handoff/w-o-r-2/brief-o-r-2.md`)).toBe(false);
+    expect(denied(`${base.stateDir}/passkey.json`)).toBe(true);
+    expect(denied(`${base.stateDir}/decisions/a.json`)).toBe(true);
+  });
+
   it("denies credentials and Klyro's secrets to the file tools, with absolute and home-relative patterns only", () => {
     const settings = buildSessionSettings({ ...base, role: "worker", sandbox: true, failIfUnavailable: true });
     const deny = (settings.permissions as { deny: string[] }).deny;
@@ -249,16 +259,74 @@ describe("buildSessionSettings", () => {
     }
   });
 
+  it("takes the gh forms the worker playbook runs out of the sandbox, and no broader gh", () => {
+    // Claude Code's Bash rule syntax: a `*` matches any text, spaces included; a trailing ` *` also matches the bare command.
+    const outside = (command: string) =>
+      EXCLUDED_COMMANDS.some((pattern) => {
+        const body = pattern.split("*").map((piece) => piece.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*");
+        return new RegExp(`^${body}$`, "s").test(command) || (pattern.endsWith(" *") && command === pattern.slice(0, -2));
+      });
+    for (const command of [
+      "gh api repos/o/r/pulls/2/reviews --paginate",
+      "gh api --paginate repos/o/r/pulls/2/reviews",
+      "gh api repos/o/r/pulls/2/comments/5/replies -F body=@reply.md",
+      "gh api graphql -F query=@q.graphql",
+      "gh issue create --repo o/r --title x --body-file issue.md",
+    ]) {
+      expect(outside(command), command).toBe(true);
+    }
+    for (const command of [
+      "gh event listen",
+      "gh run download 1 --dir out",
+      "gh release view",
+      "gh --version",
+      "gh api user",
+      "gh api --paginate user",
+      "gh api -X POST repos/o/r/issues",
+      "gh issue delete 2",
+      "gh issue transfer 2 o/other",
+      "gh alias set co 'pr checkout'",
+      "gh extension install o/gh-x",
+      "gh auth token",
+      "gh config get oauth_token",
+      "gh gist create notes.txt",
+    ]) {
+      expect(outside(command), command).toBe(false);
+    }
+    for (const broad of ["gh *", "gh api *", "gh issue *", "gh run *", "gh api --paginate *"]) expect(EXCLUDED_COMMANDS).not.toContain(broad);
+    // Still refused, sandboxed or not.
+    for (const rule of ["gh alias *", "gh extension *", "gh ext *", "gh config *", "gh gist *", "gh auth *", "gh api *--hostname*", "gh * --hostname*"]) {
+      expect(WORKER_DENY).toContain(rule);
+    }
+  });
+
   it("runs the klyro commands of the worker playbook outside the sandbox, which closes Klyro's config and state", () => {
     // Listed here, not read from the skill's text: its wording must never decide
     // what leaves the sandbox. Adding a command needs a security review.
     const commands = ["klyro track list", "klyro brief show", "klyro worker push", "klyro worker fetch", "klyro worker ask", "klyro worker report", "klyro finding add", "klyro remember", "klyro forget", "klyro check scan", "klyro check report"];
     const skill = readFileSync(join(import.meta.dirname, "..", "plugin", "skills", "worker", "SKILL.md"), "utf8");
+    const outside = (command: string) => EXCLUDED_COMMANDS.some((pattern) => (pattern.endsWith(" *") ? `${command} `.startsWith(pattern.slice(0, -1)) : command === pattern));
     for (const command of commands) {
       expect(skill).toContain(command);
-      const outside = EXCLUDED_COMMANDS.some((pattern) => (pattern.endsWith(" *") ? `${command} `.startsWith(pattern.slice(0, -1)) : command === pattern));
-      expect(outside, command).toBe(true);
+      expect(outside(command), command).toBe(true);
     }
+    // The brief goes to a file for the reviewer helpers with --save, still as the excluded command.
+    expect(skill).toContain("klyro brief show <ticket> --save");
+    expect(outside("klyro brief show o/r#2 --save")).toBe(true);
+  });
+
+  it("runs only the three reads of klyro change and its open outside the sandbox, each by name", () => {
+    expect(EXCLUDED_COMMANDS.filter((c) => c.startsWith("klyro change"))).toEqual(["klyro change view *", "klyro change checks *", "klyro change list *", "klyro change open *"]);
+    const outside = (command: string) => EXCLUDED_COMMANDS.some((pattern) => (pattern.endsWith(" *") ? `${command} `.startsWith(pattern.slice(0, -1)) : command === pattern));
+    const denied = (command: string) =>
+      WORKER_DENY.some((pattern) => new RegExp(`^${pattern.split("*").map((text) => text.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`).test(command));
+    for (const listed of ["klyro change view o/r#10", "klyro change checks o/r#10", "klyro change list o/r#2", "klyro change open --title x --body-file b.md"]) {
+      expect(outside(listed), listed).toBe(true);
+      expect(denied(listed), listed).toBe(false);
+    }
+    for (const other of ["klyro change edit", "klyro change ready", "klyro change rerun", "klyro change comment"].flatMap((c) => [c, `${c} o/r#10`]).concat("klyro change")) expect(outside(other), other).toBe(false);
+    // The matcher does match what is denied.
+    expect(denied("klyro track set o/r#1 autoMerge true")).toBe(true);
   });
 
   it("gives a manager or the triage the deny rules and their role settings, without a sandbox", () => {

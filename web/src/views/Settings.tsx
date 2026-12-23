@@ -1,5 +1,5 @@
-import { type MouseEvent, useEffect, useState } from "react";
-import type { RoleChoices, RoleValues, SettingsChange, SettingsView, SmallWorkerValues, SwitchKey, SwitchValues, WebConfigKey, WebSettings } from "../../../src/web/shared";
+import { type MouseEvent, type RefObject, useEffect, useRef, useState } from "react";
+import type { LooserGate, RoleChoices, RoleValues, SettingsChange, SettingsView, SmallWorkerValues, SwitchKey, SwitchValues, WebConfigKey, WebSettings } from "../../../src/web/shared";
 import { changeCommand, sentValue } from "../../../src/web/shared";
 import { switchChangeSigned } from "../../../src/web/shared-admin";
 import { useActions } from "../action-dialog";
@@ -8,11 +8,13 @@ import { ago, api } from "../api";
 import { signWithPasskey } from "../passkey";
 import { signChange } from "../signed-config";
 import { usePoll } from "../usePoll";
-import { AdminSections, useRemote } from "./Admin";
+import { AdminSections, useConfig, useRemote } from "./Admin";
 import { Appearance } from "./Appearance";
 import { Roles } from "./Roles";
-import { AREAS } from "./settings/areas";
-import { confirmed, DraftRow, helpOf, invalid, optionText, SettingRow, settingLabel, useDraft } from "./settings/SettingRow";
+import { AREAS, areaOf, FEEDBACK_GROUPS, HOUSEKEEPING_GROUPS, searchSettings, settingHref } from "./settings/areas";
+import { ConfigSection } from "./settings/ConfigSection";
+import { Safety } from "./settings/Safety";
+import { confirmed, DraftRow, firstControl, helpOf, invalid, optionText, SettingLinks, SettingRow, settingLabel, useDraft } from "./settings/SettingRow";
 import { invalidTime } from "./settings/validate";
 import "./settings/settings.css";
 
@@ -23,7 +25,7 @@ interface Result {
   readonly error: boolean;
 }
 
-/** The page shows one section at a time, named in its address (`?section=`). */
+/** The page shows one section at a time, named in its address (`?section=`, or by the setting `?setting=` names). */
 export const SECTIONS = [
   ...AREAS.map(({ id, label }) => ({ id, label })),
   { id: "access", label: "Access" },
@@ -32,33 +34,93 @@ export const SECTIONS = [
 ] as const;
 export type SectionId = (typeof SECTIONS)[number]["id"];
 
-function useSection(): [SectionId, (event: MouseEvent<HTMLAnchorElement>, to: SectionId) => void] {
-  const read = (): SectionId => {
-    const asked = new URLSearchParams(location.search).get("section");
-    return SECTIONS.find((s) => s.id === asked)?.id ?? "general";
-  };
-  const [section, setSection] = useState(read);
+/** Where the page is. Each read of the address makes a new object, so opening the same address again shows its row again. */
+interface Place {
+  readonly section: SectionId;
+  /** The setting the address names, when a section here has a row for it, and the track or helper agent it is for. */
+  readonly setting?: string | undefined;
+  readonly scope?: string | undefined;
+  /** The owner came here from a search result, which is gone now: the focus must land somewhere. */
+  readonly followed: boolean;
+}
+
+function readPlace(followed: boolean): Place {
+  const params = new URLSearchParams(location.search);
+  const setting = params.get("setting") ?? undefined;
+  const area = setting === undefined ? undefined : areaOf(setting);
+  if (area !== undefined) return { section: area, setting, scope: params.get("in") ?? undefined, followed };
+  return { section: SECTIONS.find((s) => s.id === params.get("section"))?.id ?? "general", followed };
+}
+
+/** The page's place, from its address, and the search that hides it; going anywhere clears the search. */
+function usePlace() {
+  const [place, setPlace] = useState(() => readPlace(false));
+  const [query, setQuery] = useState("");
+  const searching = query.trim() !== "";
   useEffect(() => {
-    const onPop = () => setSection(read());
+    const onPop = () => {
+      setPlace(readPlace(false));
+      setQuery("");
+    };
     addEventListener("popstate", onPop);
     return () => removeEventListener("popstate", onPop);
   }, []);
-  const go = (event: MouseEvent<HTMLAnchorElement>, to: SectionId) => {
+  const go = (event: MouseEvent<HTMLAnchorElement>, href: string) => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
     event.preventDefault();
-    if (to !== section) history.pushState(null, "", `/settings?section=${to}`);
-    setSection(to);
+    if (location.pathname + location.search !== href) history.pushState(null, "", href);
+    setPlace(readPlace(searching));
+    setQuery("");
   };
-  return [section, go];
+  return { place, query, setQuery, searching, go };
+}
+
+/** Opens, scrolls to and focuses the row a place names; false while the page has no such row. It never changes the setting. */
+function showRow(page: HTMLElement, { setting, scope }: Place): boolean {
+  // Compared, never put in a selector: the address may hold anything. A scope with no row must not fall back on another track's switch.
+  const row = [...page.querySelectorAll<HTMLElement>("[data-setting]")].find((r) => r.dataset.setting === setting && (scope === undefined || r.dataset.scope === scope));
+  if (row === undefined) return false;
+  const card = row.closest("details");
+  if (card !== null) card.open = true;
+  row.scrollIntoView({ block: "center" });
+  firstControl(row)?.focus({ preventScroll: true });
+  return true;
+}
+
+const OWNER_ACTS = ["pointerdown", "keydown", "wheel"] as const;
+
+/** Shows each new place's row once, waiting for a row that loads late until the owner does something. */
+function useShownRow(page: RefObject<HTMLElement | null>, place: Place): void {
+  useEffect(() => {
+    const root = page.current;
+    if (root === null || (place.setting !== undefined && showRow(root, place))) return;
+    if (place.followed) root.querySelector<HTMLElement>("nav.settings-nav a[aria-current=page]")?.focus();
+    if (place.setting === undefined) return;
+    const observer = new MutationObserver(() => {
+      if (showRow(root, place)) stop();
+    });
+    const stop = () => {
+      observer.disconnect();
+      for (const type of OWNER_ACTS) removeEventListener(type, stop, true);
+    };
+    observer.observe(root, { childList: true, subtree: true });
+    for (const type of OWNER_ACTS) addEventListener(type, stop, { capture: true, passive: true });
+    return stop;
+  }, [page, place]);
 }
 
 export function Settings() {
-  const [section, go] = useSection();
+  const { place, query, setQuery, searching, go } = usePlace();
+  const { section } = place;
+  const page = useRef<HTMLElement>(null);
+  useShownRow(page, place);
+  const hits = searchSettings(query);
   const polled = usePoll(() => api<SettingsView>("/api/settings"), 60_000, { on: ["config", "switches", "away"] });
   const [result, setResult] = useState<Result>();
   const [view, setView] = useState<SettingsView>();
   useEffect(() => setView(polled.data), [polled.data]);
   const [remote, setRemote, reloadRemote] = useRemote();
+  const config = useConfig();
   // This page is the Tailscale origin, where every settings change needs a remote passkey's signature.
   const onTailscale = useActions().remote;
 
@@ -81,7 +143,7 @@ export function Settings() {
   };
 
   return (
-    <section className="view">
+    <section className="view" ref={page}>
       <div className="view-head">
         <h1>Settings</h1>
       </div>
@@ -91,31 +153,71 @@ export function Settings() {
       {polled.error !== undefined && <ErrorState title="Could not load" message={polled.error} />}
       {view === undefined && polled.error === undefined && <LoadingState />}
       {view !== undefined && (
-        <div className="settings-layout">
-          <nav className="settings-nav" aria-label="Settings sections">
-            {SECTIONS.map((s) => (
-              <a key={s.id} href={`/settings?section=${s.id}`} aria-current={s.id === section ? "page" : undefined} onClick={(e) => go(e, s.id)}>
-                {s.label}
-              </a>
-            ))}
-          </nav>
-          {/* Every section stays mounted, so a draft survives a look at another section. */}
-          <div className="settings-body">
-            <div hidden={section !== "general"}>
-              <General settings={view.settings} defaults={view.defaults} apply={apply} />
-            </div>
-            <div hidden={section !== "roles"}>
-              <Roles settings={view.settings} defaults={view.defaults} apply={apply} />
-            </div>
-            <div hidden={section !== "tracks"}>
-              <Tracks tracks={view.tracks} defaults={view.defaults} apply={apply} />
-            </div>
-            <AdminSections section={section} remote={remote} setRemote={setRemote} reload={reloadRemote} />
-            <div hidden={section !== "history"}>
-              <History log={view.log} />
+        <SettingLinks value={go}>
+          <TextField type="search" className="setting-search" label="Search settings" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <p className="k-sr-only" role="status">
+            {searching && (hits.length === 1 ? "1 setting matches." : `${hits.length} settings match.`)}
+          </p>
+          {searching && <SearchResults hits={hits} go={go} />}
+          {/* Hidden, not unmounted, so drafts survive a search. The wrapper is hidden because the layout's own display would win over the attribute. */}
+          <div hidden={searching}>
+            <div className="settings-layout">
+              <nav className="settings-nav" aria-label="Settings sections">
+                {SECTIONS.map((s) => (
+                  <a key={s.id} href={`/settings?section=${s.id}`} aria-current={s.id === section ? "page" : undefined} onClick={(e) => go(e, `/settings?section=${s.id}`)}>
+                    {s.label}
+                  </a>
+                ))}
+              </nav>
+              {/* Every section stays mounted, so a draft survives a look at another section. */}
+              <div className="settings-body">
+                <div hidden={section !== "general"}>
+                  <General settings={view.settings} defaults={view.defaults} apply={apply} />
+                </div>
+                <div hidden={section !== "roles"}>
+                  <Roles settings={view.settings} defaults={view.defaults} apply={apply} />
+                </div>
+                <div hidden={section !== "tracks"}>
+                  <Tracks tracks={view.tracks} defaults={view.defaults} apply={apply} />
+                </div>
+                <div hidden={section !== "safety"}>
+                  <Safety config={config} />
+                </div>
+                <div hidden={section !== "housekeeping"}>
+                  <ConfigSection id="housekeeping" title="Housekeeping" groups={HOUSEKEEPING_GROUPS} config={config} />
+                </div>
+                <div hidden={section !== "feedback"}>
+                  <ConfigSection id="feedback" title="Feedback" groups={FEEDBACK_GROUPS} config={config} />
+                </div>
+                <AdminSections section={section} config={config} remote={remote} setRemote={setRemote} reload={reloadRemote} />
+                <div hidden={section !== "history"}>
+                  <History log={view.log} />
+                </div>
+              </div>
             </div>
           </div>
-        </div>
+        </SettingLinks>
+      )}
+    </section>
+  );
+}
+
+function SearchResults({ hits, go }: { hits: readonly string[]; go: (event: MouseEvent<HTMLAnchorElement>, href: string) => void }) {
+  return (
+    <section aria-label="Search results">
+      {hits.length === 0 ? (
+        <EmptyState title="No setting matches." />
+      ) : (
+        <ul className="setting-results">
+          {hits.map((key) => (
+            <li key={key}>
+              <a href={settingHref(key)} onClick={(e) => go(e, settingHref(key))}>
+                {helpOf(key).title}
+              </a>
+              <span className="muted small">{AREAS.find((area) => area.id === areaOf(key))?.label ?? "All settings"}</span>
+            </li>
+          ))}
+        </ul>
       )}
     </section>
   );
@@ -131,7 +233,7 @@ function Tracks({ tracks, defaults, apply }: { tracks: SettingsView["tracks"]; d
       <p className="muted small">A switch takes effect as soon as you click it. One that loosens a safety check asks once more.</p>
       {tracks.length === 0 && <EmptyState title="No tracks yet. Add one on Now." />}
       {tracks.map((t, i) => (
-        <TrackCard key={t.ref} track={t.ref} switches={t.switches} defaults={defaults.switches} open={i === 0} apply={apply} />
+        <TrackCard key={t.ref} track={t.ref} switches={t.switches} looser={t.looser} defaults={defaults.switches} open={i === 0} apply={apply} />
       ))}
     </section>
   );
@@ -206,7 +308,7 @@ function AwayHours({ current, fallback, apply }: { current: WebSettings["awayHou
     }
   }
   const value = on ? JSON.stringify({ start, end }) : "null";
-  const error = invalid("awayHours", value);
+  const error = invalid("awayHours", value, { nullable: true });
   const change: SettingsChange = { kind: "config", key: "awayHours", value };
   const reset = () => {
     if (fallback === "null") return setOn(false);
@@ -333,7 +435,12 @@ const TOGGLES: ReadonlyArray<{ title: string; readyFloor?: true; items: readonly
   { title: "Merging", items: ["autoMerge", "requireSignature", "qualityGate", "scenarioBeforeMerge", "holdNewDependencies"] },
 ];
 
-function SwitchRow({ track, name, on, fallback, apply }: { track: string; name: ToggleName; on: boolean; fallback: boolean; apply: Apply }) {
+/** The badge of a gate looser than its default: where its value comes from. */
+function looserText({ name, from }: LooserGate): string {
+  return `looser than default, ${from === "gates" ? `from gates.${name}` : "set on this track"}`;
+}
+
+function SwitchRow({ track, name, on, fallback, looser, apply }: { track: string; name: ToggleName; on: boolean; fallback: boolean; looser: LooserGate | undefined; apply: Apply }) {
   const setting = `track.${name}`;
   // Changes that loosen a safety check ask once more before they run; the question is the catalogue's.
   const set = (value: string) => {
@@ -348,6 +455,7 @@ function SwitchRow({ track, name, on, fallback, apply }: { track: string; name: 
       fallback={String(fallback)}
       draft={String(on)}
       command={changeCommand({ kind: "switch", track, name, value: String(!on) })}
+      looser={looser === undefined ? undefined : looserText(looser)}
       onReset={() => set(String(fallback))}
       onSave={() => undefined}
     >
@@ -356,7 +464,7 @@ function SwitchRow({ track, name, on, fallback, apply }: { track: string; name: 
   );
 }
 
-function TrackCard({ track, switches, defaults, open, apply }: { track: string; switches: SwitchValues; defaults: SwitchValues; open: boolean; apply: Apply }) {
+function TrackCard({ track, switches, looser, defaults, open, apply }: { track: string; switches: SwitchValues; looser: readonly LooserGate[]; defaults: SwitchValues; open: boolean; apply: Apply }) {
   const floor = (value: string): SettingsChange => ({ kind: "switch", track, name: "readyFloor", value });
   return (
     <section aria-label={`Track ${track}`}>
@@ -370,7 +478,7 @@ function TrackCard({ track, switches, defaults, open, apply }: { track: string; 
             <div key={group.title} className="setting-list">
               <h3>{group.title}</h3>
               {group.items.map((name) => (
-                <SwitchRow key={name} track={track} name={name} on={switches[name]} fallback={defaults[name]} apply={apply} />
+                <SwitchRow key={name} track={track} name={name} on={switches[name]} fallback={defaults[name]} looser={looser.find((gate) => gate.name === name)} apply={apply} />
               ))}
               {group.readyFloor && (
                 <DraftRow

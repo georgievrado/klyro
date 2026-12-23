@@ -57,12 +57,15 @@ export function isStartable(ticket: Ticket): boolean {
 }
 
 /**
- * The first startable ticket in sub-issue order. This reads one copy of the
+ * The first startable ticket: one `urgent` answers true for (`isUrgent` in
+ * src/tracker/marks.ts), else the first in sub-issue order. This reads one copy of the
  * track: the runner must claim only from a fresh read, and never on a paused
  * track.
  */
-export function nextStartable(track: Track): Ticket | undefined {
-  return track.closed ? undefined : track.tickets.find(isStartable);
+export function nextStartable(track: Track, urgent: (ticket: Ticket) => boolean): Ticket | undefined {
+  if (track.closed) return undefined;
+  const startable = track.tickets.filter(isStartable);
+  return startable.find(urgent) ?? startable[0];
 }
 
 export function countByStatus(track: Track): Record<TicketStatus, number> {

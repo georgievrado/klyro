@@ -24,7 +24,7 @@ import { SessionService } from "../src/sessions/service.js";
 import type { TmuxSession } from "../src/sessions/tmux.js";
 import { parseTicketRef } from "../src/refs.js";
 import { TrackRegistry } from "../src/tracks/registry.js";
-import { claudeTranscripts, lastEntryAt, TRANSCRIPT_SCAN_BYTES, type TranscriptFileSystem } from "../src/runtimes/claude-code/transcripts.js";
+import { claudeTranscripts, lastEntryAt, runningBackgroundShells, TRANSCRIPT_SCAN_BYTES, type TranscriptFileSystem } from "../src/runtimes/claude-code/transcripts.js";
 import { activityText, duration } from "../src/web/shared.js";
 import { FakeClock, fakeRunner, tempDir, tempPaths } from "./helpers.js";
 
@@ -98,7 +98,7 @@ describe("deriveActivity", () => {
 
   it("waits on the manager from the time it asked, even after its turn ended", () => {
     const asked = rec("worker-ask", T0 - 2 * MIN, { askedAt: new Date(T0 - 30 * MIN).toISOString(), message: "Which cache?" });
-    expect(deriveActivity({ ...base, record: asked, transcriptAt: T0 - 2 * MIN, now: T0 })).toEqual({ state: "waiting-manager", since: T0 - 30 * MIN, detail: "Which cache?" });
+    expect(deriveActivity({ ...base, record: asked, transcriptAt: T0 - 2 * MIN, now: T0 })).toEqual({ state: "waiting-manager", since: T0 - 30 * MIN, detail: "Which cache?", turnEndedAt: T0 - 2 * MIN });
   });
 
   it("is idle after a turn ended, until the transcript moves again", () => {
@@ -340,6 +340,19 @@ describe("the transcript's last activity entry", () => {
     expect(again.bytes()).toBe(0);
   });
 
+  it("reads background shells again only once the file changed, and still ages them out", async () => {
+    const shell = (id: string, at: number) => entry("user", at, { toolUseResult: { backgroundTaskId: id } });
+    const file = await transcript(shell("b1", T0) + shell("b2", T0 + HOUR), T0 + HOUR);
+    expect(await runningBackgroundShells(file, T0)).toBe(2);
+    const count = counting();
+    expect(await runningBackgroundShells(file, T0 + 1, count.fs)).toBe(1);
+    expect(await runningBackgroundShells(file, T0 + 2 * HOUR, count.fs)).toBe(0);
+    expect(count.bytes()).toBe(0);
+    await appendFile(file, shell("b3", T0 + 2 * HOUR));
+    expect(await runningBackgroundShells(file, T0 + 2 * HOUR, count.fs)).toBe(1);
+    expect(count.bytes()).toBeGreaterThan(0);
+  });
+
   it("falls back to the modification time when no entry can be parsed", async () => {
     expect(await transcriptWrittenAt(await transcript("{not json\n", T0 + MIN))).toBe(T0 + MIN);
     const huge = `{"type":"assistant","timestamp":"${new Date(T0).toISOString()}","pad":"${"z".repeat(TRANSCRIPT_SCAN_BYTES + 10)}"}\n`;
@@ -459,8 +472,25 @@ describe("recordActivity", () => {
     expect(deriveActivity({ tmux: "running", record, transcriptAt: T0 + 2 * MIN, startedAt: T0 - MIN, now: T0 + 3 * MIN })).toEqual({
       state: "waiting-manager",
       since: T0,
+      turnEndedAt: Date.parse(record.at),
       detail: "Which cache?",
     });
+  });
+
+  it("keeps a Stop through a notification that asks for nothing, so the turn end never reads as quiet (#58)", async () => {
+    const dir = await tempDir();
+    await recordActivity(dir, "s", { event: "stop", transcriptPath: "/t.jsonl" }, T0);
+    for (const notificationType of ["idle_prompt", "auth_success", "other", undefined]) {
+      await recordActivity(dir, "s", { event: "notification", ...(notificationType !== undefined ? { notificationType } : {}) }, T0 + 20 * MIN);
+      expect(await readActivity(dir, "s")).toEqual({ event: "stop", at: new Date(T0).toISOString(), transcriptPath: "/t.jsonl" });
+    }
+    const record = await readActivity(dir, "s");
+    if (record === undefined) throw new Error("no record");
+    // Half an hour after the turn ended, the session is idle since the Stop, never working or quiet.
+    expect(deriveActivity({ tmux: "running", record, transcriptAt: T0, screenChangedAt: T0 + 20 * MIN, startedAt: T0 - HOUR, now: T0 + 35 * MIN })).toEqual({ state: "idle", since: T0 });
+    // A notification that asks for something still replaces it.
+    await recordActivity(dir, "s", { event: "notification", notificationType: "elicitation_dialog", message: "Pick one" }, T0 + 40 * MIN);
+    expect(await readActivity(dir, "s")).toMatchObject({ event: "notification", notificationType: "elicitation_dialog" });
   });
 
   it("never uses a name that is not a session's as a path", () => {
@@ -606,14 +636,14 @@ describe("klyro session list --json", () => {
 });
 
 describe("session service", () => {
-  async function setup(screen: string | (() => string) = "") {
+  async function setup(screen: string | (() => string) = "", startedAt = T0 - 60 * MIN) {
     const read = typeof screen === "string" ? () => screen : screen;
     const stateDir = await tempDir();
     const clock = new FakeClock(T0);
     const keys: Array<[string, string]> = [];
     const live: TmuxSession[] = [{ name: "w", alive: true, createdAt: "" }];
     const registry = new SessionRegistry(join(stateDir, "sessions.json"));
-    await registry.put({ name: "w", role: "worker", ref: "o/r#2", cwd: "/w", startedAt: new Date(T0 - 60 * MIN).toISOString() });
+    await registry.put({ name: "w", role: "worker", ref: "o/r#2", cwd: "/w", startedAt: new Date(startedAt).toISOString() });
     const svc = new SessionService({
       tmux: {
         newSession: async () => {},
@@ -644,6 +674,31 @@ describe("session service", () => {
     expect((await svc.list())[0]?.activity).toEqual({ state: "quiet", since: T0 - 25 * MIN });
     await recordActivity(stateDir, "w", { event: "stop" }, T0 - 25 * MIN);
     expect((await svc.list())[0]?.activity).toEqual({ state: "idle", since: T0 - 25 * MIN });
+  });
+
+  it("counts an idle session's background shells started in this run that have not ended", async () => {
+    const { svc, stateDir } = await setup();
+    const transcript = join(stateDir, "t.jsonl");
+    const launch = (id: string, at: number) => entry("user", at, { message: { content: [{ type: "tool_result" }] }, toolUseResult: { backgroundTaskId: id } });
+    const ended = (id: string, at: number) => entry("user", at, { message: { content: `<task-notification>\n<task-id>${id}</task-id>\n<status>completed</status>` } });
+    // b0 began before this run of the session started, so it died with the earlier run.
+    await writeFile(transcript, launch("b0", T0 - 70 * MIN) + launch("b1", T0 - 20 * MIN) + launch("b2", T0 - 19 * MIN) + ended("b1", T0 - 18 * MIN) + entry("assistant", T0 - 17 * MIN));
+    await recordActivity(stateDir, "w", { event: "start", transcriptPath: transcript }, T0 - 30 * MIN);
+    await recordActivity(stateDir, "w", { event: "stop" }, T0 - 17 * MIN);
+    expect((await svc.list())[0]?.activity).toEqual({ state: "idle", since: T0 - 17 * MIN, background: 1 });
+    await appendFile(transcript, ended("b2", T0 - 5 * MIN));
+    await recordActivity(stateDir, "w", { event: "stop" }, T0 - 5 * MIN);
+    expect((await svc.list())[0]?.activity).toEqual({ state: "idle", since: T0 - 5 * MIN });
+  });
+
+  it("counts a background shell for four hours, longer than a klyro prove can take", async () => {
+    const { svc, stateDir } = await setup("", T0 - 10 * HOUR);
+    const transcript = join(stateDir, "t.jsonl");
+    const launch = (id: string, at: number) => entry("user", at, { message: { content: [{ type: "tool_result" }] }, toolUseResult: { backgroundTaskId: id } });
+    await writeFile(transcript, launch("old", T0 - 4 * HOUR - MIN) + launch("proof", T0 - 4 * HOUR + MIN) + entry("assistant", T0 - 3 * HOUR));
+    await recordActivity(stateDir, "w", { event: "start", transcriptPath: transcript }, T0 - 5 * HOUR);
+    await recordActivity(stateDir, "w", { event: "stop" }, T0 - 3 * HOUR);
+    expect((await svc.list())[0]?.activity).toMatchObject({ state: "idle", background: 1 });
   });
 
   it("picks a menu option only while the screen shows a menu that lists it", async () => {

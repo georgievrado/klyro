@@ -92,6 +92,8 @@ export interface UsageLine {
   readonly length: number;
   /** Only on a model reply with a usage record; each field a safe non-negative integer, else 0. */
   readonly usage?: { readonly input: number; readonly cacheCreation: number; readonly cacheRead: number; readonly output: number };
+  /** The model that wrote the reply, only with `usage`; at most 60 characters of `A-Z a-z 0-9 . _ : / @ - ?`, so a report prints it as is. */
+  readonly model?: string;
 }
 
 /** Where a runtime keeps its transcripts, and how Klyro reads them. */
@@ -110,6 +112,12 @@ export interface TranscriptSource {
   helperType(file: string): Promise<string | undefined>;
   /** When the session last did work, in its own transcript or its helpers'. */
   lastWorkAt(transcriptPath: string): Promise<number | undefined>;
+  /**
+   * How many background shells the session started at or after `since` that
+   * have not ended yet: the runtime resumes the turn when each ends. A runtime
+   * without background shells leaves it out.
+   */
+  backgroundShells?(transcriptPath: string, since: number): Promise<number>;
   /** Whether any transcript in the folders of `paths` changed after `since`. */
   writtenAfter(paths: readonly string[], since: number): Promise<boolean>;
   /** The id of the conversation in `path` that a session working in `cwd` may resume, or why not. */
@@ -185,11 +193,18 @@ export type HookEvent =
 /**
  * A tool the session is about to run, one shape per tool so each carries its
  * own input: a shell command (and whether it asks to leave the sandbox), a
- * file path (missing when the call names none), or a question.
+ * file path (missing when the call names none) and a search's pattern, or a question.
  */
 export type ToolCall = { kind: "tool-call"; cwd?: string; transcriptPath?: string } & (
   | { tool: "shell"; command: string; outsideSandbox: boolean }
-  | { tool: "read" | "write"; path?: string }
+  | {
+      tool: "read" | "write";
+      path?: string;
+      /** A file search's name pattern. */
+      pattern?: string;
+      /** Why the adapter could not read the call; only `guard-helper` sets it, and refuses such a call. */
+      unreadable?: string;
+    }
   | { tool: "ask-user"; question: string }
 );
 
@@ -304,6 +319,26 @@ export interface AskInput {
 
 export type AskResult = { readonly ok: true; readonly reply: string } | { readonly ok: false; readonly error: string };
 
+/** One helper agent run as its own process (`klyro helper`, src/helper.ts): one prompt to one reply, with the helper's own tools. */
+export interface HelperInput {
+  /** The helper's prompt: its file without the frontmatter, then the owner's additions. */
+  readonly system: string;
+  /** Passed on standard input, never on the command line. */
+  readonly prompt: string;
+  readonly model: string | null;
+  /** The only tools the helper gets. */
+  readonly tools: readonly string[];
+  /** The calling session's settings file: its deny rules. */
+  readonly settingsFile: string;
+  /** The helper plugin, which holds the `guard-helper` hook and nothing else. */
+  readonly pluginDir: string;
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly timeoutMs: number;
+  /** Kills the run when it aborts. */
+  readonly signal: AbortSignal;
+}
+
 /** The command-line members every runtime has (klyro-sh/klyro#256). */
 export interface RuntimeCommandLines {
   /** The command and its options, without the prompt: what the launch record stores as `argv`. */
@@ -316,6 +351,8 @@ export interface RuntimeCommandLines {
   resumeArgs?(argv: readonly string[], conversationId: string): string[];
   /** Runs one prompt to a reply. Its error names the command, the exit code and stderr's last line, never an env value. */
   ask(run: Runner, input: AskInput): Promise<AskResult>;
+  /** Only on a runtime that can run a helper agent as its own process. Its error names what `ask`'s does, never an env value. */
+  runHelper?(run: Runner, input: HelperInput): Promise<AskResult>;
   /** The runtime's own settings its argv carries, as `parseLaunchArgs` returns them in `options`. */
   launchOptions(): Readonly<Record<string, string | null>>;
 }

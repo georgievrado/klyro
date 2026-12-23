@@ -5,9 +5,15 @@ import { Tailscale } from "../remote/tailscale.js";
 import { startRemoteServer } from "../web/remote.js";
 import { systemClock } from "../clock.js";
 import { loadConfig } from "../config.js";
-import { type ContextDeps, createInbox, identityStore, createWebViews, enrollmentStore, eventBus, feedWatch, rolesSource, serveRecordStore, sessionTerminals, settingsService, trackRegistry, updatesService } from "../context.js";
+import { type ContextDeps, createInbox, identityCodes, identityStore, createWebViews, enrollmentStore, eventBus, feedWatch, rolesSource, serveRecordStore, sessionTerminals, settingsService, signInConfig, trackRegistry, updatesService } from "../context.js";
 import { LiveFeed } from "../web/feed.js";
-import type { DecisionView } from "../decisions/inbox.js";
+import { decidesWithoutAsking, type DecisionView, RecordFailedError } from "../decisions/inbox.js";
+import { DecisionNotFoundError, type DecisionStore } from "../decisions/store.js";
+import { notAskedLine, RECORD_FAILED_LINE } from "../gates.js";
+import { parseTicketRef, sameTicket } from "../refs.js";
+import { SAFE_NAME } from "../sessions/activity.js";
+import { launchRecordSchema } from "../sessions/launch-record.js";
+import { launchRecordFile } from "../sessions/service.js";
 import { isClerkFindingQuestion, isTrustDecision, optionLabel } from "../decisions/model.js";
 import { startInboxServer, TRUST_ONLY_CLERK, withdraw } from "../web/server.js";
 import { awayControl, portalActions } from "../web/actions.js";
@@ -15,10 +21,44 @@ import { clerkAfterMergeAnswer } from "../web/merge-answer.js";
 import { clerkOnce } from "../pipeline/actions.js";
 import type { BriefIo } from "./briefs.js";
 import { createAdminService } from "./admin.js";
+import { DECISION_ANSWER_OWNER_ONLY, refuseInSession } from "../owner-only.js";
 
 export interface DecisionIo extends BriefIo {
   /** Keeps `klyro inbox serve` running until the process is stopped; tests resolve it at once. */
   readonly untilStopped?: () => Promise<void>;
+  /** Writes to standard error. */
+  readonly err: (text: string) => void;
+}
+
+/**
+ * Whether this process may decide `input` itself, once a gate covers it:
+ * it is the manager Klyro started for the decision's own registered track, on
+ * the config and state folders Klyro started it with, and nothing was ever
+ * posted under the decision's id. Any doubt means no, and the owner is asked;
+ * it never throws. It is for cooperative sessions (SPEC "Gates").
+ */
+export async function decidePathAllowed(deps: Pick<ContextDeps, "env" | "paths">, store: Pick<DecisionStore, "get">, input: unknown): Promise<boolean> {
+  try {
+    const { KLYRO_ROLE: role, KLYRO_SESSION: session, KLYRO_REF: ref } = deps.env;
+    const { id, track, session: poster } = input as Record<string, unknown>;
+    if (role !== "manager" || session === undefined || !SAFE_NAME.test(session) || poster !== session) return false;
+    if (typeof id !== "string" || typeof track !== "string" || ref === undefined) return false;
+
+    const { configDir, stateDir } = deps.paths;
+    const launched = launchRecordSchema.parse(JSON.parse(await readFile(launchRecordFile(stateDir, session), "utf8"))).env;
+    const own = { KLYRO_SESSION: session, KLYRO_ROLE: role, KLYRO_CONFIG_DIR: configDir, KLYRO_STATE_DIR: stateDir };
+    if (Object.entries(own).some(([name, value]) => launched[name] !== value)) return false;
+
+    const posted = parseTicketRef(track);
+    if (!sameTicket(posted, parseTicketRef(ref))) return false;
+    if (!(await trackRegistry(deps.paths).list()).some((entry) => sameTicket(entry.ref, posted))) return false;
+    return await store.get(id).then(
+      () => false,
+      (error: unknown) => error instanceof DecisionNotFoundError,
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** `klyro decision …`, `klyro inbox …` and `klyro passkey …`. */
@@ -30,7 +70,7 @@ export function registerDecisionCommands(program: Command, deps: ContextDeps, io
 
   decision
     .command("post")
-    .description("Post a decision from a JSON file (see the klyro:decision-brief skill); prints its id")
+    .description("Post a decision from a JSON file (see the klyro:decision-brief skill); prints its id, or `Not asked:` when a gate the owner set lets the track's manager decide it")
     .requiredOption("--file <path>", "the decision as JSON; - reads standard input")
     .action(async (options: { file: string }) => {
       const text = options.file === "-" ? await io.stdin() : await readFile(options.file, "utf8");
@@ -41,6 +81,16 @@ export function registerDecisionCommands(program: Command, deps: ContextDeps, io
         throw new Error(`the decision is not JSON: ${(error as Error).message}`);
       }
       const { inbox: box, config } = await createInbox(deps);
+      const askFirst = decidesWithoutAsking(input, config.gates);
+      if (askFirst !== undefined && (await decidePathAllowed(deps, box.store, input))) {
+        try {
+          const { recommended } = await box.recordDecided(input, askFirst, deps.env.KLYRO_SESSION ?? "");
+          return print(notAskedLine(askFirst, recommended));
+        } catch (error) {
+          if (!(error instanceof RecordFailedError)) throw error;
+          io.err(`${RECORD_FAILED_LINE}\n`);
+        }
+      }
       const { decision: posted, created } = await box.post(input);
       print(posted.posted.id);
       print(created ? `Posted. The owner answers at http://localhost:${config.inbox.port}/inbox` : "Already posted with this content; nothing changed.");
@@ -97,8 +147,11 @@ export function registerDecisionCommands(program: Command, deps: ContextDeps, io
     .description("Answer from the terminal (owner only); an answer that needs a passkey is refused here")
     .option("--note <text>", "a note for the asker")
     .action(async (id: string, option: string, options: { note?: string }) => {
-      const { view, told } = await (await inbox()).answer(id, { chosen: option, ...(options.note !== undefined ? { note: options.note } : {}), by: "cli" });
-      print(`Answered ${id}: ${option} (${optionLabel(view.decision, option)}).${told ? "" : " The track's manager could not be told."}`);
+      refuseInSession(deps.env, DECISION_ANSWER_OWNER_ONLY);
+      const { view, told, gateSkipped } = await (await inbox()).answer(id, { chosen: option, ...(options.note !== undefined ? { note: options.note } : {}), by: "cli" });
+      const untold = told ? "" : " The track's manager could not be told.";
+      const unrecorded = !told && gateSkipped ? " The gate-skipped record of this unsigned answer was not written; the decision file still shows it unsigned." : "";
+      print(`Answered ${id}: ${option} (${optionLabel(view.decision, option)}).${untold}${unrecorded}`);
     });
 
   decision
@@ -152,12 +205,15 @@ export function registerDecisionCommands(program: Command, deps: ContextDeps, io
       const settings = settingsService(deps);
       // One feed for both pages: it reads the files only while a client listens.
       const feed = new LiveFeed({ store: box.store, registry: trackRegistry(deps.paths), events: eventBus(deps), clock, watch: feedWatch(deps), log: print });
-      const terminal = sessionTerminals(deps, print);
+      const signIn = signInConfig(deps);
+      const terminal = sessionTerminals(deps, { signInOn: () => signIn.signInOn(), log: print });
       const away = awayControl(deps);
       const admin = createAdminService(deps, views, passkeys);
       const onAnswered = clerkAfterMergeAnswer(() => clerkOnce(deps, { dryRun: false }), print);
       const identity = identityStore(deps);
-      const running = await startInboxServer({ inbox: box, passkeys, clock, port, views, settings, updates, roles: rolesSource(deps, passkeys), feed, actions: portalActions(deps), away, terminal, admin, identity, log: print, onAnswered });
+      // Read before the server answers: a config.json deleted after this start cannot turn sign-in off.
+      await signIn.signInOn();
+      const running = await startInboxServer({ inbox: box, passkeys, clock, port, views, settings, updates, roles: rolesSource(deps, passkeys), feed, actions: portalActions(deps), away, terminal, admin, identity, identityCodes: identityCodes(deps), signInConfig: signIn, log: print, onAnswered });
       print(`Serving Klyro's web app at ${running.url}`);
       // The remote settings and the serve record are read again on every tick, so
       // `klyro remote setup` and `klyro remote off` take effect within REBIND_EVERY_MS, with no restart.
@@ -187,7 +243,7 @@ export function registerDecisionCommands(program: Command, deps: ContextDeps, io
             whois: (ip) => tailscale.whois(ip),
             log: print,
             // remote.full: the inbox server's handlers of the local-only routes, and the terminal's WebSocket.
-            ...(full ? { full: running.fullRemote } : {}),
+            ...(full ? { full: running.fullRemote, listedConfig: running.listedConfig } : {}),
           }),
       });
       let ticking = Promise.resolve();

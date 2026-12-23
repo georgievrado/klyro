@@ -12,6 +12,7 @@ import { LockTimeoutError, withLock } from "../lock.js";
 import type { ReadCache } from "../tracker/tracker.js";
 import type { ClerkState } from "../pipeline/state.js";
 import { readActivity } from "../sessions/activity.js";
+import { handoffRoot, SESSION_NAME } from "../sessions/handoff.js";
 import type { SessionRecord, SessionRegistry } from "../sessions/registry.js";
 import { cloneProblem, driverOff, guardRepo, NOT_A_WORKTREE, SAFE_GIT_CONFIG, SAFE_GIT_NETWORK, safeGitEnv, type TrustedWorktree, trustWorktree } from "../sessions/safe-git.js";
 import { awaitsRestore } from "../sessions/restore.js";
@@ -193,6 +194,32 @@ interface GitTarget {
 
 type Tickets = Pick<ClerkState, "tickets" | "pullHeads">;
 
+interface ReflogEntry {
+  readonly sha: string;
+  readonly subject: string;
+}
+
+/** A rebase's reflog subject, as `rebase (pick): …` or `pull --rebase origin main (finish): …`, with its step: the first `(…): `, since a remote given as a URL holds a colon and a commit's own subject comes after. */
+const REBASE_STEP = /^(?:rebase|pull)\b.*?\(([a-z]+)\): (.*)$/;
+
+/**
+ * HEAD's reflog, newest first, without the steps of each rebase that finished
+ * on `branch`. A commit made by hand while a rebase was stopped stays, and so
+ * does every step of a rebase that was aborted or never finished.
+ */
+export function withoutFinishedRebases(entries: readonly ReflogEntry[], branch: string | undefined): ReflogEntry[] {
+  let finished = false;
+  return entries.filter(({ subject }) => {
+    const [, step, detail] = REBASE_STEP.exec(subject) ?? [];
+    if (step === undefined) return true;
+    if (step === "finish") finished = branch !== undefined && detail === `returning to refs/heads/${branch}`;
+    else if (step === "abort") finished = false;
+    const drop = finished;
+    if (step === "start") finished = false;
+    return !drop;
+  });
+}
+
 /**
  * The janitor: removes what Klyro's workers leave behind once nothing needs
  * it, and only what Klyro made. Pure code, no model call.
@@ -200,7 +227,7 @@ type Tickets = Pick<ClerkState, "tickets" | "pullHeads">;
  * - Worktrees under `<state>/worktrees` with no live session whose ticket is
  *   not being worked on, when they hold no uncommitted change, no ignored file
  *   outside `janitor.disposableIgnored`, no commit made on a detached HEAD
- *   that nothing else holds, and every commit is on GitHub (a remote branch,
+ *   that nothing else holds (a finished rebase's steps aside), and every commit is on GitHub (a remote branch,
  *   a PR head the clerk saw, or one fetched into refs/klyro/pull/). Others are
  *   kept and reported.
  * - `klyro/<n>` branches in Klyro's own clones whose ticket is done or
@@ -481,14 +508,23 @@ export class Janitor {
     return Number.isFinite(count) ? count : Math.max(1, shas.length);
   }
 
-  /** Commits in HEAD's reflog but not its branch's (made while detached) that nothing else holds. */
+  /**
+   * Commits in HEAD's reflog but not its branch's (made while detached) that
+   * nothing else holds. A finished rebase's steps do not count: the branch
+   * went on from its result, and its own reflog keeps what was rebased.
+   */
   private async detachedCommits(at: GitTarget, branch: string | undefined, heads: readonly string[]): Promise<number> {
-    const log = async (ref: string) => {
-      const read = await this.git(at, ["log", "-g", "--format=%H", ref]);
-      return read.code === 0 ? read.stdout.split("\n").map((l) => l.trim()).filter(isSha) : [];
+    const log = async (ref: string): Promise<ReflogEntry[]> => {
+      const read = await this.git(at, ["log", "-g", "--format=%H%x09%gs", ref]);
+      if (read.code !== 0) return [];
+      return read.stdout.split("\n").flatMap((line) => {
+        const [sha = "", subject = ""] = line.trim().split("\t", 2);
+        return isSha(sha) ? [{ sha, subject }] : [];
+      });
     };
-    const onBranch = new Set(branch !== undefined ? await log(`refs/heads/${branch}`) : []);
-    const only = [...new Set(await log("HEAD"))].filter((sha) => !onBranch.has(sha)).slice(0, 500);
+    const onBranch = new Set(branch !== undefined ? (await log(`refs/heads/${branch}`)).map((e) => e.sha) : []);
+    const made = withoutFinishedRebases(await log("HEAD"), branch);
+    const only = [...new Set(made.map((e) => e.sha))].filter((sha) => !onBranch.has(sha)).slice(0, 500);
     if (only.length === 0) return 0;
     return this.notOnGitHub(at, only, heads, true);
   }
@@ -606,14 +642,17 @@ export class Janitor {
     }
   }
 
-  /** `sessions/<name>/` folders and `sent/` files of sessions no longer in sessions.json. */
+  /** `sessions/<name>/` and `handoff/<name>/` folders and `sent/` files of sessions no longer in sessions.json. */
   private async sweepSessionFiles(report: JanitorReport, dry: boolean): Promise<void> {
     const work = async () => {
       const names = new Set((await this.deps.registry.list()).map((r) => r.name));
       const sent = new Set([...names].map((n) => sentFile(this.deps.stateDir, n)));
       const stale: string[] = [];
       for (const dir of await readdir(join(this.deps.stateDir, "sessions")).catch((): string[] => [])) {
-        if (/^[A-Za-z0-9_-]{1,200}$/.test(dir) && !names.has(dir)) stale.push(join(this.deps.stateDir, "sessions", dir));
+        if (SESSION_NAME.test(dir) && !names.has(dir)) stale.push(join(this.deps.stateDir, "sessions", dir));
+      }
+      for (const dir of await readdir(handoffRoot(this.deps.stateDir)).catch((): string[] => [])) {
+        if (SESSION_NAME.test(dir) && !names.has(dir)) stale.push(join(handoffRoot(this.deps.stateDir), dir));
       }
       for (const file of await readdir(join(this.deps.stateDir, "sent")).catch((): string[] => [])) {
         const path = join(this.deps.stateDir, "sent", file);
