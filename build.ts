@@ -834,7 +834,7 @@ class KlyroBuild extends Build {
         .withholdEnv(this.botAppId, this.botAppKey)
         // A run in CI sets ZUKE_REVIEW_PR and reviews that PR instead.
         .diff((d) => d.base(EnvTasks.get("ZUKE_REVIEW_BASE") ?? `origin/${reviewBaseBranch()}`))
-        .maxDiffTokens(60_000)
+        .maxDiffTokens(90_000)
         // Read from the diff base, so a PR cannot rewrite the rules it is judged by.
         .conventionsFile("AGENTS.md")
         .fileContext()
