@@ -79,7 +79,7 @@ The interfaces are in place, and the list of implementations is still short. Git
 | Tracker | Holds the tracks and their tickets. | GitHub Issues (default), [Linear](#linear-tracker-adapter) (optional) | [docs/providers.md](docs/providers.md) |
 | Code host | Holds the branches, changes, checks and reviews. | GitHub | [docs/providers.md](docs/providers.md) |
 
-The tracker is chosen with `providers.tracker`, and the code host per repo with `providers.codeHost` and `providers.repoCodeHosts`. A role can run on its own runtime: set `sessions.<role>.runtime`. Today every role needs Claude Code. Gemini CLI, and sessions on Codex or on local models, are planned in [klyro-sh/klyro#272](https://github.com/klyro-sh/klyro/issues/272) and not supported yet.
+GitHub tracks always work, and `providers.tracker` set to `linear` turns on Linear tracks beside them. The code host is chosen per repo with `providers.codeHost` and `providers.repoCodeHosts`. A role can run on its own runtime: set `sessions.<role>.runtime`. Today every role needs Claude Code. Gemini CLI, and sessions on Codex or on local models, are planned in [klyro-sh/klyro#272](https://github.com/klyro-sh/klyro/issues/272) and not supported yet.
 
 [SPEC.md "Providers"](SPEC.md#providers) describes what each provider does and where it is chosen.
 
@@ -288,7 +288,7 @@ klyro role set worker model opus
 
 The Settings page changes the same files through the same service, under a lock, and logs every change to `settings.log`.
 
-`providers.tracker` and `providers.codeHost` choose the tracker and the default code host. Both default to `github`. `providers.repoCodeHosts` gives a repo its own code host, keyed by lowercase owner/repo. `klyro doctor` lists the providers in use.
+`providers.tracker` set to `linear` turns on Linear tracks beside GitHub ones, and `providers.codeHost` chooses the default code host. Both default to `github`. `providers.repoCodeHosts` gives a repo its own code host, keyed by lowercase owner/repo. `klyro doctor` lists the providers in use.
 
 ### A local model for one-shot prompts
 

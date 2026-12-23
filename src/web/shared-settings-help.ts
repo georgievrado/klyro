@@ -836,12 +836,12 @@ const CONFIG_HELP: SettingsHelp = {
   // ---- Providers ----
   "providers.tracker": {
     title: "Tracker",
-    what: "The tracker used for issues. Pull requests stay on GitHub.",
+    what: "Whether Klyro also runs Linear tracks, whose refs start with linear:. GitHub tracks keep working either way, and pull requests stay on GitHub.",
     when: "Select Linear after configuring the team mapping and owner-only key.",
-    default: "github: GitHub Issues.",
-    options: [{ value: "github", text: "GitHub Issues." }, { value: "linear", text: "Linear issues." }],
+    default: "github: GitHub Issues only.",
+    options: [{ value: "github", text: "GitHub Issues only." }, { value: "linear", text: "GitHub Issues, and the issues of the mapped Linear team." }],
     risk: "high",
-    confirm: { text: "Klyro will read every track and ticket through this tracker. Change it?" },
+    confirm: { text: "This turns Linear tracks on or off. GitHub tracks keep working either way. Change it?" },
     takesEffect: "now",
     source: "src/doctor.ts",
     related: ["providers.codeHost", "providers.repoCodeHosts"],

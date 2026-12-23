@@ -384,7 +384,7 @@ export const configSchema = z.strictObject({
     .prefault({}),
   providers: z
     .strictObject({
-      /** The tracker every track lives in. */
+      /** `linear` turns on Linear tracks beside GitHub ones. A track's own ref says which tracker it is in. */
       tracker: providerId(TRACKER_IDS).default("github"),
       linear: mappingSchema.nullable().default(null),
       /** The code host of every repo not in `repoCodeHosts`. */
