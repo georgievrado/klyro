@@ -75,7 +75,7 @@ import type {
   memoryRulingChallengeBody,
   signedBody,
 } from "./schemas-admin.js";
-import { adminCommand, type ClientRow, configChangeSigned, configStaysOnMac, type ConfigView, type DeviceAction, deviceActionText, type DevicesView, type ImproveView, NEEDS_CODE, SIGN_IN_RECOVERY, switchChangeSigned } from "./shared-admin.js";
+import { adminCommand, type ClientRow, configChangeSigned, configStaysOnMac, type ConfigView, type DeviceAction, deviceActionText, type DevicesView, type ImproveView, NEEDS_CODE, SETTINGS_HISTORY_SHOWN, SIGN_IN_RECOVERY, switchChangeSigned } from "./shared-admin.js";
 import { SETTINGS_HELP } from "./shared-settings-help.js";
 import { checkRegistration, notRegistered, saveRegistration, signingKeyRows } from "./signing-keys.js";
 import { addBrowser, claimOf, needPageHost, openRoute, type SignInConfig, type SignInPage, signedIn, signInHandlers, signInNeeded, startBrowserSession } from "./signin.js";
@@ -1017,6 +1017,15 @@ function adminHandlers(deps: Handling, mode: HandlerMode): Handlers {
     getActivity: async ({ query }) => {
       if (deps.activity === undefined) throw new HttpError(404, "not found");
       return activityView({ log: deps.activity, identity: deps.identity, report: deps.log ?? toStandardError }, activityFilter(query), mode.by === "remote");
+    },
+    getSettingsHistory: async () => {
+      try {
+        return await deps.settings.history(SETTINGS_HISTORY_SHOWN);
+      } catch (error) {
+        // The reason names a local path, so it goes to Klyro's log only.
+        (deps.log ?? toStandardError)(`The settings log could not be read: ${(error as Error).message}`);
+        throw new HttpError(500, "the settings log could not be read; Klyro's log has the reason");
+      }
     },
     getMemoryDigest: async () => admin.memoryDigest(),
     getMemory: async ({ query }) => {
