@@ -90,7 +90,10 @@ const ADDED_CREDENTIALS: ReadonlyArray<readonly [after: string, added: string]> 
 const ADDED_DENY: ReadonlyArray<readonly [after: string, added: string]> = [
   ["Bash(klyro track set *)", "Bash(klyro track name *)"],
   ["Bash(klyro ticket *)", "Bash(klyro triage*)"],
-  ["Bash(env * klyro identity*)", "Bash(klyro linear*)"],
+  ["Bash(env * klyro identity*)", "Bash(klyro secret*)"],
+  ["Bash(klyro secret*)", "Bash(*dist/bin.js secret*)"],
+  ["Bash(*dist/bin.js secret*)", "Bash(env * klyro secret*)"],
+  ["Bash(env * klyro secret*)", "Bash(klyro linear*)"],
   ["Bash(klyro linear*)", "Bash(*dist/bin.js linear*)"],
   ["Bash(*dist/bin.js linear*)", "Bash(env * klyro linear*)"],
 ];

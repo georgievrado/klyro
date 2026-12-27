@@ -6,7 +6,7 @@ This document records what v1 is and why. It is the source of truth for scope. A
 
 ## Goals
 
-- One person and their repos. Klyro works through three providers (see "Providers"): a tracker, where tracks and tickets live, a code host, where branches, changes, checks and reviews live, and an AI runtime, which runs every session, helper agent and one-shot model call. GitHub Issues is the default tracker, Linear a supported, optional one, GitHub the only code host implementation and Claude Code the default AI runtime implementation.
+- One person and their repos. Klyro works through four providers (see "Providers"): a tracker, where tracks and tickets live, a code host, where branches, changes, checks and reviews live, an AI runtime, which runs every session, helper agent and one-shot model call, and a secret store, which keeps the owner's API keys. GitHub Issues is the default tracker, Linear a supported, optional one, GitHub the only code host implementation and Claude Code the default AI runtime implementation.
 - Written in TypeScript only. No Python, anywhere.
 - Runs on macOS or on a Linux box, through one platform adapter (see "Platform layer").
 - Cheap to leave running: shell-level waiting and checking, not model calls.
@@ -43,17 +43,18 @@ This document records what v1 is and why. It is the source of truth for scope. A
 
 ## Providers
 
-Klyro reaches the outside world through three providers. The rest of this document describes what Klyro does in their terms; "GitHub model" describes the default tracker and code host, and "AI runtime" describes Claude Code, the default AI runtime implementation.
+Klyro reaches the outside world through four providers. The rest of this document describes what Klyro does in their terms; "GitHub model" describes the default tracker and code host, and "AI runtime" describes Claude Code, the default AI runtime implementation.
 
 - **Tracker:** where tracks and tickets live. GitHub Issues is the default. Linear uses explicit workspace and repository keys, live reads, team workflow states, and a document revision receipt for brief review. GitHub supplies the head, checks, review and merge state. "Linear pull requests" below says which PR closes a Linear ticket.
 - **Code host:** where branches, changes, checks, reviews and branch protection live. GitHub is the only implementation.
 - **AI runtime** ("runtime" for short): what runs every manager, worker and triage session, every helper agent and every one-shot model call. Claude Code is the default implementation; Codex CLI can answer the decision inbox's blind pick and run read-only helper agents, and Local Pi answers one-shot prompts on a local model. "Agent" stays the word for the manager and worker roles, and "helper agent" for `plugin/agents/*.md`.
+- **Secret store:** where the values of the owner's API keys are kept. SOPS with age is the only implementation, so no config key chooses one. "[The secret store](#the-secret-store)" says how it works.
 
 **Where each is chosen.** The tracker is chosen per track: a track lives in exactly one tracker, and all its tickets live there too. The code host is chosen per repo: each repo Klyro works in has exactly one code host. Config names them. `providers.tracker` set to `linear` turns on Linear tracks, whose refs start with `linear:`; GitHub tracks work either way (default `github`). `providers.codeHost` is the code host of every repo (default `github`). `providers.repoCodeHosts` maps a repo, as lowercase owner/repo, to its own code host, so one track may hold repos on different code hosts. An id Klyro has no provider for is refused when the config loads. `klyro doctor` and System > Health show a `providers` check that names each provider in use. Each provider's own check says whether it is reachable and signed in. Unless the API points are low, the `github` check also reads up to 10 track repos with `GET /repos/{owner}/{repo}` and warns, naming the repo, when a classic token (one GitHub answers with an `X-OAuth-Scopes` header) lacks the `repo` scope (`public_repo` is enough for a public repo), when the token cannot push to the repo, or when the read is refused or rate limited; it never prints the token, the header or GitHub's error text. The AI runtime is chosen per role, with an install-wide default for every role that names none (see "AI runtime", Binding).
 
 When GitHub API points permit, doctor checks the configured Linear repository before enrollment, even if the track registry is unreadable.
 
-**Where implementations live.** Every provider implementation, tracker, code host and AI runtime alike, lives in this repo and ships in the one `klyro` package (see "Engineering rules"). Loading a provider from a separate npm package is not supported in v1.
+**Where implementations live.** Every provider implementation, tracker, code host, AI runtime and secret store alike, lives in this repo and ships in the one `klyro` package (see "Engineering rules"). Loading a provider from a separate npm package is not supported in v1.
 
 **Mixed providers.** Any pairing of a tracker and a code host is allowed, such as GitHub Issues with GitHub, or a future Jira tracker with a GitHub code host. Every ticket resolves to exactly one repo: the repo its change is opened in. With GitHub Issues that is the issue's own repo. A tracker whose tickets do not live in a repo must give each ticket a repo; how it does so is that tracker's own design. Linking a change back to its ticket is the code host's job (today `Closes owner/repo#n` in the pull request body). Where the code host cannot close the ticket when the change merges, Klyro sets the ticket's state to done after the merge.
 
@@ -71,7 +72,7 @@ A Linear ticket's worktree is at `<owner>/<repo>/<workspace>/<ID>` and its branc
 
 **Display-only reads.** One read the web app makes to show details is GitHub's own and not part of the code host or tracker interface: a shipped item's details (`src/github/shipped-details.ts`). Nothing in the pipeline decides by it, and the page works without what it adds. A second code host or tracker leaves those fields out until it has a read of its own.
 
-**No speculation.** This document specifies no field, API, auth scheme or setting of any provider other than GitHub Issues, Linear, GitHub, Claude Code, Codex CLI and local Pi until an implementation of it exists. Jira, GitLab and Azure DevOps are named here only as examples of what the interfaces make possible, and so are other AI runtimes such as Gemini. The planned secret store of "[Secrets](#secrets)", SOPS with age, is the exception, by the owner's decision in klyro-sh/klyro#339.
+**No speculation.** This document specifies no field, API, auth scheme or setting of any provider other than GitHub Issues, Linear, GitHub, Claude Code, Codex CLI, local Pi and SOPS with age until an implementation of it exists. Jira, GitLab and Azure DevOps are named here only as examples of what the interfaces make possible, and so are other AI runtimes such as Gemini.
 
 ### Tracker
 
@@ -730,7 +731,7 @@ The commands that are only the owner's are refused in every Klyro session, whate
 
 ## Secrets
 
-**Planned, not built.** Nothing in this section works yet; klyro-sh/klyro#339 builds it. Each ticket that builds a part removes this mark for that part. The commands, config keys and file names here do not exist yet, and the ticket that builds one may change its name with its own edit here.
+**Planned, not built,** but for [the secret store](#the-secret-store), which nothing reads for a session yet, and the parts of [the egress proxy](#the-egress-proxy) that its own section calls built, which are off by default. No worker can use a secret yet; klyro-sh/klyro#339 builds the rest. Each ticket that builds a part removes this mark for that part. The commands, config keys and file names of the other parts do not exist yet, and the ticket that builds one may change its name with its own edit here.
 
 A worker sometimes needs an API key to do its job. Secrets lets the owner give a worker a key that it can use and never see: the worker holds a placeholder, and Klyro puts the value in outside the sandbox, on the way to the hosts the owner signed for.
 
@@ -780,6 +781,7 @@ These rules hold across the whole section.
 | Ticket | Implements |
 | --- | --- |
 | klyro-sh/klyro#323 | [The secret store](#the-secret-store) with SOPS and age, `klyro secret set`, and the shortest value it takes in [Redaction and leak detection](#redaction-and-leak-detection) |
+| klyro-sh/klyro#832 | `klyro secret rotate-key`: a new age key for [The secret store](#the-secret-store) |
 | klyro-sh/klyro#324 | [Environments](#environments): their entries, bindings and signatures |
 | klyro-sh/klyro#325 | [The egress proxy](#the-egress-proxy): its filter |
 | klyro-sh/klyro#839 | [The egress proxy](#the-egress-proxy): the process that runs one instance per session from its session file, and its log |
@@ -801,8 +803,16 @@ These rules hold across the whole section.
 
 A secret store keeps the values, each under a name. It is an interface with a registry keyed by store id, in the pattern of the tracker, the code host and the AI runtime (see "[Providers](#providers)").
 
-- **SOPS with age is the first store:** one encrypted file in Klyro's config folder. The age private key is in the OS keychain and never in a plain file, not even as a fallback. What a Linux machine without a Secret Service does instead is left to klyro-sh/klyro#323.
-- **Kept from sessions.** The store file and any age key file join the paths every session's deny rules cover.
+It is built (`src/secret-store/`). Nothing reads a value from it yet: the proxy and the broker will.
+
+- **The commands.** `klyro secret set <name>` stores a value or replaces one, `klyro secret list` prints the names, and `klyro secret rm <name>` removes one. `set` asks at a prompt that shows nothing, or reads standard input when it is not a terminal. Only the owner runs them: the command itself, the guard and the workers' deny rules each refuse a Klyro session.
+- **Names and values.** A name matches `^[a-z][a-z0-9-]{0,62}$`, since it becomes part of a placeholder. A value is one line of printable ASCII, 12 to 8192 characters, with no space at either end; one line end after it is dropped. A refusal names the rule, never the value or its length. It does not repeat a bad name, an unknown option or an extra argument either, since the owner may have typed the value there.
+- **SOPS with age is the first store:** one encrypted file, `secrets.sops.json` in Klyro's config folder, with mode 0600. SOPS encrypts values, not names, so whoever reads the file or a backup of it reads the names. `list` needs no key and does not check the file's integrity; every read of a value does.
+- **Writing.** Klyro decrypts into memory, changes the values there and pipes them to `sops encrypt`. Before the result replaces the file, Klyro checks that every value is encrypted, that the names are the expected ones, that its own age key is the only key, and that the result decrypts to what was written. If a check fails, the old file stays. A store file that does not pass the same checks is refused, and nothing is changed.
+- **The age key** is an X25519 key `age-keygen` makes at the first `klyro secret set`, also with a release of age that makes post-quantum keys by default. It is in the login keychain on macOS and in the Secret Service on Linux, under the service `klyro-secret-store` with its public recipient as the account, and never in a plain file, not even as a fallback. SOPS reads it itself, through `SOPS_AGE_KEY_CMD`. A Linux machine without a Secret Service or `secret-tool` is refused, and so is any other platform.
+- **A missing key and a locked keychain are told apart.** When the keychain gives no clear answer, Klyro says to unlock it and changes nothing. When the key of an existing file is not there, Klyro says how to start over, and never makes a second key by itself.
+- **The programs.** SOPS 3.10.0 or newer, `age-keygen` and, on Linux, `secret-tool` run only from folders no session can write. A value or the key reaches them on standard input, never in an argument or the environment, and their own error text is never printed. SOPS gets an environment Klyro builds from nothing, a new, empty folder in the config folder as its home and working folder, and `--config /dev/null`, so that no key file, `SOPS_*` variable or `.sops.yaml` of the machine changes who can decrypt, or what is encrypted.
+- **Kept from sessions.** The deny rules close the whole config folder to every session, so they cover the store file. No key file exists.
 - **Other stores,** such as OpenBao or Infisical, are named here only as examples of what the interface makes possible.
 
 ### Environments
@@ -924,7 +934,7 @@ This is the second line of defence, for a value that got past the rules above.
 
 - Known values, and their base64, URL-encoded and hex forms, are removed from every text Klyro writes.
 - The quality gate's scan fails on a diff that holds one.
-- A value shorter than a minimum is refused when it is stored, since redacting it would garble ordinary text. klyro-sh/klyro#323 and klyro-sh/klyro#330 settle the number.
+- A value shorter than 12 characters is refused when it is stored, since redacting it would garble ordinary text. This rule is built.
 
 ### Asking for a secret
 
@@ -1653,7 +1663,7 @@ These rules come from [docs/security/crypto-policy.md](docs/security/crypto-poli
 
 ## Platform layer
 
-Everything that differs between macOS and Linux sits behind `src/platform/`. The rest of the code never calls an OS-specific tool directly.
+Everything that differs between macOS and Linux sits behind `src/platform/`. The rest of the code never calls an OS-specific tool directly. [The secret store](#the-secret-store) is an exception: `src/secret-store/` calls the OS keychain's programs itself, and knows what they need on each system, since only the store may use its key.
 
 | Concern | macOS | Linux |
 | --- | --- | --- |
@@ -1753,6 +1763,7 @@ It does not check yet that the clone is a signed release, or that `dist/` matche
 - Events: `events/<owner>__<repo>__<n>.jsonl`, one JSON object per line with an id that counts up. A manager runs `klyro events wait <track>`, which blocks without model calls until an event past its acknowledged cursor arrives, and `klyro events ack <track> <id>` once it has handled them. The log keeps at least the newest 1000 events; `wait` says how many a slow reader missed.
 - Settings changes: `settings.log`, one JSON line per change with its time, where it came from (page, CLI or the Tailscale page) and the command, and for a prompt change the size of the change. Any other change of a setting, a role, a track's switch or its name also has `change`: the `setting` (a config key, `track.<switch>` or `track.name`), the `track` where it is one's, and its value `before` and `after`, as Klyro uses them with defaults filled in, read under the lock of the write. A side with no value, such as `before` for a runtime that was added, is left out. A line from before the field existed has none, and none is made up. A line is written after that lock is free, so the lines of two changes at the same moment can be in either order; each one's `before` and `after` are still right. `GET /admin/settings-history`, which only the localhost page and the Tailscale page with `remote.full` on serve, gives `change`; `GET /settings` still leaves it out, since a phone may read it. No prompt's text is ever in the log.
 - Changes made in the web app or with a command in a terminal: `activity-log.jsonl`, one JSON line per action with its time, client, device id, whether a passkey or the app's key signed it, what it was done to and whether it succeeded, never a value or a message; owner-only, changed under `activity-log.jsonl.lock`, and cut to its newest 2,000 lines once over 1 MiB (see "Actor on every record").
+- Stored secrets: `<config>/secrets.sops.json`, owner-only and encrypted, changed under `secrets.sops.json.lock` and written atomically. Its key is in the OS keychain, never in a plain file (see "[The secret store](#the-secret-store)").
 - Role prompt additions: `<config>/prompts/<role>.md`, owner-only. Generated plugin copies: `<state>/role-plugin/<hash>/` (see "Roles").
 - Codex: `codex-home/`, owner-only, the home folder of Klyro's own Codex sessions, with their `config.toml`, one settings file per session (`klyro-<random>.config.toml`), sign-in (`auth.json`) and session files (`sessions/`); changed under `codex-home.lock`. No session runs on Codex yet, so nothing makes it today (see "AI runtime", Codex CLI).
 - Decisions: `decisions/<id>.json`, one file per decision, changed under one lock and written atomically. The passkey: `passkey.json` (public key and sign counter only). Remote access: `remote-keys.json` (remote passkeys' public keys, origins and counters), with a public copy of its keys and of the passkey's in `memory/` (see "Owner rulings"), `remote-enroll.json` (the hash of an outstanding enrollment code) and `remote-serve.json` (the route Klyro added to tailscale serve). Sign-in on both pages: `identity/`, owner-only, with `devices.json` (each browser that signed in, or registered its passkey with a code, and that passkey), `sessions.json` (each session's token as SHA-256 only, its origin, the tailnet address it is bound to, if any, and times) `enroll.json` (the hash of an outstanding code from `klyro identity code`) and `oauth.json` (OAuth clients: name, redirect URIs, approval, and the SHA-256 of their tokens; under its own lock, never held with the others') and `notices.json` (the ids of the devices and approved clients the owner knows of, under its own lock too). Its `device-keys.json` (the mobile app's signing keys: public keys, labels and counters, under its own lock) holds the keys the owner registered on the localhost page (see "Native app keys").
