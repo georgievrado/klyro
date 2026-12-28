@@ -3218,6 +3218,14 @@ describe("rules for installed skills and model cost", () => {
     expect(flags).toContain("- calls a model on a timer, or polls through a model;");
     expect(flags).toContain("without a threshold, a cost report or a stop rule;");
   });
+
+  it("asks for the touched suites before a push, and leaves the full check to CI", async () => {
+    const agents = await readFile(join(pluginDir(), "..", "AGENTS.md"), "utf8");
+    const section = agents.split("\n## Pull requests\n")[1]?.split("\n## ")[0] ?? "";
+    expect(section).toContain("`./node_modules/.bin/vitest run <files>`");
+    expect(section).toContain("the full check runs in CI, on every pull request");
+    expect(section).toContain("Do not run `./zuke` without a target, `./zuke test` or `./zuke proof` by hand on the owner's machine.");
+  });
 });
 
 describe("sessions load the plugin", () => {
