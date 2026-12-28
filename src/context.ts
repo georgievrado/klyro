@@ -298,6 +298,7 @@ export function draftsService(deps: Pick<ContextDeps, "paths" | "clock" | "run">
     passkeys: new PasskeyStore(klyroFiles.passkey(deps.paths.stateDir)),
     clock,
     run: deps.run,
+    stateDir: deps.paths.stateDir,
     providers: async () => (await loadConfig(deps.paths.configFile)).config.providers,
   });
 }
